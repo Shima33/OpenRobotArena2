@@ -1,0 +1,131 @@
+components\styles\anchor2.txt	anchor/anchor2.gmf	Component	
+components\styles\anchor3.txt	anchor/anchor3.gmf	Component	
+components\styles\anchor4.txt	anchor/anchor4.gmf	Component	
+components\styles\anchor5.txt	anchor/anchor5.gmf	Component	
+components\styles\anglemotor2.txt	anglemotor/anglemotor2.gmf	SpinMotor	anglemotor
+components\styles\angler2.txt	angler/angler2.gmf	Component	
+components\styles\angler3.txt	angler/angler3.gmf	Component	
+components\styles\angler4.txt	angler/angler4.gmf	Component	
+components\styles\ballast2.txt	ballast/ballast2.gmf	Component	
+components\styles\ballast3.txt	ballast/ballast3.gmf	Component	
+components\styles\blade2.txt	blade/blade2.gmf	Weapon	
+components\styles\blade3.txt	blade/blade3.gmf	Weapon	
+components\styles\blade4.txt	blade/blade4.gmf	Weapon	
+components\styles\burstpiston2.txt	burstpiston/burstpiston2.gmf	BurstPiston	body
+components\styles\burstpiston3.txt	burstpiston/burstpiston3.gmf	BurstPiston	body
+components\styles\burstpiston4.txt	burstpiston/burstpiston4.gmf	BurstPiston	body
+components\styles\carsteering2.txt	carsteering/carsteering2.gmf	Steering	rbgroup
+components\styles\carsteering3.txt	carsteering/carsteering3.gmf	Steering	rbgroup
+components\styles\caster2.txt	caster/caster2.gmf	Component	
+components\styles\caster3.txt	caster/caster3.gmf	Component	
+components\styles\caster4.txt	caster/caster4.gmf	Component	
+components\styles\disc2.txt	disc/disc2.gmf	Component	
+components\styles\disc3.txt	disc/disc3.gmf	Component	
+components\styles\disc4.txt	disc/disc4.gmf	Component	
+components\styles\disc5.txt	disc/disc5.gmf	Component	
+components\styles\extender2.txt	extender_round/extender2.gmf	Component	
+components\styles\extender3.txt	extender_round/extender3.gmf	Component	
+components\styles\extender4.txt	extender_round/extender4.gmf	Component	
+components\styles\extender5.txt	extender_round/extender5.gmf	Component	
+components\styles\extender6.txt	extender_round/extender6.gmf	Component	
+components\styles\extender7.txt	extender_round/extender7.gmf	Component	
+components\styles\extenderb2.txt	extender_roundB/extenderB2.gmf	Component	
+components\styles\extenderb3.txt	extender_roundB/extenderB3.gmf	Component	
+components\styles\extenderb4.txt	extender_roundB/extenderB4.gmf	Component	
+components\styles\extenderb5.txt	extender_roundB/extenderB5.gmf	Component	
+components\styles\extenderb6.txt	extender_roundB/extenderB6.gmf	Component	
+components\styles\icepick2.txt	icepick/icepick2.gmf	Weapon	
+components\styles\linear_actuator2.txt	linear_actuator/linear_actuator2.gmf	ServoPiston	
+components\styles\linear_actuator3.txt	linear_actuator/linear_actuator3.gmf	ServoPiston	
+components\styles\linear_actuator4.txt	linear_actuator/linear_actuator4.gmf	ServoPiston	
+components\styles\polespike2.txt	polespike/polespike2.gmf	Weapon	
+components\styles\polespike3.txt	polespike/polespike3.gmf	Weapon	
+components\styles\sawblade2.txt	sawblade/sawblade2.gmf	Weapon	
+components\styles\sawblade3.txt	sawblade/sawblade3.gmf	Weapon	
+components\styles\sawblade4.txt	sawblade/sawblade4.gmf	Weapon	
+components\styles\sawblade5.txt	sawblade/sawblade5.gmf	Weapon	
+components\styles\servo_motor2.txt	servo_motor/servomotor2.gmf	ServoMotor	motor_body
+components\styles\servo_motor3.txt	servo_motor/servomotor3.gmf	ServoMotor	motor_body
+components\styles\servopiston2.txt	servopiston/servopiston2.gmf	ServoPiston	body
+components\styles\servopiston3.txt	servopiston/servopiston3.gmf	ServoPiston	body
+components\styles\servopiston4.txt	servopiston/servopiston4.gmf	ServoPiston	body
+components\styles\smartzone2.txt	smartzone/smartzone2.gmf	SmartZone	
+components\styles\smartzone3.txt	smartzone/smartzone3.gmf	SmartZone	
+components\styles\sq_extender2.txt	extender_square/sq_extender2.gmf	Component	
+components\styles\sq_extender3.txt	extender_square/sq_extender3.gmf	Component	
+components\styles\sq_extender4.txt	extender_square/sq_extender4.gmf	Component	
+components\styles\sq_extender5.txt	extender_square/sq_extender5.gmf	Component	
+components\styles\sq_extender6.txt	extender_square/sq_extender6.gmf	Component	
+components\styles\sq_extender7.txt	extender_square/sq_extender7.gmf	Component	
+components\styles\ztek2.txt	ztek/ztek2.gmf	SpinMotor	etek
+components\airtank.txt	airtank/airtank.gmf	AirTank	
+components\airtank_big1.txt	airtank_big/airtank_big1.gmf	AirTank	
+components\anchor1.txt	anchor/anchor1.gmf	Component	
+components\anglemotor1.txt	anglemotor/anglemotor1.gmf	SpinMotor	anglemotor
+components\angler1.txt	angler/angler1.gmf	Component	
+components\axe.txt	axe/axe.gmf	Weapon	
+components\axle1.txt	axle/axle1.gmf	AxleMount	mount_display
+components\ballast1.txt	ballast/ballast1.gmf	Component	
+components\battery2.txt	battery2/battery2.gmf	Battery	
+components\battleaxe1.txt	battleaxe/battleaxe1.gmf	Weapon	
+components\battpack1.txt	battery_slimpack/battpack1.gmf	Battery	
+components\bearclaw1.txt	bearclaw/bearclaw1.gmf	Weapon	
+components\blade1.txt	blade/blade1.gmf	Weapon	
+components\bracket_wedge1.txt	bracket_wedge/bracket_wedge1.gmf	Component	
+components\burst motor.txt	burstmotor/burstmotor.gmf	BurstMotor	bmotor_body
+components\burst_small1.txt	burst_small/burst_small1.gmf	BurstMotor	bmotor_small
+components\burstpiston1.txt	burstpiston/burstpiston1.gmf	BurstPiston	body
+components\cannon1.txt	cannon/cannon.gmf	Cannon	
+components\carsteering1.txt	carsteering/carsteering1.gmf	Steering	rbgroup
+components\caster.txt	caster/caster1.gmf	Component	
+components\chewblade1.txt	chewblade/chewblade1.gmf	Weapon	
+components\controlboard.txt	controlboard/controlboard.gmf	ControlBoard	
+components\darkspike1.txt	darkspike/darkspike1.gmf	Weapon	
+components\disc1.txt	disc/disc1.gmf	Component	
+components\extender1.txt	extender_round/extender1.gmf	Component	
+components\extenderb1.txt	extender_roundB/extenderB1.gmf	Component	
+components\fatboy_wheel1.txt	fatboys/fatboy_wheel1.gmf	Wheel	
+components\fireaxe1.txt	fireaxe/fireaxe1.gmf	Weapon	
+components\flamethrower.txt	flamethrower/flamethrower.gmf	Flamethrower	
+components\flipper1.txt	emergency/flipper1.gmf	Component	
+components\forkarm1.txt	forkarm/forkarm1.gmf	Component	
+components\hammer.txt	hammer/hammer.gmf	Weapon	
+components\hovercraft.txt	hovercraft/hovercraft.gmf	Hovercraft	
+components\icepick1.txt	icepick/icepick1.gmf	Weapon	
+components\ironfist1.txt	ironfist/ironfist1.gmf	Weapon	
+components\linear_actuator1.txt	linear_actuator/linear_actuator1.gmf	ServoPiston	
+components\mace1.txt	mace/mace1.gmf	Weapon	
+components\magnet.txt	magnet/magnet.gmf	Magnet	
+components\miniwheel.txt	miniwheel/miniwheel.gmf	Wheel	
+components\mower_blade1.txt	mower_blade/mower_blade1.gmf	Weapon	
+components\mud_tire.txt	mudtire/mudtire.gmf	Wheel	
+components\night wheel.txt	wheel2/wheel2.gmf	Wheel	
+components\ninjastar1.txt	ninjastar/ninjastar1.gmf	Weapon	
+components\pointy_tip.txt	pointy_tip/pointy_tip.gmf	Weapon	
+components\polespike1.txt	polespike/polespike1.gmf	Weapon	
+components\ramplate1.txt	ram_plate/ramplate1.gmf	Component	
+components\razortip1.txt	razortip/razortip1.gmf	Weapon	
+components\redbird1.txt	redbird/redbird1.gmf	SpinMotor	motor
+components\rotatorbar1.txt	rotatorbar/rotatorbar1.gmf	Component	
+components\rubber wheel.txt	wheel1/wheel1.gmf	Wheel	
+components\samurai1.txt	samurai/samurai1.gmf	Weapon	
+components\sawblade1.txt	sawblade/sawblade1.gmf	Weapon	
+components\sd_snowplow.txt	sd_snowplow/sd_snowplow1.gmf	Component	
+components\servo_motor.txt	servo_motor/servomotor1.gmf	ServoMotor	motor_body
+components\servopiston1.txt	servopiston/servopiston1.gmf	ServoPiston	body
+components\shinywheel1.txt	shinywheel/shinywheel1.gmf	Wheel	
+components\sledgehammer1.txt	sledgehammer/sledgehammer1.gmf	Weapon	
+components\small_wedge1.txt	small_wedge/small_wedge1.gmf	Component	
+components\smartzone1.txt	smartzone/smartzone1.gmf	SmartZone	
+components\snapper2.txt	snapper2/snapper2.gmf	BurstMotor	bmotor_body
+components\snowplow1.txt	snowplow/snowplow1.gmf	Component	
+components\spikeclub1.txt	spikeclub/spikeclub1.gmf	Weapon	
+components\spikestrip1.txt	spikestrip/spikestrip1.gmf	Weapon	
+components\sq_extender1.txt	extender_square/sq_extender1.gmf	Component	
+components\supervolt battery.txt	battery1/battery1.gmf	Battery	
+components\universalt1.txt	universalT/universalT1.gmf	Component	
+components\universaly1.txt	universalY/universalY1.gmf	Component	
+components\wheel_slim.txt	wheel_slim/wheel_slim.gmf	Wheel	
+components\wheel_slipperbottom.txt	wheel_slipperbottom/slipperbottom.gmf	Wheel	
+components\yellow wheel.txt	wheel3/wheel3.gmf	Wheel	
+components\ztek1.txt	ztek/ztek1.gmf	SpinMotor	etek

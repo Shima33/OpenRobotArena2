@@ -1,0 +1,423 @@
+#include "formats/gmf.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <stdexcept>
+
+#include "core/binreader.hpp"
+
+namespace ra2 {
+namespace {
+
+struct Hdr { int t, v, v2; };
+
+Hdr hdr(BinReader& r) { Hdr h; h.t = r.i(); h.v = r.i(); h.v2 = r.i(); return h; }
+
+void expect(const Hdr& h, int t, int v, BinReader& r) {
+    if (h.t != t || h.v != v)
+        throw std::runtime_error("gmf: expected header " + std::to_string(t) + "/" + std::to_string(v) + " got " +
+                                 std::to_string(h.t) + "/" + std::to_string(h.v) + " at " + std::to_string(r.pos()));
+}
+
+void rgb(BinReader& r, uint8_t out[3]) {
+    out[0] = r.b(); out[1] = r.b(); out[2] = r.b(); r.skip(1);
+}
+
+void skipF(BinReader& r, int n) { for (int k = 0; k < n; ++k) r.f(); }
+
+Mat4 nodeTm(BinReader& r) {
+    while (r.peek() == 0) r.skip(1);
+    Hdr h = hdr(r);
+    expect(h, 17, 2, r);
+    r.str();
+    Mat4 m;
+    for (int row = 0; row < 4; ++row)
+        for (int c = 0; c < 3; ++c) m.m[row][c] = r.f();
+    return m;
+}
+
+void textureList(BinReader& r, std::vector<GmfTexture>& out) {
+    int count = r.i();
+    for (int k = 0; k < count; ++k) {
+        Hdr h = hdr(r);
+        if (h.t != 15 || (h.v != 2 && h.v != 4)) throw std::runtime_error("gmf: bad texture header");
+        r.str(); r.str();
+        GmfTexture tex;
+        tex.bitmap = r.str();
+        r.f();
+        tex.style = r.i();
+        tex.type = r.i();
+        tex.uo = r.f(); tex.vo = r.f();
+        tex.ut = r.f(); tex.vt = r.f();
+        tex.angle = r.f();
+        skipF(r, 4);
+        r.i(); r.f();
+        r.i(); r.i(); r.i();
+        tex.channel = r.i();
+        if (r.i() > 0) {
+            Hdr h2 = hdr(r);
+            expect(h2, 14, 2, r);
+            std::vector<GmfTexture> ignored;
+            textureList(r, ignored);
+        }
+        out.push_back(std::move(tex));
+    }
+}
+
+void materialList(BinReader& r, std::vector<GmfMaterial>& out) {
+    int count = r.i();
+    for (int k = 0; k < count; ++k) {
+        Hdr h = hdr(r);
+        expect(h, 8, 2, r);
+        GmfMaterial m;
+        m.ref = r.i(); m.name = r.str(); r.str();
+        uint8_t amb[3], spec[3];
+        rgb(r, amb); rgb(r, m.diffuse); rgb(r, spec);
+        r.f(); r.f(); m.transp = r.f(); r.f();
+        r.i(); r.f(); r.f(); m.prop = r.i(); r.i();
+        if (r.i() > 0) {
+            Hdr h2 = hdr(r);
+            expect(h2, 14, 2, r);
+            textureList(r, m.textures);
+        }
+        if (r.i() > 0) {
+            Hdr h2 = hdr(r);
+            expect(h2, 7, 2, r);
+            materialList(r, m.sub);
+        }
+        out.push_back(std::move(m));
+    }
+}
+
+Vec3 vec3(BinReader& r) { Vec3 v; v.x = r.f(); v.y = r.f(); v.z = r.f(); return v; }
+
+GmfMesh meshData(BinReader& r) {
+    Hdr h = hdr(r);
+    if (h.t != 16 || (h.v != 2 && h.v != 4)) throw std::runtime_error("gmf: bad mesh header");
+    GmfMesh m;
+    r.i();
+    int nv = r.i(), nf = r.i(), ntv = r.i(), ncv = r.i();
+    m.material = r.i();
+    for (int k = 0; k < nv; ++k) m.verts.push_back(vec3(r));
+    for (int k = 0; k < nf; ++k) { std::array<int, 4> f; for (auto& x : f) x = r.i(); m.faces.push_back(f); }
+    if (ntv > 0) {
+        for (int k = 0; k < ntv; ++k) m.tverts.push_back(vec3(r));
+        for (int k = 0; k < nf; ++k) { std::array<int, 3> f; for (auto& x : f) x = r.i(); m.tfaces.push_back(f); }
+    }
+    if (r.i()) {
+        int channels = r.i();
+        for (int c = 0; c < channels; ++c) {
+            GmfUvChannel ch;
+            ch.no = r.i();
+            int nst = r.i(); r.i(); r.i(); r.skip(16);
+            ch.tverts.reserve(std::max(0, nst));
+            for (int k = 0; k < nst; ++k) ch.tverts.push_back(vec3(r));
+            ch.tfaces.reserve(std::max(0, nf));
+            for (int k = 0; k < nf; ++k) { std::array<int, 3> f; for (auto& x : f) x = r.i(); ch.tfaces.push_back(f); }
+            m.uvChannels.push_back(std::move(ch));
+        }
+    }
+    if (ncv > 0) {
+        m.cverts.reserve(ncv);
+        for (int k = 0; k < ncv; ++k) m.cverts.push_back(vec3(r));
+        m.cfaces.reserve(std::max(0, nf));
+        for (int k = 0; k < nf; ++k) { std::array<int, 3> f; for (auto& x : f) x = r.i(); m.cfaces.push_back(f); }
+    }
+    for (int k = 0; k < nf; ++k) {
+        std::array<Vec3, 4> n;
+        for (auto& v : n) v = vec3(r);
+        m.normals.push_back(n);
+    }
+    m.backface = r.i();
+    return m;
+}
+
+std::string parseAttachValue(const std::string& ud, const std::string& key) {
+    std::string low;
+    for (char c : ud) low += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    size_t p = 0;
+    while ((p = low.find(key, p)) != std::string::npos) {
+        size_t ls = p;
+        while (ls > 0 && (low[ls - 1] == ' ' || low[ls - 1] == '\t')) --ls;
+        bool lineStart = ls == 0 || low[ls - 1] == '\n' || low[ls - 1] == '\r';
+        size_t q = p + key.size();
+        while (q < low.size() && (low[q] == ' ' || low[q] == '\t')) ++q;
+        if (lineStart && q < low.size() && low[q] == '=') {
+            ++q;
+            while (q < ud.size() && (ud[q] == ' ' || ud[q] == '\t')) ++q;
+            size_t e = q;
+            while (e < ud.size() && ud[e] != '\r' && ud[e] != '\n') ++e;
+            while (e > q && (ud[e - 1] == ' ' || ud[e - 1] == '\t')) --e;
+            return ud.substr(q, e - q);
+        }
+        p += key.size();
+    }
+    return {};
+}
+
+int parseAttachId(const std::string& ud) {
+    std::string v = parseAttachValue(ud, "id");
+    return v.empty() ? -1 : std::atoi(v.c_str());
+}
+
+void skipBodies(BinReader& r, GmfModel& model) {
+    int n = r.i();
+    for (int k = 0; k < n; ++k) {
+        Hdr h = hdr(r);
+        expect(h, 32, 4, r);
+        std::string bodyName = r.str();
+        const float mass = r.f(), elasticity = r.f(), friction = r.f();
+        r.f();  // optimizationLevel
+        r.i(); r.i();
+        std::string geoproxy = r.str();
+        const bool useDisp = r.b() != 0;
+        const bool noColl = r.b() != 0;
+        const bool inactive = r.b() != 0;
+        (void)useDisp; (void)inactive;
+        r.str();
+        Mat4 tm = nodeTm(r);
+        model.allBodies.push_back({bodyName, tm, noColl, mass, elasticity, friction});
+        if (!geoproxy.empty()) {
+            model.collisionProxies.push_back(geoproxy);
+            GmfBody body{std::move(bodyName), std::move(geoproxy), tm};
+            body.mass = mass; body.elasticity = elasticity; body.friction = friction;
+            model.bodies.push_back(std::move(body));
+        }
+        r.i();
+        if (r.i() > 0) {
+            Hdr h2 = hdr(r);
+            expect(h2, 33, 2, r);
+            skipBodies(r, model);
+        }
+    }
+}
+
+// Physics-related objects are skipped (parsed only to stay in sync with the stream).
+void skipPhysObject(BinReader& r, const Hdr& h, GmfModel& model) {
+    r.str();
+    const int t = h.t, v = h.v;
+    if (t == 21 && v == 2) { nodeTm(r); r.str(); }
+    else if (t == 25 && v == 2) { nodeTm(r); skipF(r, 3); }
+    else if (t == 30 && v == 2) { skipF(r, 5); r.i(); r.b(); skipF(r, 2); r.b(); skipF(r, 2); r.b(); r.f(); r.i(); }
+    else if (t == 31 && v == 4) {
+        int ndis = r.i(); r.i();
+        Hdr h2 = hdr(r); expect(h2, 33, 2, r);
+        skipBodies(r, model);
+        if (ndis > 0) {
+            Hdr h3 = hdr(r); expect(h3, 51, 2, r);
+            int n = r.i();
+            for (int k = 0; k < n; ++k) { r.str(); r.str(); }
+        }
+    } else if (t == 42 && v == 3) {
+        r.f(); r.str();
+        if (r.i() > 0) {
+            Hdr h2 = hdr(r); expect(h2, 44, 2, r);
+            int n = r.i();
+            if (n > 0) model.hasConstraints = true;
+            for (int k = 0; k < n; ++k) {
+                Hdr h3 = hdr(r);
+                r.str(); nodeTm(r);
+                std::string b1 = r.str(), b2 = r.str();
+                if (h3.t == 47) {
+                    GmfHinge hinge;
+                    hinge.b1 = std::move(b1);
+                    hinge.b2 = std::move(b2);
+                    hinge.point = vec3(r);
+                    hinge.axis = vec3(r);
+                    r.b(); skipF(r, 3);
+                    model.hinges.push_back(std::move(hinge));
+                }
+                else if (h3.t == 46) {
+                    GmfCarWheel cw;
+                    cw.b1 = std::move(b1);
+                    cw.b2 = std::move(b2);
+                    cw.point = vec3(r);
+                    cw.axis = vec3(r);
+                    cw.susp = vec3(r);
+                    skipF(r, 2); skipF(r, 3);
+                    model.carWheels.push_back(std::move(cw));
+                }
+                else if (h3.t == 53) skipF(r, 6);
+                else throw std::runtime_error("gmf: unknown constraint " + std::to_string(h3.t));
+            }
+        }
+    } else if (t == 48 || t == 49) {
+        nodeTm(r); r.str(); r.str(); r.f(); r.f(); r.b(); skipF(r, t == 48 ? 8 : 4);
+    } else {
+        throw std::runtime_error("gmf: unhandled object type " + std::to_string(t) + "/" + std::to_string(v));
+    }
+}
+
+// A geometry object's tm is relative to its named parent: world = tm * parent world.
+// Names can repeat (a child may share its parent's name), so a parent is never the object itself.
+void resolveParents(GmfModel& model) {
+    auto& objs = model.objects;
+    const size_t n = objs.size();
+    std::vector<int> parentOf(n, -1);
+    for (size_t i = 0; i < n; ++i) {
+        if (objs[i].parent.empty()) continue;
+        for (size_t j = 0; j < n; ++j)
+            if (j != i && (objs[j].type == 2 || objs[j].type == 24) && objs[j].name == objs[i].parent) { parentOf[i] = static_cast<int>(j); break; }
+    }
+    std::vector<int> state(n, 0);  // 0 unresolved, 1 in progress, 2 done
+    std::vector<Mat4> world(n);
+    auto resolve = [&](auto&& self, size_t i) -> void {
+        if (state[i] == 2) return;
+        if (state[i] == 1) return;  // cycle: leave as is
+        state[i] = 1;
+        world[i] = objs[i].tm;
+        if (parentOf[i] >= 0) {
+            self(self, static_cast<size_t>(parentOf[i]));
+            world[i] = objs[i].tm * world[parentOf[i]];
+        }
+        state[i] = 2;
+    };
+    for (size_t i = 0; i < n; ++i) resolve(resolve, i);
+    for (size_t i = 0; i < n; ++i) objs[i].tm = world[i];
+}
+
+void objectList(BinReader& r, GmfModel& model, bool ra1) {
+    int count = r.i();
+    for (int k = 0; k < count; ++k) {
+        Hdr h = hdr(r);
+        const bool geom = (h.t == 2 && (h.v == 2 || h.v == 4)) || (h.t == 24 && h.v == 2);
+        if (geom) {
+            GmfObject o;
+            o.type = h.t;
+            o.name = r.str();
+            if (h.t != 24 && !ra1) { o.parent = r.str(); r.b(); }
+            o.tm = nodeTm(r);
+            o.mesh = meshData(r);
+            model.objects.push_back(std::move(o));
+        } else if (h.t == 21 && h.v == 2) {
+            GmfObject o;
+            o.type = 21;
+            o.name = r.str();
+            o.tm = nodeTm(r);
+            std::string ud = r.str();
+            o.attachId = parseAttachId(ud);
+            o.attachHost = parseAttachValue(ud, "host");
+            o.attachType = parseAttachValue(ud, "type");
+            o.attachKind = parseAttachValue(ud, "attach");
+            model.objects.push_back(std::move(o));
+        } else if (h.t == 5 && (h.v == 2 || h.v == 3)) {
+            r.str(); nodeTm(r);
+            if (r.i()) nodeTm(r);
+            r.i(); r.i(); r.i(); uint8_t c[3]; rgb(r, c);
+            skipF(r, 6); r.f(); r.i();
+        } else if (h.t == 4 && h.v == 2) {
+            r.str(); nodeTm(r);
+            if (r.i()) nodeTm(r);
+            r.i(); skipF(r, 6);
+        } else {
+            skipPhysObject(r, h, model);
+        }
+    }
+    r.skipUpTo(8);
+    resolveParents(model);
+}
+
+}  // namespace
+
+const GmfObject* GmfModel::attachPoint(int id) const {
+    const GmfObject* first = nullptr;
+    for (const auto& o : objects) {
+        if (o.type == 21) {
+            if (!first) first = &o;
+            if (o.attachId == id) return &o;
+        }
+    }
+    return first;
+}
+
+Vec3 GmfModel::canonicalMotorAxis(const GmfHinge& hg) const {
+    for (const auto& o : objects) {
+        if (o.type != 21 || o.attachKind.empty()) continue;
+        std::string lk;
+        lk.reserve(o.attachKind.size());
+        for (char c : o.attachKind) lk += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lk.find("axle_m") != std::string::npos) {
+            const float dot = hg.axis.x * o.tm.m[2][0] + hg.axis.y * o.tm.m[2][1] + hg.axis.z * o.tm.m[2][2];
+            if (dot < -1e-4f) return {-hg.axis.x, -hg.axis.y, -hg.axis.z};
+            return hg.axis;
+        }
+    }
+    return hg.axis;
+}
+
+const GmfTexture* GmfMaterial::findDiffuse() const {
+    for (const auto& t : textures)
+        if (!t.bitmap.empty() && t.style == 1) return &t;
+    for (const auto& t : textures)
+        if (!t.bitmap.empty() && t.style != 5 && t.style != 6) return &t;
+    return nullptr;
+}
+
+const GmfTexture* GmfMaterial::findLightmap() const {
+    for (const auto& t : textures)
+        if (!t.bitmap.empty() && t.style == 5) return &t;
+    return nullptr;
+}
+
+bool GmfMaterial::hasOpacityMap() const {
+    for (const auto& t : textures)
+        if (!t.bitmap.empty() && t.style == 6) return true;
+    return false;
+}
+
+size_t GmfMaterial::subIndex(int faceMatId) const {
+    if (sub.empty()) return 0;
+    for (size_t i = 0; i < sub.size(); ++i)
+        if (sub[i].ref == faceMatId) return i;
+    return sub.size() > 1 ? (static_cast<size_t>(std::max(0, faceMatId)) % sub.size()) : 0;
+}
+
+const GmfUvChannel* GmfMesh::findUvChannel(int channelNo) const {
+    for (const auto& ch : uvChannels)
+        if (ch.no == channelNo) return &ch;
+    return nullptr;
+}
+
+const GmfMaterial* GmfModel::findMaterial(int ref) const {
+    for (const auto& m : materials)
+        if (m.ref == ref) return &m;
+    return ref >= 0 && ref < static_cast<int>(materials.size()) ? &materials[ref] : nullptr;
+}
+
+GmfModel loadGmf(const std::vector<uint8_t>& data) {
+    if (data.size() < 7 || data[0] != 'G' || data[1] != 'M' || data[2] != 'I')
+        throw std::runtime_error("gmf: bad magic");
+    BinReader r(data.data(), data.size(), 3);
+    GmfModel model;
+    r.i();  // version
+    bool ra1 = false;
+    while (!r.eof()) {
+        Hdr h = hdr(r);
+        if ((h.t == 1 || h.t == 2 || h.t == 3) && h.v == 0) {
+            ra1 = h.t == 2 || h.t == 3;
+        } else if (h.t == 1 && h.v == 2) {
+            r.str(); r.i(); r.i(); r.i(); r.i();
+            uint8_t c[3]; rgb(r, c); rgb(r, c);
+        } else if (h.t == 7 && h.v == 2) {
+            materialList(r, model.materials);
+        } else if (h.t == 18 && h.v == 2) {
+            objectList(r, model, ra1);
+        } else {
+            throw std::runtime_error("gmf: unexpected top-level header " + std::to_string(h.t) + "/" +
+                                     std::to_string(h.v) + " at " + std::to_string(r.pos()));
+        }
+    }
+    return model;
+}
+
+GmfModel loadGmfFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open " + path);
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return loadGmf(data);
+}
+
+}  // namespace ra2

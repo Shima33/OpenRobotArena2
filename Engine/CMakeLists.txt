@@ -1,0 +1,90 @@
+cmake_minimum_required(VERSION 3.24)
+project(ra2_engine LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+# Static CRT so the exe runs on machines without the Visual C++ redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+
+# Core library: file formats + scene assembly. No graphics/physics dependencies.
+add_library(ra2core STATIC
+    src/formats/gmf.cpp
+    src/formats/bot.cpp
+    src/formats/cfz.cpp
+    src/formats/cfz_sinfl.c
+    src/game/ai_data.cpp
+    src/game/combat.cpp
+    src/scene/bot_assembly.cpp)
+target_include_directories(ra2core PUBLIC src)
+if(MSVC)
+    target_compile_options(ra2core PRIVATE /W3 /utf-8 /Zi)
+endif()
+
+# Headless loader check: ra2_inspect <bot> [assets-root]
+add_executable(ra2_inspect apps/inspect/main.cpp)
+target_link_libraries(ra2_inspect PRIVATE ra2core)
+
+# Viewer (raylib): orbits a camera around an assembled .bot.
+include(FetchContent)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(raylib
+    URL https://github.com/raysan5/raylib/archive/refs/tags/5.5.zip)
+FetchContent_MakeAvailable(raylib)
+target_include_directories(ra2core PRIVATE "${raylib_SOURCE_DIR}/src/external")
+
+# Physics: Jolt (pinned). Simulation lives in ra2sim; apps only see sim/physics_world.hpp.
+set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)  # Jolt's /Wall /WX trips on newer Windows SDK headers
+set(USE_STATIC_MSVC_RUNTIME_LIBRARY ON CACHE BOOL "" FORCE)
+# Keep x86/x64 ISA at baseline SSE2 so builds run on Windows 7 SP1+ and Core 2 / Nehalem / Sandy Bridge / Ivy Bridge CPUs.
+set(USE_SSE4_1 OFF CACHE BOOL "" FORCE)
+set(USE_SSE4_2 OFF CACHE BOOL "" FORCE)
+set(USE_AVX OFF CACHE BOOL "" FORCE)
+set(USE_AVX2 OFF CACHE BOOL "" FORCE)
+set(USE_AVX512 OFF CACHE BOOL "" FORCE)
+set(USE_LZCNT OFF CACHE BOOL "" FORCE)
+set(USE_TZCNT OFF CACHE BOOL "" FORCE)
+set(USE_F16C OFF CACHE BOOL "" FORCE)
+set(USE_FMADD OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(JoltPhysics
+    URL https://github.com/jrouwe/JoltPhysics/archive/refs/tags/v5.3.0.zip
+    SOURCE_SUBDIR Build)
+FetchContent_MakeAvailable(JoltPhysics)
+
+add_library(ra2sim STATIC src/sim/physics_world.cpp)
+target_include_directories(ra2sim PUBLIC src)
+target_link_libraries(ra2sim PUBLIC Jolt)
+if(MSVC)
+    target_compile_options(ra2sim PRIVATE /utf-8 /Zi)
+endif()
+
+add_executable(ra2_jolt_smoke simtest/jolt_smoke.cpp)
+target_link_libraries(ra2_jolt_smoke PRIVATE ra2core ra2sim)
+
+add_executable(ra2_viewer apps/viewer/main.cpp)
+target_link_libraries(ra2_viewer PRIVATE ra2core raylib)
+
+# Standalone physics sandbox: its own copy of the viewer front end (simtest/main.cpp) and its own data (simtest/data).
+add_executable(ra2_simtest simtest/main.cpp simtest/crash_dump.cpp)
+target_link_libraries(ra2_simtest PRIVATE ra2core ra2sim raylib)
+if(MSVC)
+    target_compile_options(ra2_simtest PRIVATE /Zi)
+    target_link_options(ra2_simtest PRIVATE /DEBUG)
+endif()
+if(WIN32)
+    target_link_libraries(ra2_simtest PRIVATE dbghelp)
+endif()
+add_custom_command(TARGET ra2_simtest POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/simtest/data $<TARGET_FILE_DIR:ra2_simtest>/ra2_simtest_data)
+
+# Distribution: `cmake --install build --component viewer --prefix dist\RA2_Viewer` gives ra2_viewer.exe + ra2_viewer_data\ ready to drop into a
+# Robot Arena 2 folder (or a sub-folder of it). Paths are discovered at run time; nothing is baked in.
+install(TARGETS ra2_viewer RUNTIME DESTINATION . COMPONENT viewer)
+install(DIRECTORY data/ DESTINATION ra2_viewer_data COMPONENT viewer)
+install(FILES package/README.txt DESTINATION . COMPONENT viewer)

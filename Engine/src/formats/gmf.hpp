@@ -1,0 +1,111 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/math.hpp"
+
+namespace ra2 {
+
+struct GmfTexture {
+    std::string bitmap;
+    int style = 0;    // 1 = diffuse, 5 = lightmap/self-illum, 6 = opacity, 9 = reflection
+    int type = 0;     // 1 = spherical/env, 4 = explicit UV
+    int channel = 1;  // 1-based UV channel (1 = primary tverts/tfaces, >1 = mesh.uvChannels)
+    float uo = 0.0f, vo = 0.0f;
+    float ut = 1.0f, vt = 1.0f;
+    float angle = 0.0f;
+    bool isEnv() const { return style == 9 || type == 1; }
+};
+
+struct GmfUvChannel {
+    int no = 0;  // explicit 1-based channel ID (e.g., 2)
+    std::vector<Vec3> tverts;
+    std::vector<std::array<int, 3>> tfaces;
+};
+
+struct GmfMaterial {
+    int ref = 0;
+    std::string name;
+    uint8_t diffuse[3] = {150, 150, 150};
+    float transp = 0.0f;
+    int prop = 0;  // bit 0 (0x1) = two-sided
+    std::vector<GmfTexture> textures;
+    std::vector<GmfMaterial> sub;
+    const GmfTexture* findDiffuse() const;
+    const GmfTexture* findLightmap() const;
+    bool hasOpacityMap() const;
+    size_t subIndex(int faceMatId) const;
+};
+
+struct GmfMesh {
+    int material = 0;
+    int backface = 1;  // 1 = cull backfaces, 0 = two-sided
+    std::vector<Vec3> verts;
+    std::vector<std::array<int, 4>> faces;  // a, b, c, sub-material/smoothing
+    std::vector<Vec3> tverts;
+    std::vector<std::array<int, 3>> tfaces;
+    std::vector<GmfUvChannel> uvChannels;
+    std::vector<Vec3> cverts;
+    std::vector<std::array<int, 3>> cfaces;
+    std::vector<std::array<Vec3, 4>> normals;  // per face: face normal + 3 corner normals
+    const GmfUvChannel* findUvChannel(int channelNo) const;
+};
+
+struct GmfObject {
+    int type = 0;  // 2 = geometry, 24 = collision mesh, 21 = attachment point, ...
+    std::string name;
+    std::string parent;  // named parent object; tm below is already resolved to model space
+    Mat4 tm;       // object -> model space
+    GmfMesh mesh;
+    int attachId = -1;  // from "ID = n" in attachment-point user data
+    std::string attachHost;  // from "Host = name" in attachment-point user data
+    std::string attachType;  // from "type = name" in attachment-point user data
+    std::string attachKind;  // from "Attach = ..." in attachment-point user data (e.g. "Axle_M")
+};
+
+struct GmfHinge {
+    std::string b1, b2;
+    Vec3 point, axis;
+};
+
+struct GmfCarWheel {
+    std::string b1, b2;
+    Vec3 point, axis, susp;
+};
+
+struct GmfBody {
+    std::string name, geoproxy;
+    Mat4 tm;
+    float mass = 0, elasticity = 0, friction = 0;
+};
+
+struct GmfBodyTm {
+    std::string name;
+    Mat4 tm;
+    bool noCollision = false;
+    float mass = 0, elasticity = 0, friction = 0;
+};
+
+struct GmfModel {
+    std::vector<GmfBody> bodies;  // rigid bodies that reference a collision proxy mesh
+    std::vector<GmfBodyTm> allBodies;
+    std::vector<GmfMaterial> materials;
+    std::vector<GmfObject> objects;
+    std::vector<GmfHinge> hinges;
+    std::vector<GmfCarWheel> carWheels;
+    std::vector<std::string> collisionProxies;
+    bool hasConstraints = false;
+    const GmfObject* attachPoint(int id) const;
+    const GmfMaterial* findMaterial(int ref) const;
+    // Returns hg.axis aligned with the component's outward Axle_M attachment-point normal (tm row 2),
+    // normalizing motors whose 3ds Max Hinge01 helper was exported flipped (e.g. ztek1/ztek2, DSL etek/npc-t64).
+    Vec3 canonicalMotorAxis(const GmfHinge& hg) const;
+};
+
+// Throws std::runtime_error on malformed input.
+GmfModel loadGmf(const std::vector<uint8_t>& data);
+GmfModel loadGmfFile(const std::string& path);
+
+}  // namespace ra2

@@ -1,0 +1,2072 @@
+#include "sim/physics_world.hpp"
+
+#include <Jolt/Jolt.h>
+
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/Shape/CompoundShape.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Body/BodyLockMulti.h>
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/Physics/Collision/ObjectLayer.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/SliderConstraint.h>
+#include <Jolt/Physics/Constraints/TwoBodyConstraint.h>
+#include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/RegisterTypes.h>
+
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+
+using namespace JPH;
+
+namespace ra2::sim {
+namespace {
+
+namespace Layers {
+constexpr ObjectLayer kStatic = 0;
+constexpr ObjectLayer kMoving = 1;
+}  // namespace Layers
+
+namespace BroadLayers {
+constexpr BroadPhaseLayer kStatic(0);
+constexpr BroadPhaseLayer kMoving(1);
+constexpr uint kCount = 2;
+}  // namespace BroadLayers
+
+class ObjectLayerPairFilterImpl final : public ObjectLayerPairFilter {
+public:
+    bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override {
+        // Static never collides with static.
+        return a == Layers::kMoving || b == Layers::kMoving;
+    }
+};
+
+class BroadPhaseLayerInterfaceImpl final : public BroadPhaseLayerInterface {
+public:
+    uint GetNumBroadPhaseLayers() const override { return BroadLayers::kCount; }
+    BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer l) const override {
+        return l == Layers::kStatic ? BroadLayers::kStatic : BroadLayers::kMoving;
+    }
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char* GetBroadPhaseLayerName(BroadPhaseLayer l) const override {
+        return l == BroadLayers::kStatic ? "STATIC" : "MOVING";
+    }
+#endif
+};
+
+class ObjectVsBroadPhaseLayerFilterImpl final : public ObjectVsBroadPhaseLayerFilter {
+public:
+    bool ShouldCollide(ObjectLayer l, BroadPhaseLayer b) const override {
+        return l == Layers::kMoving || b == BroadLayers::kMoving;
+    }
+};
+
+// Jolt's global registration is process-wide; do it once and keep it alive.
+struct JoltRuntime {
+    JoltRuntime() {
+        RegisterDefaultAllocator();
+        Factory::sInstance = new Factory();
+        RegisterTypes();
+    }
+    ~JoltRuntime() {
+        UnregisterTypes();
+        delete Factory::sInstance;
+        Factory::sInstance = nullptr;
+    }
+};
+
+std::atomic<int> gRuntimeUsers{0};
+JoltRuntime* gRuntime = nullptr;
+
+Vec3 toJ(V3 v) { return Vec3(v.x, v.y, v.z); }
+V3 fromJ(Vec3 v) { return V3{v.GetX(), v.GetY(), v.GetZ()}; }
+
+// A body has one friction value, but a bot's hulls differ (wheel grip vs chassis skid), so each hull carries its own.
+struct FrictionMaterial : PhysicsMaterial {
+    explicit FrictionMaterial(float f) : friction(f) {}
+    float friction;
+};
+
+float shapeFriction(const Body& b, const SubShapeID& id) {
+    const PhysicsMaterial* m = b.GetShape()->GetMaterial(id);
+    if (m == nullptr || m == PhysicsMaterial::sDefault.GetPtr()) return b.GetFriction();
+    return static_cast<const FrictionMaterial*>(m)->friction;
+}
+
+float combineFriction(const Body& b1, const SubShapeID& s1, const Body& b2, const SubShapeID& s2) {
+    return std::sqrt(shapeFriction(b1, s1) * shapeFriction(b2, s2));
+}
+
+}  // namespace
+
+struct PhysicsWorld::Impl {
+    BroadPhaseLayerInterfaceImpl broadPhase;
+    ObjectVsBroadPhaseLayerFilterImpl objVsBroad;
+    ObjectLayerPairFilterImpl objPair;
+    TempAllocatorImplWithMallocFallback temp{64 * 1024 * 1024};
+    JobSystemThreadPool jobs{cMaxPhysicsJobs, cMaxPhysicsBarriers,
+                             static_cast<int>(std::max(1u, std::thread::hardware_concurrency()) - 1)};
+    JobSystem::Barrier* parallelBarrier = nullptr;
+    PhysicsSystem system;
+    float accumulator = 0.f;
+    std::uint64_t steps = 0;
+    int bodies = 0;
+    std::map<int, Ref<GroupFilterTable>> groupFilters;
+    std::vector<Ref<Constraint>> constraints;
+    std::map<std::uint32_t, std::vector<Vec3>> hullPoints;  // per body, body-local
+
+    struct BodyImpactMeta {
+        int botSlot = -1;
+        bool isStatic = true;
+        float ra2Mass = 0.f;         // un-inflated RA2 mass (0 for static -> invMass 0.08)
+        float inertiaInvScale = 1.f; // joltMass / ra2Mass to recover un-inflated I^-1
+        std::vector<int> subShapeComp;
+    };
+    std::vector<BodyImpactMeta> bodyMeta;
+    struct DebrisGrace {
+        BodyId body = kInvalidBody;
+        float timer = 0.f;
+    };
+    std::vector<DebrisGrace> debrisGrace;
+    std::mutex impactMutex;
+    std::vector<ImpactEvent> stepRawImpacts;
+    std::vector<ImpactEvent> emittedImpacts;
+    std::unordered_map<std::uint64_t, std::uint64_t> lastImpactStep;
+    int impactCooldownSteps = 4;  // 60 Hz cap at 240 Hz physics
+
+    struct RA2ContactListener final : public JPH::ContactListener {
+        Impl* owner = nullptr;
+        static int resolveComp(const Body& b, const BodyImpactMeta& meta, SubShapeID sid) {
+            if (meta.subShapeComp.empty()) return -1;
+            if (meta.subShapeComp.size() == 1) return meta.subShapeComp[0];
+            const Shape* s = b.GetShape();
+            if (!s || s->GetType() != EShapeType::Compound) return meta.subShapeComp[0];
+            SubShapeID rem;
+            const uint32 idx = static_cast<const CompoundShape*>(s)->GetSubShapeIndexFromID(sid, rem);
+            return idx < meta.subShapeComp.size() ? meta.subShapeComp[idx] : -1;
+        }
+        void recordContact(const Body& b1, const Body& b2, const ContactManifold& manifold, bool isPersisted) const {
+            if (!owner) return;
+            const uint32_t idx1 = b1.GetID().GetIndex();
+            const uint32_t idx2 = b2.GetID().GetIndex();
+            if (idx1 >= owner->bodyMeta.size() || idx2 >= owner->bodyMeta.size()) return;
+            const BodyImpactMeta& m1 = owner->bodyMeta[idx1];
+            const BodyImpactMeta& m2 = owner->bodyMeta[idx2];
+            if (m1.isStatic && m2.isStatic) return;
+            if (m1.botSlot >= 0 && m1.botSlot == m2.botSlot) return;
+
+            const uint nPts = static_cast<uint>(manifold.mRelativeContactPointsOn1.size());
+            RVec3 contactPt = manifold.mBaseOffset;
+            if (nPts > 0) {
+                Vec3 sumRel = Vec3::sZero();
+                const uint nPts2 = static_cast<uint>(manifold.mRelativeContactPointsOn2.size());
+                for (uint pi = 0; pi < nPts; ++pi) {
+                    Vec3 p = manifold.mRelativeContactPointsOn1[pi];
+                    if (pi < nPts2) p = 0.5f * (p + manifold.mRelativeContactPointsOn2[pi]);
+                    sumRel += p;
+                }
+                contactPt = manifold.mBaseOffset + RVec3(sumRel / static_cast<float>(nPts));
+            }
+            const Vec3 normal = manifold.mWorldSpaceNormal.NormalizedOr(Vec3::sAxisY());
+            const Vec3 v1 = b1.GetPointVelocity(contactPt);
+            const Vec3 v2 = b2.GetPointVelocity(contactPt);
+            const float closingSpeed = std::fabs((v1 - v2).Dot(normal));
+
+            // Suppress resting jitter and low-speed persistent slides/resting contacts.
+            if (closingSpeed < 0.05f) return;
+            if (isPersisted && closingSpeed < 1.5f) return;
+
+            // Calibrated RA2 rigid-body impulse J (FUN_0045a5a0): static=0.08 invMass, dynamic>=0.01 (100 kg cap), 0.5 factor.
+            const float invM1 = (m1.isStatic || m1.ra2Mass <= 0.f) ? 0.08f : std::max(1.f / m1.ra2Mass, 0.01f);
+            const float invM2 = (m2.isStatic || m2.ra2Mass <= 0.f) ? 0.08f : std::max(1.f / m2.ra2Mass, 0.01f);
+            float rot1 = 0.f, rot2 = 0.f;
+            if (!m1.isStatic && b1.GetMotionType() == EMotionType::Dynamic) {
+                const Vec3 r1 = Vec3(contactPt - b1.GetCenterOfMassPosition());
+                const Vec3 r1xn = r1.Cross(normal);
+                const Vec3 invI1_r1xn = b1.GetInverseInertia().Multiply3x3(r1xn) * m1.inertiaInvScale;
+                rot1 = std::max(0.f, r1xn.Dot(invI1_r1xn));
+            }
+            if (!m2.isStatic && b2.GetMotionType() == EMotionType::Dynamic) {
+                const Vec3 r2 = Vec3(contactPt - b2.GetCenterOfMassPosition());
+                const Vec3 r2xn = r2.Cross(normal);
+                const Vec3 invI2_r2xn = b2.GetInverseInertia().Multiply3x3(r2xn) * m2.inertiaInvScale;
+                rot2 = std::max(0.f, r2xn.Dot(invI2_r2xn));
+            }
+            const float denom = invM1 + invM2 + rot1 + rot2;
+            const float impulseJ = denom > 1e-6f ? (closingSpeed / denom) * 0.5f : 0.f;
+
+            ImpactEvent ev;
+            ev.bodyA = b1.GetID().GetIndexAndSequenceNumber();
+            ev.bodyB = b2.GetID().GetIndexAndSequenceNumber();
+            ev.botA = m1.botSlot;
+            ev.compA = resolveComp(b1, m1, manifold.mSubShapeID1);
+            ev.botB = m2.botSlot;
+            ev.compB = resolveComp(b2, m2, manifold.mSubShapeID2);
+            ev.staticA = m1.isStatic;
+            ev.staticB = m2.isStatic;
+            ev.point = V3{static_cast<float>(contactPt.GetX()), static_cast<float>(contactPt.GetY()), static_cast<float>(contactPt.GetZ())};
+            ev.normal = fromJ(normal);
+            ev.closingSpeed = closingSpeed;
+            ev.impulseJ = impulseJ;
+
+            std::lock_guard<std::mutex> lk(owner->impactMutex);
+            owner->stepRawImpacts.push_back(ev);
+        }
+        void OnContactAdded(const Body& inBody1, const Body& inBody2, const ContactManifold& inManifold,
+                            ContactSettings&) override {
+            recordContact(inBody1, inBody2, inManifold, false);
+        }
+        void OnContactPersisted(const Body& inBody1, const Body& inBody2, const ContactManifold& inManifold,
+                                ContactSettings&) override {
+            recordContact(inBody1, inBody2, inManifold, true);
+        }
+    };
+    RA2ContactListener contactListener;
+    struct MagicWheel {
+        BodyId chassis, wheel;
+        Vec3 localPoint, localAxis;
+        float radius;
+        float drive = 0.f;
+        float spin = 0.f;
+        float grip = 1.f;
+        float gripRaw = 1.f;
+        float resistance = 0.2f;
+        float shaftSpeed = 36.f;
+        int hinge = -1;
+        bool driven = true;
+        bool grounded = false;
+        bool steered = false;
+        int steerHinge = -1;
+        float maxSteer = 0.61f;
+        int chassisIdx = -1;
+        int botSlot = -1;
+        float elecRate = 0.f;
+        float hpScale = 1.f;
+        bool disabled = false;
+        float rollAngle = 0.f;
+    };
+    std::vector<MagicWheel> wheels;
+    std::vector<BodyId> chassisIds;
+    std::vector<bool> chassisIsCar;
+    struct WheelContact {
+        Vec3 center = Vec3::sZero();
+        Vec3 axis = Vec3::sAxisX();
+        Vec3 normal = Vec3::sAxisY();
+        Vec3 supportVel = Vec3::sZero();
+        BodyId supportId = kInvalidBody;
+        RVec3 supportPt = RVec3::sZero();
+        bool grounded = false;
+        bool dynamicSupport = false;
+    };
+    std::vector<WheelContact> wheelContacts;
+    struct ChassisAgg {
+        BodyId id = kInvalidBody;
+        Vec3 allWheelPosSum = Vec3::sZero();
+        Vec3 groundedPosSum = Vec3::sZero();
+        Vec3 supportVelSum = Vec3::sZero();
+        Vec3 com = Vec3::sZero();
+        Vec3 pv = Vec3::sZero();
+        Vec3 av = Vec3::sZero();
+        int allWheelCount = 0;
+        int groundedCount = 0;
+        float mass = 1.f;
+        float cmdYawNum = 0.f;
+        float cmdYawDen = 0.f;
+        float drivenYawGain = 0.f;
+        float maxYawBrake = 0.f;
+        float resSum = 0.f;
+        float gripSum = 0.f;
+        float turnCoupleY = 0.f;
+        bool isCar = false;
+        bool hasSteered = false;
+        bool anyDrive = false;
+    };
+    std::vector<ChassisAgg> chassisAggs;
+    float maxSpeed = 24.f;
+    struct Zone {
+        RefConst<Shape> shape;
+        BodyId hostBody = kInvalidBody;
+        Vec3 localOffset = Vec3::sZero();
+        int ignoreGroup = -1;
+        bool disabled = false;
+        std::vector<std::pair<int, bool>> active;  // (robotGroup, hitChassis)
+        std::vector<std::pair<int, bool>> scratchCurrent;
+    };
+    std::vector<Zone> zones;
+    struct BurstActuator {
+        ConstraintId constraint = -1;
+        BodyId bodyA = kInvalidBody, bodyB = kInvalidBody;
+        float target = 0.f;
+        float fireSpeed = 20.f, fireLimit = 2000.f;
+        float retractSpeed = 5.f, retractLimit = 500.f;
+        float holdSecs = 0.5f;
+        BurstState state = BurstState::Idle;
+        float timer = 0.f;
+        bool fireRequested = false;
+        bool locked = false;
+        float cooldownSecs = 0.f;
+        float cooldownTimer = 0.f;
+        float drainWindow = 0.f;
+        float drainTimer = 0.f;
+        int botSlot = -1;
+        float powerRate = 0.f;
+        float hpScale = 1.f;
+        bool lifeless = false;
+        bool disabled = false;
+        float retractCheckT = 0.f;
+        float retractBestAbs = 0.f;
+    };
+    std::vector<BurstActuator> bursts;
+    std::vector<BurstActuator> pistons;
+    struct BotPowerPool {
+        float elecCharge = 0.f, elecMaxCharge = 0.f, elecMaxOut = 0.f, elecDemand = 0.f, elecScale = 1.f;
+        float airCharge = 0.f, airMaxCharge = 0.f, airMaxOut = 0.f, airDemand = 0.f, airScale = 1.f;
+        float elecSupplyHpScale = 1.f, airSupplyHpScale = 1.f;
+        bool hasBattery = false, hasAirTank = false;
+        bool configured = false;
+    };
+    std::vector<BotPowerPool> botPowers;
+    struct PoweredJoint {
+        int botSlot = -1;
+        float rate = 0.f;
+        float cmdVel = 0.f;
+        float cmdLimit = 0.f;
+        float demandFrac = 0.f;
+        float hpScale = 1.f;
+        bool disabled = false;
+    };
+    std::vector<PoweredJoint> hingePowers;
+    std::vector<PoweredJoint> sliderPowers;
+    float botElecScale(int botSlot) const {
+        if (botSlot < 0 || botSlot >= static_cast<int>(botPowers.size())) return 1.f;
+        return botPowers[botSlot].configured ? botPowers[botSlot].elecScale : 1.f;
+    }
+    float botLiveOutRatio(int botSlot, float demand) const {
+        if (botSlot < 0 || botSlot >= static_cast<int>(botPowers.size())) return 1.f;
+        const BotPowerPool& p = botPowers[botSlot];
+        if (!p.configured) return 1.f;
+        if (!p.hasBattery || p.elecMaxCharge <= 0.f || p.elecMaxOut <= 0.f || p.elecCharge <= 0.f) return 0.f;
+        if (demand <= 0.f) return 1.f;
+        const float frac = std::clamp(p.elecCharge / p.elecMaxCharge, 0.f, 1.f);
+        return std::clamp((p.elecMaxOut * frac * p.elecSupplyHpScale) / demand, 0.f, 1.f);
+    }
+    float botAirScale(int botSlot) const {
+        if (botSlot < 0 || botSlot >= static_cast<int>(botPowers.size())) return 1.f;
+        return botPowers[botSlot].configured ? botPowers[botSlot].airScale : 1.f;
+    }
+    bool botCanFireAir(int botSlot) const {
+        if (botSlot < 0 || botSlot >= static_cast<int>(botPowers.size())) return true;
+        const BotPowerPool& p = botPowers[botSlot];
+        if (!p.configured) return true;
+        return p.hasAirTank && p.airMaxOut > 0.f && p.airCharge > 0.f;
+    }
+    void parallelFor(int count, int minChunk, const std::function<void(int, int)>& fn);
+    void stepPowerPools();
+    void applyMagicDrive();
+    void stepBurstMotors();
+    void stepBurstPistons();
+    void stepDebrisGrace();
+    void flushStepImpacts();
+};
+
+void PhysicsWorld::Impl::parallelFor(int count, int minChunk, const std::function<void(int, int)>& fn) {
+    if (count <= 0) return;
+    const int nWorkers = std::max(1, jobs.GetMaxConcurrency());
+    const int chunk = std::max(1, minChunk);
+    const int nJobs = std::min({64, nWorkers, (count + chunk - 1) / chunk});
+    if (nJobs <= 1 || !parallelBarrier) {
+        fn(0, count);
+        return;
+    }
+    JobHandle handles[64];
+    int nCreated = 0;
+    const int perJob = (count + nJobs - 1) / nJobs;
+    for (int j = 0; j < nJobs; ++j) {
+        const int b = j * perJob;
+        if (b >= count) break;
+        const int e = std::min(count, b + perJob);
+        handles[nCreated++] = jobs.CreateJob(
+            "RA2Parallel", Color::sGreen,
+            [&fn, b, e]() { fn(b, e); },
+            1);
+    }
+    if (nCreated == 0) return;
+    parallelBarrier->AddJobs(handles, static_cast<uint>(nCreated));
+    JobHandle::sRemoveDependencies(handles, static_cast<uint>(nCreated), 1);
+    jobs.WaitForJobs(parallelBarrier);
+}
+
+void PhysicsWorld::Impl::applyMagicDrive() {
+    Impl& im = *this;
+    if (im.wheels.empty()) return;
+    BodyInterface& bi = im.system.GetBodyInterface();
+    const NarrowPhaseQuery& nq = im.system.GetNarrowPhaseQuery();
+    const BodyLockInterface& bli = im.system.GetBodyLockInterface();
+    const int nWheels = static_cast<int>(im.wheels.size());
+    im.wheelContacts.resize(nWheels);
+
+    // Phase 1: Parallel read-only wheel ground contact detection across Jolt's thread pool.
+    im.parallelFor(nWheels, 8, [&](int b, int e) {
+        for (int wi = b; wi < e; ++wi) {
+            const MagicWheel& w = im.wheels[wi];
+            WheelContact& wc = im.wheelContacts[wi];
+            wc.grounded = false;
+            wc.dynamicSupport = false;
+            wc.supportId = kInvalidBody;
+            if (w.disabled) continue;
+
+            const BodyID wid(w.wheel), cid(w.chassis);
+            RefConst<Shape> wheelShape;
+            RMat44 wheelTm;
+            Quat rot = Quat::sIdentity();
+            Vec3 pos = Vec3::sZero();
+            CollisionGroup::GroupID myGroup = CollisionGroup::cInvalidGroup;
+            {
+                BodyLockRead lock(bli, wid);
+                if (!lock.Succeeded()) continue;
+                const Body& wb = lock.GetBody();
+                wheelShape = wb.GetShape();
+                wheelTm = wb.GetCenterOfMassTransform();
+                pos = Vec3(wb.GetPosition());
+                rot = wb.GetRotation();
+                myGroup = wb.GetCollisionGroup().GetGroupID();
+            }
+            wc.center = pos + rot * w.localPoint;
+            wc.axis = (rot * w.localAxis).Normalized();
+
+            struct WheelSupportFilter final : public BodyFilter {
+                BodyID selfWheel, selfChassis;
+                CollisionGroup::GroupID group;
+                WheelSupportFilter(BodyID wId, BodyID cId, CollisionGroup::GroupID g)
+                    : selfWheel(wId), selfChassis(cId), group(g) {}
+                bool ShouldCollide(const BodyID& inBodyID) const override {
+                    return inBodyID != selfWheel && inBodyID != selfChassis;
+                }
+                bool ShouldCollideLocked(const Body& inBody) const override {
+                    if (inBody.GetID() == selfWheel || inBody.GetID() == selfChassis) return false;
+                    if (group != CollisionGroup::cInvalidGroup && inBody.GetCollisionGroup().GetGroupID() == group) return false;
+                    return true;
+                }
+            } bodyFilter(wid, cid, myGroup);
+
+            CollideShapeSettings cs;
+            cs.mMaxSeparationDistance = 0.04f;
+            cs.mBackFaceMode = EBackFaceMode::IgnoreBackFaces;
+            AllHitCollisionCollector<CollideShapeCollector> col;
+            nq.CollideShape(wheelShape, Vec3::sReplicate(1.f), wheelTm, cs, RVec3::sZero(), col, {}, {}, bodyFilter);
+            float bestY = 0.2f;
+            BodyID bestSup;
+            for (const CollideShapeResult& hit : col.mHits) {
+                const Vec3 hn = -hit.mPenetrationAxis.Normalized();
+                if (hn.GetY() >= bestY) {
+                    bestY = hn.GetY();
+                    wc.normal = hn;
+                    bestSup = hit.mBodyID2;
+                    wc.supportPt = RVec3(hit.mContactPointOn2);
+                    wc.grounded = true;
+                }
+            }
+            if (wc.grounded && !bestSup.IsInvalid()) {
+                wc.supportId = bestSup.GetIndexAndSequenceNumber();
+                BodyLockRead sl(bli, bestSup);
+                if (sl.Succeeded() && sl.GetBody().GetMotionType() == EMotionType::Dynamic) {
+                    wc.dynamicSupport = true;
+                    wc.supportVel = sl.GetBody().GetPointVelocity(wc.supportPt);
+                } else {
+                    wc.supportVel = Vec3::sZero();
+                }
+            }
+        }
+    });
+
+    // Phase 2: O(W) + O(C) chassis centroid & state gather (reads current mass per step for M3 detachment safety).
+    const size_t nChassis = im.chassisIds.size();
+    im.chassisAggs.resize(nChassis);
+    for (size_t c = 0; c < nChassis; ++c) {
+        ChassisAgg& ag = im.chassisAggs[c];
+        ag = ChassisAgg{};
+        ag.id = im.chassisIds[c];
+        ag.isCar = im.chassisIsCar[c];
+        BodyLockRead cl(bli, BodyID(ag.id));
+        if (cl.Succeeded()) {
+            const Body& cb = cl.GetBody();
+            if (cb.GetMotionProperties()->GetInverseMass() > 0.f)
+                ag.mass = 1.f / cb.GetMotionProperties()->GetInverseMass();
+            ag.com = Vec3(cb.GetCenterOfMassPosition());
+            ag.pv = cb.GetLinearVelocity();
+            ag.av = cb.GetAngularVelocity();
+        }
+    }
+    for (int wi = 0; wi < nWheels; ++wi) {
+        const MagicWheel& w = im.wheels[wi];
+        const WheelContact& wc = im.wheelContacts[wi];
+        if (w.disabled) continue;
+        if (w.chassisIdx < 0 || static_cast<size_t>(w.chassisIdx) >= nChassis) continue;
+        ChassisAgg& ag = im.chassisAggs[w.chassisIdx];
+        ag.allWheelPosSum += wc.center;
+        ++ag.allWheelCount;
+        if (w.steered && wc.grounded) ag.hasSteered = true;
+    }
+
+    // Phase 3: O(W) + O(C) deterministic force application.
+    for (int wi = 0; wi < nWheels; ++wi) {
+        MagicWheel& w = im.wheels[wi];
+        if (w.disabled) continue;
+        const WheelContact& wc = im.wheelContacts[wi];
+        w.grounded = wc.grounded;
+        if (!wc.grounded) {
+            if (w.steered && w.radius > 0.f && std::fabs(w.spin) > 1e-3f) {
+                const float eScale = ((w.botSlot >= 0 && w.elecRate > 0.f) ? im.botElecScale(w.botSlot) : 1.f) * w.hpScale;
+                w.rollAngle = std::fmod(w.rollAngle + (w.spin * w.shaftSpeed * eScale) * kStep, 2000.f * JPH_PI);
+            }
+            continue;
+        }
+        if (w.chassisIdx < 0 || static_cast<size_t>(w.chassisIdx) >= nChassis) continue;
+        ChassisAgg& gc = im.chassisAggs[w.chassisIdx];
+        const BodyID wid(w.wheel), cid(w.chassis);
+
+        if (w.hinge >= 0) {
+            auto* hc = static_cast<HingeConstraint*>(im.constraints[w.hinge].GetPtr());
+            MotorSettings& ms = hc->GetMotorSettings();
+            ms.mMinTorqueLimit = 0.f;
+            ms.mMaxTorqueLimit = 0.f;
+            hc->SetMotorState(EMotorState::Off);
+        }
+        Vec3 dir = wc.axis.Cross(wc.normal);
+        if (dir.LengthSq() < 1e-6f) continue;
+        dir = dir.Normalized();
+
+        const Vec3 cen = gc.allWheelCount > 0 ? (gc.allWheelPosSum / static_cast<float>(gc.allWheelCount)) : wc.center;
+        const Vec3 supportVel = wc.dynamicSupport ? wc.supportVel : Vec3::sZero();
+        gc.supportVelSum += supportVel;
+        gc.groundedPosSum += wc.center;
+        gc.resSum += w.resistance;
+        gc.gripSum += w.gripRaw;
+        if (w.drive != 0.f) gc.anyDrive = true;
+        ++gc.groundedCount;
+
+        const float wheelLoad = 0.25f * gc.mass;
+        const Vec3 relPv = gc.pv - supportVel;
+        const Vec3 contactV = relPv + gc.av.Cross(wc.center - gc.com);
+        if (w.radius > 0.f) {
+            const float roll = contactV.Dot(dir) / w.radius;
+            if (w.steered) {
+                w.rollAngle = std::fmod(w.rollAngle + roll * kStep, 2000.f * JPH_PI);
+            } else {
+                bi.SetAngularVelocity(wid, gc.av + wc.axis * roll);
+            }
+        }
+        const Vec3 cenOff(cen.GetX() - gc.com.GetX(), 0.f, cen.GetZ() - gc.com.GetZ());
+        const Vec3 relCenV = relPv + gc.av.Cross(cenOff);
+        const bool isCar = gc.isCar;
+        Vec3 fwd = dir;
+        Vec3 side = wc.axis - wc.normal * wc.axis.Dot(wc.normal);
+        side = side.LengthSq() > 1e-6f ? side.Normalized() : wc.axis;
+        const float maxF = w.grip * 9.81f * wheelLoad;
+        const float tau = 0.08f;  // seconds to cancel slip at grip 1
+        const float eScale = ((w.botSlot >= 0 && w.elecRate > 0.f) ? im.botElecScale(w.botSlot) : 1.f) * w.hpScale;
+        if (w.driven && !isCar) {
+            constexpr float kWheelFreeSpeed = 10.f;
+            const Vec3 wheelOff(wc.center.GetX() - cen.GetX(), 0.f, wc.center.GetZ() - cen.GetZ());
+            const float rPerp = wheelOff.Cross(fwd).GetY();
+            gc.cmdYawNum += rPerp * (w.spin * eScale * kWheelFreeSpeed);
+            gc.cmdYawDen += rPerp * rPerp;
+            gc.drivenYawGain += (wheelLoad * w.grip / (tau * 1.5f)) * (rPerp * rPerp);
+            gc.maxYawBrake += 0.75f * maxF * std::abs(rPerp);
+        }
+        const Vec3& latRef = isCar ? contactV : relCenV;
+        float latF = std::clamp(-latRef.Dot(side) * wheelLoad * w.grip / tau, -maxF, maxF);
+        Vec3 force = side * latF;
+        if (isCar) {
+            bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(force).GetY(), 0.f));
+        }
+        Vec3 push = Vec3::sZero();
+        if (w.drive == 0.f && w.driven) {
+            force += fwd * std::clamp(-relCenV.Dot(fwd) * wheelLoad * w.grip / (tau * 3.f), -maxF * 0.5f, maxF * 0.5f);
+        } else {
+            const float sgn = w.drive < 0.f ? -1.f : 1.f;
+            const Vec3 d = fwd * sgn;
+            const float driveEff = std::clamp((1.f - w.resistance) / 0.80f, 0.f, 1.25f) * eScale;
+            push = d * (std::abs(w.drive) * w.gripRaw * driveEff);
+            const Vec3 arm = (wc.center - cen) + (cen - gc.com) * 0.25f;
+            const Vec3 torque = arm.Cross(push);
+            bi.AddForce(cid, push);
+            bi.AddTorque(cid, torque);
+            gc.turnCoupleY += torque.GetY();
+        }
+        bi.AddForce(cid, force);
+        if (wc.dynamicSupport) bi.AddForce(BodyID(wc.supportId), -(push + force), wc.supportPt);
+    }
+
+    // Once-per-grounded-chassis linear world/drivetrain drag + light rolling resistance + yaw braking + turn-couple boost.
+    constexpr float kLinDrag = 360.f;
+    constexpr float kRollRes = 0.05f;
+    for (const ChassisAgg& gc : im.chassisAggs) {
+        if (gc.groundedCount <= 0) {
+            if (gc.turnCoupleY != 0.f) {
+                const float yawRate = std::abs(gc.av.GetY());
+                const float boost = 2.f * std::clamp(1.f - yawRate / 2.f, 0.f, 1.f);
+                bi.AddTorque(BodyID(gc.id), Vec3(0.f, gc.turnCoupleY * boost, 0.f));
+            }
+            continue;
+        }
+        const BodyID cid(gc.id);
+        const Vec3 avgCen = gc.groundedPosSum / static_cast<float>(gc.groundedCount);
+        const Vec3 cenOff(avgCen.GetX() - gc.com.GetX(), 0.f, avgCen.GetZ() - gc.com.GetZ());
+        const Vec3 avgSup = gc.supportVelSum / static_cast<float>(gc.groundedCount);
+        const Vec3 v = gc.pv + gc.av.Cross(cenOff) - avgSup;
+        const float vx = v.GetX(), vz = v.GetZ();
+        const float spd = std::hypot(vx, vz);
+        if (spd > 1e-4f) {
+            const float avgRes = gc.resSum / static_cast<float>(gc.groundedCount);
+            const float avgGrip = gc.gripSum / static_cast<float>(gc.groundedCount);
+            const float linDragScale = gc.anyDrive ? 1.0f : avgGrip;
+            const float effRollRes = kRollRes * (avgRes / 0.20f);
+            const float dragMag = (kLinDrag * linDragScale) * spd + effRollRes * gc.mass * 9.81f;
+            bi.AddForce(cid, Vec3(-vx / spd * dragMag, 0.f, -vz / spd * dragMag));
+        }
+        bi.AddTorque(cid, Vec3(0.f, -gc.av.GetY() * 25.f, 0.f));
+        if (gc.drivenYawGain > 0.f && !gc.hasSteered) {
+            const float cmdYaw = gc.cmdYawDen > 1e-4f ? (gc.cmdYawNum / gc.cmdYawDen) : 0.f;
+            const float wy = gc.av.GetY();
+            const bool opposingOrExcess = (cmdYaw == 0.f) || (wy * cmdYaw < 0.f) || (std::abs(wy) > std::abs(cmdYaw));
+            if (opposingOrExcess) {
+                const float excess = (wy * cmdYaw > 0.f) ? (wy - cmdYaw) : wy;
+                const float yawBrake = std::clamp(-excess * gc.drivenYawGain, -gc.maxYawBrake, gc.maxYawBrake);
+                bi.AddTorque(cid, Vec3(0.f, yawBrake, 0.f));
+            }
+        }
+        if (gc.turnCoupleY != 0.f) {
+            const float yawRate = std::abs(gc.av.GetY());
+            const float boost = 2.f * std::clamp(1.f - yawRate / 2.f, 0.f, 1.f);
+            bi.AddTorque(cid, Vec3(0.f, gc.turnCoupleY * boost, 0.f));
+        }
+    }
+}
+
+PhysicsWorld::PhysicsWorld() {
+    if (gRuntimeUsers.fetch_add(1) == 0) gRuntime = new JoltRuntime();
+    m = std::make_unique<Impl>();
+    m->parallelBarrier = m->jobs.CreateBarrier();
+    m->system.Init(/*maxBodies*/ 8192, /*mutexes*/ 0, /*maxPairs*/ 65536, /*maxContacts*/ 65536, m->broadPhase, m->objVsBroad,
+                   m->objPair);
+    m->system.SetGravity(Vec3(0, -9.81f, 0));
+    m->system.SetCombineFriction(combineFriction);
+    // Bots are ~0.5 units tall, so Jolt's default 2 cm slop/contact margin is visible as sinking.
+    PhysicsSettings ps = m->system.GetPhysicsSettings();
+    ps.mPenetrationSlop = 0.002f;
+    ps.mSpeculativeContactDistance = 0.004f;
+    ps.mNumVelocitySteps = 15;
+    ps.mNumPositionSteps = 3;
+    ps.mMaxPenetrationDistance = 0.2f;
+    m->system.SetPhysicsSettings(ps);
+    m->bodyMeta.resize(8192);
+    m->contactListener.owner = m.get();
+    m->system.SetContactListener(&m->contactListener);
+}
+
+PhysicsWorld::~PhysicsWorld() {
+    if (m) m->system.SetContactListener(nullptr);
+    if (m && m->parallelBarrier) {
+        m->jobs.DestroyBarrier(m->parallelBarrier);
+        m->parallelBarrier = nullptr;
+    }
+    m.reset();
+    if (gRuntimeUsers.fetch_sub(1) == 1) {
+        delete gRuntime;
+        gRuntime = nullptr;
+    }
+}
+
+int PhysicsWorld::workerCount() const { return std::max(1, m->jobs.GetMaxConcurrency()); }
+
+void PhysicsWorld::parallelFor(int count, int minChunk, const std::function<void(int, int)>& fn) const {
+    m->parallelFor(count, minChunk, fn);
+}
+
+int PhysicsWorld::advance(float dt) {
+    constexpr int kMaxStepsPerFrame = 16;
+    m->accumulator += std::max(0.f, dt);
+    int n = 0;
+    while (m->accumulator >= kStep && n < kMaxStepsPerFrame) {
+        m->stepDebrisGrace();
+        m->stepPowerPools();
+        m->applyMagicDrive();
+        m->stepBurstMotors();
+        m->stepBurstPistons();
+        m->system.Update(kStep, 1, &m->temp, &m->jobs);
+        m->accumulator -= kStep;
+        ++m->steps;
+        m->flushStepImpacts();
+        ++n;
+    }
+    if (n == kMaxStepsPerFrame) m->accumulator = 0.f;  // fell behind: drop the backlog
+    return n;
+}
+
+std::uint64_t PhysicsWorld::stepCount() const { return m->steps; }
+
+void PhysicsWorld::setGravity(V3 g) { m->system.SetGravity(toJ(g)); }
+
+BodyId PhysicsWorld::addStaticBox(V3 he, V3 pos) {
+    BodyInterface& bi = m->system.GetBodyInterface();
+    BodyCreationSettings s(new BoxShape(toJ(he)), RVec3(pos.x, pos.y, pos.z), Quat::sIdentity(), EMotionType::Static,
+                           Layers::kStatic);
+    Body* b = bi.CreateBody(s);
+    bi.AddBody(b->GetID(), EActivation::DontActivate);
+    if (b->GetID().GetIndex() < m->bodyMeta.size()) m->bodyMeta[b->GetID().GetIndex()] = {-1, true, 0.f, 1.f, {}};
+    ++m->bodies;
+    return b->GetID().GetIndexAndSequenceNumber();
+}
+
+BodyId PhysicsWorld::addStaticMesh(const std::vector<float>& xyz, const std::vector<std::uint32_t>& indices) {
+    VertexList verts;
+    verts.reserve(xyz.size() / 3);
+    for (size_t i = 0; i + 2 < xyz.size(); i += 3) verts.push_back(Float3(xyz[i], xyz[i + 1], xyz[i + 2]));
+    IndexedTriangleList tris;
+    tris.reserve(indices.size() / 3);
+    // Preserve caller-oriented winding for all non-degenerate triangles (+Y floors, -Y ceilings, and inward walls).
+    // Open thin 0-thickness barriers are explicitly double-sided by the loader in main.cpp, so closed arena shells
+    // never emit outward-facing wall twins that can pull thin protruding forks/wedges into wall-floor seams.
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+        const uint32 i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+        const Vec3 a(verts[i0]), b(verts[i1]), c(verts[i2]);
+        const Vec3 n = (b - a).Cross(c - a);
+        if (n.LengthSq() > 1e-12f) tris.push_back(IndexedTriangle(i0, i1, i2));
+    }
+    if (tris.empty()) return kInvalidBody;
+    MeshShapeSettings ms(std::move(verts), std::move(tris));
+    ShapeSettings::ShapeResult sr = ms.Create();
+    if (sr.HasError()) return kInvalidBody;
+    BodyInterface& bi = m->system.GetBodyInterface();
+    BodyCreationSettings s(sr.Get(), RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, Layers::kStatic);
+    s.mFriction = 1.0f;
+    Body* b = bi.CreateBody(s);
+    bi.AddBody(b->GetID(), EActivation::DontActivate);
+    if (b->GetID().GetIndex() < m->bodyMeta.size()) m->bodyMeta[b->GetID().GetIndex()] = {-1, true, 0.f, 1.f, {}};
+    ++m->bodies;
+    return b->GetID().GetIndexAndSequenceNumber();
+}
+
+BodyId PhysicsWorld::addDynamicBox(V3 he, V3 pos, float massKg, float yaw) {
+    BodyInterface& bi = m->system.GetBodyInterface();
+    BodyCreationSettings s(new BoxShape(toJ(he)), RVec3(pos.x, pos.y, pos.z), Quat::sRotation(Vec3::sAxisY(), yaw),
+                           EMotionType::Dynamic, Layers::kMoving);
+    s.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+    s.mMassPropertiesOverride.mMass = massKg;
+    Body* b = bi.CreateBody(s);
+    bi.AddBody(b->GetID(), EActivation::Activate);
+    if (b->GetID().GetIndex() < m->bodyMeta.size()) m->bodyMeta[b->GetID().GetIndex()] = {-1, false, massKg, 1.f, {}};
+    ++m->bodies;
+    return b->GetID().GetIndexAndSequenceNumber();
+}
+
+namespace {
+bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float defaultDensity,
+                        RefConst<Shape>& outShape, std::vector<int>& outSubShapeComp,
+                        std::vector<Vec3>& outHullPts, float& outFriction) {
+    StaticCompoundShapeSettings compound;
+    int added = 0;
+    outFriction = 0.f;
+    outSubShapeComp.clear();
+    outHullPts.clear();
+    for (const PhysicsWorld::HullPart& part : parts) {
+        std::vector<Vec3> pts;
+        pts.reserve(part.xyz.size() / 3);
+        Vec3 lo(1e9f, 1e9f, 1e9f), hi(-1e9f, -1e9f, -1e9f);
+        for (size_t i = 0; i + 2 < part.xyz.size(); i += 3) {
+            Vec3 p(part.xyz[i], part.xyz[i + 1], part.xyz[i + 2]);
+            pts.push_back(p);
+            lo = Vec3::sMin(lo, p);
+            hi = Vec3::sMax(hi, p);
+        }
+        if (pts.size() < 4) continue;
+
+        const float partFriction = part.friction > 0.f ? part.friction : 0.3f;
+        auto make = [&](float density) -> RefConst<Shape> {
+            ConvexHullShapeSettings hull(pts.data(), static_cast<int>(pts.size()), 0.005f);
+            hull.mDensity = density;
+            hull.mMaterial = new FrictionMaterial(partFriction);
+            ShapeSettings::ShapeResult r = hull.Create();
+            if (!r.HasError()) return r.Get();
+            Vec3 he = Vec3::sMax((hi - lo) * 0.5f, Vec3::sReplicate(0.01f));
+            BoxShapeSettings box(he, 0.005f);
+            box.mDensity = density;
+            box.mMaterial = new FrictionMaterial(partFriction);
+            RefConst<Shape> b = box.Create().Get();
+            return new RotatedTranslatedShape((lo + hi) * 0.5f, Quat::sIdentity(), b);
+        };
+        for (const Vec3& p : pts) outHullPts.push_back(p);
+        RefConst<Shape> probe = make(1.f);
+        const float volume = std::max(probe->GetVolume(), 1e-9f);
+        const float mass = part.mass > 0.f ? part.mass : volume * defaultDensity;
+        compound.AddShape(Vec3::sZero(), Quat::sIdentity(), make(mass / volume));
+        outSubShapeComp.push_back(part.compIndex);
+        outFriction = std::max(outFriction, part.friction);
+        ++added;
+    }
+    if (added == 0) return false;
+    ShapeSettings::ShapeResult sr = compound.Create();
+    if (sr.HasError()) return false;
+    outShape = sr.Get();
+    return true;
+}
+}  // namespace
+
+BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 origin, float defaultDensity, int group,
+                                        int subGroup, float ra2MassOverride) {
+    RefConst<Shape> shape;
+    std::vector<int> subShapeComp;
+    std::vector<Vec3> hullPts;
+    float friction = 0.f;
+    if (!buildCompoundShape(parts, defaultDensity, shape, subShapeComp, hullPts, friction)) return kInvalidBody;
+
+    BodyInterface& bi = m->system.GetBodyInterface();
+    BodyCreationSettings s(shape, RVec3(origin.x, origin.y, origin.z), Quat::sIdentity(), EMotionType::Dynamic,
+                           Layers::kMoving);
+    s.mFriction = friction > 0.f ? friction : 0.8f;
+    s.mRestitution = 0.1f;
+    s.mAllowSleeping = false;
+    // Thin arena meshes and fast spinners tunnel with discrete collision.
+    s.mMotionQuality = EMotionQuality::LinearCast;
+    if (group >= 0) {
+        constexpr int kMaxSub = 32;
+        auto& filter = m->groupFilters[group];
+        if (!filter) {
+            filter = new GroupFilterTable(kMaxSub);
+            for (int i = 0; i < kMaxSub; ++i)
+                for (int j = i + 1; j < kMaxSub; ++j) filter->DisableCollision(i, j);
+        }
+        // Reserve subGroup 31 (kMaxSub - 1) exclusively for detaching debris during its parent-ignore grace period.
+        s.mCollisionGroup = CollisionGroup(filter, static_cast<CollisionGroup::GroupID>(group),
+                                           static_cast<CollisionGroup::SubGroupID>(std::min(subGroup, kMaxSub - 2)));
+    }
+    Body* b = bi.CreateBody(s);
+    if (!b) return kInvalidBody;
+    bi.AddBody(b->GetID(), EActivation::Activate);
+    if (b->GetID().GetIndex() < m->bodyMeta.size()) {
+        const float jInvM = b->GetMotionProperties()->GetInverseMass();
+        const float jMass = jInvM > 0.f ? (1.f / jInvM) : 0.f;
+        const float ra2M = ra2MassOverride > 0.f ? ra2MassOverride : jMass;
+        const float invScale = (ra2M > 0.f && jMass > 0.f) ? (jMass / ra2M) : 1.f;
+        m->bodyMeta[b->GetID().GetIndex()] = {group, false, ra2M, invScale, std::move(subShapeComp)};
+    }
+    ++m->bodies;
+    m->hullPoints[b->GetID().GetIndexAndSequenceNumber()] = std::move(hullPts);
+    return b->GetID().GetIndexAndSequenceNumber();
+}
+
+bool PhysicsWorld::rebuildDynamicCompound(BodyId id, const std::vector<HullPart>& parts, float defaultDensity,
+                                          float ra2MassOverride) {
+    if (id == kInvalidBody) return false;
+    BodyInterface& bi = m->system.GetBodyInterface();
+    if (!bi.IsAdded(BodyID(id))) return false;
+
+    RefConst<Shape> newShape;
+    std::vector<int> subShapeComp;
+    std::vector<Vec3> hullPts;
+    float friction = 0.f;
+    if (!buildCompoundShape(parts, defaultDensity, newShape, subShapeComp, hullPts, friction)) return false;
+
+    Vec3 oldCom = Vec3::sZero();
+    {
+        BodyLockRead lock(m->system.GetBodyLockInterface(), BodyID(id));
+        if (!lock.Succeeded()) return false;
+        oldCom = lock.GetBody().GetShape()->GetCenterOfMass();
+    }
+    const Vec3 deltaCom = newShape->GetCenterOfMass() - oldCom;
+    bi.SetShape(BodyID(id), newShape, true, EActivation::Activate);
+
+    const BodyID bid(id);
+    for (Ref<Constraint>& c : m->constraints) {
+        if (!c) continue;
+        c->NotifyShapeChanged(bid, deltaCom);
+        c->ResetWarmStart();
+    }
+    for (Impl::Zone& z : m->zones) {
+        if (!z.disabled && z.hostBody == id) z.localOffset -= deltaCom;
+    }
+
+    const uint32_t idx = bid.GetIndex();
+    if (idx < m->bodyMeta.size()) {
+        BodyLockRead lock(m->system.GetBodyLockInterface(), bid);
+        if (lock.Succeeded() && lock.GetBody().GetMotionProperties()) {
+            const float jInvM = lock.GetBody().GetMotionProperties()->GetInverseMass();
+            const float jMass = jInvM > 0.f ? (1.f / jInvM) : 0.f;
+            const float ra2M = ra2MassOverride > 0.f ? ra2MassOverride : jMass;
+            const float invScale = (ra2M > 0.f && jMass > 0.f) ? (jMass / ra2M) : 1.f;
+            m->bodyMeta[idx].ra2Mass = ra2M;
+            m->bodyMeta[idx].inertiaInvScale = invScale;
+            m->bodyMeta[idx].subShapeComp = std::move(subShapeComp);
+        }
+    }
+    m->hullPoints[id] = std::move(hullPts);
+    return true;
+}
+
+void PhysicsWorld::removeBody(BodyId id) {
+    if (id == kInvalidBody) return;
+    const BodyID bid(id);
+    for (size_t ci = 0; ci < m->constraints.size(); ++ci) {
+        if (!m->constraints[ci]) continue;
+        const auto* tb = static_cast<const TwoBodyConstraint*>(m->constraints[ci].GetPtr());
+        if (tb->GetBody1()->GetID() == bid || tb->GetBody2()->GetID() == bid) {
+            disableConstraint(static_cast<ConstraintId>(ci));
+        }
+    }
+    for (auto& w : m->wheels) {
+        if (w.chassis == id || w.wheel == id) w.disabled = true;
+    }
+    for (auto& bm : m->bursts) {
+        if (bm.bodyA == id || bm.bodyB == id) bm.disabled = true;
+    }
+    for (auto& bp : m->pistons) {
+        if (bp.bodyA == id || bp.bodyB == id) bp.disabled = true;
+    }
+    for (auto& z : m->zones) {
+        if (z.hostBody == id) {
+            z.disabled = true;
+            z.active.clear();
+            z.scratchCurrent.clear();
+        }
+    }
+    m->debrisGrace.erase(
+        std::remove_if(m->debrisGrace.begin(), m->debrisGrace.end(),
+                       [id](const Impl::DebrisGrace& g) { return g.body == id; }),
+        m->debrisGrace.end());
+
+    BodyInterface& bi = m->system.GetBodyInterface();
+    if (bi.IsAdded(bid)) {
+        bi.RemoveBody(bid);
+        bi.DestroyBody(bid);
+        if (m->bodies > 0) --m->bodies;
+    }
+    if (bid.GetIndex() < m->bodyMeta.size()) {
+        m->bodyMeta[bid.GetIndex()] = {-1, true, 0.f, 1.f, {}};
+    }
+    m->hullPoints.erase(id);
+}
+
+BodyId PhysicsWorld::addDebrisCompound(const std::vector<HullPart>& parts, V3 origin, float defaultDensity,
+                                       V3 linearVel, V3 angularVel, int ignoreGroup, float ignoreSecs,
+                                       float ra2MassOverride) {
+    RefConst<Shape> shape;
+    std::vector<int> subShapeComp;
+    std::vector<Vec3> hullPts;
+    float friction = 0.f;
+    if (!buildCompoundShape(parts, defaultDensity, shape, subShapeComp, hullPts, friction)) return kInvalidBody;
+
+    BodyInterface& bi = m->system.GetBodyInterface();
+    BodyCreationSettings s(shape, RVec3(origin.x, origin.y, origin.z), Quat::sIdentity(), EMotionType::Dynamic,
+                           Layers::kMoving);
+    s.mFriction = friction > 0.f ? friction : 0.6f;
+    s.mRestitution = 0.1f;
+    s.mAllowSleeping = true;
+    s.mLinearDamping = 0.08f;
+    s.mAngularDamping = 0.08f;
+    s.mMotionQuality = EMotionQuality::LinearCast;
+    if (ignoreGroup >= 0 && ignoreSecs > 0.f) {
+        constexpr int kMaxSub = 32;
+        auto& filter = m->groupFilters[ignoreGroup];
+        if (!filter) {
+            filter = new GroupFilterTable(kMaxSub);
+            for (int i = 0; i < kMaxSub; ++i)
+                for (int j = i + 1; j < kMaxSub; ++j) filter->DisableCollision(i, j);
+        }
+        s.mCollisionGroup = CollisionGroup(filter, static_cast<CollisionGroup::GroupID>(ignoreGroup),
+                                           static_cast<CollisionGroup::SubGroupID>(kMaxSub - 1));
+    }
+    Body* b = bi.CreateBody(s);
+    if (!b) return kInvalidBody;
+    const BodyId id = b->GetID().GetIndexAndSequenceNumber();
+    bi.AddBody(b->GetID(), EActivation::Activate);
+    bi.SetLinearVelocity(b->GetID(), toJ(linearVel));
+    bi.SetAngularVelocity(b->GetID(), toJ(angularVel));
+    if (b->GetID().GetIndex() < m->bodyMeta.size()) {
+        const float jInvM = b->GetMotionProperties()->GetInverseMass();
+        const float jMass = jInvM > 0.f ? (1.f / jInvM) : 0.f;
+        const float ra2M = ra2MassOverride > 0.f ? ra2MassOverride : jMass;
+        const float invScale = (ra2M > 0.f && jMass > 0.f) ? (jMass / ra2M) : 1.f;
+        // botSlot = -1 -> Arenium debris (damageable=false against *->Arenium, 0.5 scale vs enemy metal/chassis).
+        m->bodyMeta[b->GetID().GetIndex()] = {-1, false, ra2M, invScale, std::move(subShapeComp)};
+    }
+    if (ignoreGroup >= 0 && ignoreSecs > 0.f) {
+        m->debrisGrace.push_back({id, ignoreSecs});
+    }
+    ++m->bodies;
+    m->hullPoints[id] = std::move(hullPts);
+    return id;
+}
+
+PhysicsWorld::ConstraintId PhysicsWorld::addSteerHinge(BodyId a, BodyId b, V3 point, V3 steerAxis, float maxSteerRad) {
+    if (a == kInvalidBody || b == kInvalidBody) return -1;
+    const Vec3 axRaw = toJ(steerAxis);
+    const float axLen = axRaw.Length();
+    if (axLen < 1e-6f) return -1;
+    const Vec3 ax = axRaw / axLen;
+    HingeConstraintSettings hs;
+    hs.mSpace = EConstraintSpace::WorldSpace;
+    hs.mPoint1 = hs.mPoint2 = RVec3(point.x, point.y, point.z);
+    hs.mHingeAxis1 = hs.mHingeAxis2 = ax;
+    hs.mNormalAxis1 = hs.mNormalAxis2 = ax.GetNormalizedPerpendicular();
+    const float lim = std::clamp(std::fabs(maxSteerRad), 0.05f, JPH_PI * 0.49f);
+    hs.mLimitsMin = -lim;
+    hs.mLimitsMax = lim;
+    hs.mMotorSettings.mSpringSettings.mMode = ESpringMode::FrequencyAndDamping;
+    hs.mMotorSettings.mSpringSettings.mFrequency = 10.f;
+    hs.mMotorSettings.mSpringSettings.mDamping = 1.0f;
+    hs.mMotorSettings.mMinTorqueLimit = -800.f;
+    hs.mMotorSettings.mMaxTorqueLimit = 800.f;
+    const BodyID ids[2] = {BodyID(a), BodyID(b)};
+    BodyLockMultiWrite lock(m->system.GetBodyLockInterface(), ids, 2);
+    Body* ba = lock.GetBody(0);
+    Body* bb = lock.GetBody(1);
+    if (!ba || !bb) return -1;
+    auto* hc = static_cast<HingeConstraint*>(hs.Create(*ba, *bb));
+    hc->SetMotorState(EMotorState::Position);
+    hc->SetTargetAngle(0.f);
+    m->system.AddConstraint(hc);
+    m->constraints.push_back(Ref<Constraint>(hc));
+    return static_cast<ConstraintId>(m->constraints.size()) - 1;
+}
+
+PhysicsWorld::WheelId PhysicsWorld::addMagicWheel(BodyId chassis, BodyId wheel, V3 point, V3 axis, ConstraintId hinge,
+                                                  float grip, bool driven, float shaftSpeed, ConstraintId steerHinge,
+                                                  float maxSteerRad, float resistance, int botSlot, float elecRate) {
+    if (chassis == kInvalidBody || wheel == kInvalidBody) return -1;
+    BodyInterface& bi = m->system.GetBodyInterface();
+    const Quat inv = bi.GetRotation(BodyID(wheel)).Conjugated();
+    Impl::MagicWheel w;
+    w.driven = driven;
+    w.gripRaw = std::clamp(grip, 0.25f, 3.5f);
+    w.grip = w.gripRaw * 2.5f;  // tyre grip tuning; rigid-body (hull) friction is unchanged
+    w.resistance = std::clamp(resistance, 0.f, 1.f);
+    w.shaftSpeed = shaftSpeed;
+    w.hinge = hinge;
+    w.steered = steerHinge >= 0;
+    w.steerHinge = steerHinge;
+    w.maxSteer = std::clamp(std::fabs(maxSteerRad), 0.05f, JPH_PI * 0.49f);
+    w.chassis = chassis;
+    w.wheel = wheel;
+    w.botSlot = botSlot;
+    w.elecRate = std::max(0.f, elecRate);
+    w.localPoint = inv * (Vec3(point.x, point.y, point.z) - Vec3(bi.GetPosition(BodyID(wheel))));
+    w.localAxis = (inv * toJ(axis)).Normalized();
+    // Wheel radius = farthest hull point from the spin axis.
+    float r = 0.f;
+    for (const Vec3& p : m->hullPoints[wheel]) {
+        const Vec3 d = p - w.localPoint;
+        r = std::max(r, (d - w.localAxis * d.Dot(w.localAxis)).Length());
+    }
+    w.radius = r;
+    int cIdx = -1;
+    for (size_t i = 0; i < m->chassisIds.size(); ++i) {
+        if (m->chassisIds[i] == chassis) { cIdx = static_cast<int>(i); break; }
+    }
+    if (cIdx < 0) {
+        cIdx = static_cast<int>(m->chassisIds.size());
+        m->chassisIds.push_back(chassis);
+        m->chassisIsCar.push_back(false);
+    }
+    if (w.steered) m->chassisIsCar[cIdx] = true;
+    w.chassisIdx = cIdx;
+    m->wheels.push_back(w);
+    return static_cast<WheelId>(m->wheels.size()) - 1;
+}
+
+void PhysicsWorld::setWheelDrive(WheelId w, float drive, float spin) {
+    if (w < 0 || w >= static_cast<int>(m->wheels.size())) return;
+    auto& mw = m->wheels[w];
+    if (mw.disabled) return;
+    mw.drive = drive;
+    mw.spin = spin;
+    // Wheels keep turning with the throttle even when they slip, so they never look frozen while the bot moves.
+    if (mw.hinge >= 0) {
+        if (mw.grounded) setHingeMotor(mw.hinge, 0.f, 0.f, 0.f);
+        else if (mw.radius > 0.f) {
+            const float sc = ((mw.botSlot >= 0 && mw.elecRate > 0.f) ? m->botElecScale(mw.botSlot) : 1.f) * mw.hpScale;
+            setHingeMotor(mw.hinge, spin * mw.shaftSpeed * sc, spin == 0.f ? 0.f : 15.f * sc, 0.f);
+        }
+    }
+}
+
+float PhysicsWorld::wheelRollAngle(WheelId w) const {
+    if (w < 0 || w >= static_cast<int>(m->wheels.size())) return 0.f;
+    return m->wheels[w].rollAngle;
+}
+
+void PhysicsWorld::setBotPowerSources(int botSlot, float elecMaxCharge, float elecMaxOut,
+                                      float airMaxCharge, float airMaxOut, bool hasBattery, bool hasAirTank) {
+    if (botSlot < 0) return;
+    if (botSlot >= static_cast<int>(m->botPowers.size())) m->botPowers.resize(botSlot + 1);
+    Impl::BotPowerPool& p = m->botPowers[botSlot];
+    p.elecMaxCharge = std::max(0.f, elecMaxCharge);
+    p.elecMaxOut = std::max(0.f, elecMaxOut);
+    p.elecCharge = p.elecMaxCharge;
+    p.elecDemand = 0.f;
+    p.elecSupplyHpScale = 1.f;
+    p.hasBattery = hasBattery && p.elecMaxCharge > 0.f && p.elecMaxOut > 0.f;
+    p.elecScale = p.hasBattery ? 1.f : 0.f;
+    p.airMaxCharge = std::max(0.f, airMaxCharge);
+    p.airMaxOut = std::max(0.f, airMaxOut);
+    p.airCharge = p.airMaxCharge;
+    p.airDemand = 0.f;
+    p.airSupplyHpScale = 1.f;
+    p.hasAirTank = hasAirTank && p.airMaxCharge > 0.f && p.airMaxOut > 0.f;
+    p.airScale = p.hasAirTank ? 1.f : 0.f;
+    p.configured = true;
+}
+
+void PhysicsWorld::setBotPowerHpScale(int botSlot, float elecHpScale, float airHpScale) {
+    if (botSlot < 0 || botSlot >= static_cast<int>(m->botPowers.size())) return;
+    Impl::BotPowerPool& p = m->botPowers[botSlot];
+    p.elecSupplyHpScale = std::clamp(elecHpScale, 0.f, 1.f);
+    p.airSupplyHpScale = std::clamp(airHpScale, 0.f, 1.f);
+}
+
+void PhysicsWorld::updateBotPowerCapacity(int botSlot, float elecMaxCharge, float elecMaxOut,
+                                          float airMaxCharge, float airMaxOut, bool hasBattery, bool hasAirTank) {
+    if (botSlot < 0 || botSlot >= static_cast<int>(m->botPowers.size())) return;
+    Impl::BotPowerPool& p = m->botPowers[botSlot];
+    p.elecMaxCharge = std::max(0.f, elecMaxCharge);
+    p.elecMaxOut = std::max(0.f, elecMaxOut);
+    p.elecCharge = std::min(p.elecCharge, p.elecMaxCharge);
+    p.hasBattery = hasBattery && p.elecMaxCharge > 0.f && p.elecMaxOut > 0.f;
+    if (!p.hasBattery) p.elecScale = 0.f;
+    p.airMaxCharge = std::max(0.f, airMaxCharge);
+    p.airMaxOut = std::max(0.f, airMaxOut);
+    p.airCharge = std::min(p.airCharge, p.airMaxCharge);
+    p.hasAirTank = hasAirTank && p.airMaxCharge > 0.f && p.airMaxOut > 0.f;
+    if (!p.hasAirTank) p.airScale = 0.f;
+}
+
+void PhysicsWorld::setHingeHpScale(ConstraintId c, float hpScale) {
+    if (c < 0 || c >= static_cast<int>(m->hingePowers.size()) || c >= static_cast<int>(m->constraints.size())) return;
+    if (!m->constraints[c]) return;
+    Impl::PoweredJoint& hp = m->hingePowers[c];
+    if (hp.disabled) return;
+    hp.hpScale = std::clamp(hpScale, 0.f, 1.f);
+    const float sc = ((hp.botSlot >= 0 && hp.rate > 0.f) ? m->botElecScale(hp.botSlot) : 1.f) * hp.hpScale;
+    auto* h = static_cast<HingeConstraint*>(m->constraints[c].GetPtr());
+    MotorSettings& ms = h->GetMotorSettings();
+    ms.mMinTorqueLimit = -hp.cmdLimit * sc;
+    ms.mMaxTorqueLimit = hp.cmdLimit * sc;
+    h->SetTargetAngularVelocity(hp.cmdVel * sc);
+}
+
+void PhysicsWorld::setSliderHpScale(ConstraintId c, float hpScale) {
+    if (c < 0 || c >= static_cast<int>(m->sliderPowers.size()) || c >= static_cast<int>(m->constraints.size())) return;
+    if (!m->constraints[c]) return;
+    Impl::PoweredJoint& sp = m->sliderPowers[c];
+    if (sp.disabled) return;
+    sp.hpScale = std::clamp(hpScale, 0.f, 1.f);
+    const float sc = ((sp.botSlot >= 0 && sp.rate > 0.f) ? m->botAirScale(sp.botSlot) : 1.f) * sp.hpScale;
+    auto* s = static_cast<SliderConstraint*>(m->constraints[c].GetPtr());
+    MotorSettings& ms = s->GetMotorSettings();
+    ms.mMinForceLimit = -sp.cmdLimit * sc;
+    ms.mMaxForceLimit = sp.cmdLimit * sc;
+    s->SetTargetVelocity(sp.cmdVel * sc);
+}
+
+void PhysicsWorld::setWheelHpScale(WheelId w, float hpScale) {
+    if (w < 0 || w >= static_cast<int>(m->wheels.size())) return;
+    m->wheels[w].hpScale = std::clamp(hpScale, 0.f, 1.f);
+}
+
+void PhysicsWorld::setBurstMotorHpScale(BurstId id, float hpScale) {
+    if (id < 0 || id >= static_cast<int>(m->bursts.size())) return;
+    m->bursts[id].hpScale = std::clamp(hpScale, 0.f, 1.f);
+}
+
+void PhysicsWorld::setBurstPistonHpScale(PistonId id, float hpScale) {
+    if (id < 0 || id >= static_cast<int>(m->pistons.size())) return;
+    m->pistons[id].hpScale = std::clamp(hpScale, 0.f, 1.f);
+}
+
+void PhysicsWorld::disableConstraint(ConstraintId c) {
+    if (c < 0 || c >= static_cast<int>(m->constraints.size())) return;
+    if (m->constraints[c]) {
+        m->system.RemoveConstraint(m->constraints[c]);
+        m->constraints[c] = nullptr;
+    }
+    if (c < static_cast<int>(m->hingePowers.size())) m->hingePowers[c].disabled = true;
+    if (c < static_cast<int>(m->sliderPowers.size())) m->sliderPowers[c].disabled = true;
+}
+
+void PhysicsWorld::disableWheel(WheelId w) {
+    if (w < 0 || w >= static_cast<int>(m->wheels.size())) return;
+    auto& mw = m->wheels[w];
+    mw.disabled = true;
+    mw.drive = 0.f;
+    mw.spin = 0.f;
+    mw.grounded = false;
+    if (mw.hinge >= 0) disableConstraint(mw.hinge);
+    if (mw.steerHinge >= 0) disableConstraint(mw.steerHinge);
+}
+
+void PhysicsWorld::disableBurstMotor(BurstId id) {
+    if (id < 0 || id >= static_cast<int>(m->bursts.size())) return;
+    m->bursts[id].disabled = true;
+    m->bursts[id].fireRequested = false;
+    if (m->bursts[id].constraint >= 0) disableConstraint(m->bursts[id].constraint);
+}
+
+void PhysicsWorld::disableBurstPiston(PistonId id) {
+    if (id < 0 || id >= static_cast<int>(m->pistons.size())) return;
+    m->pistons[id].disabled = true;
+    m->pistons[id].fireRequested = false;
+    if (m->pistons[id].constraint >= 0) disableConstraint(m->pistons[id].constraint);
+}
+
+void PhysicsWorld::disableZone(ZoneId zone) {
+    if (zone < 0 || zone >= static_cast<int>(m->zones.size())) return;
+    m->zones[zone].disabled = true;
+    m->zones[zone].active.clear();
+    m->zones[zone].scratchCurrent.clear();
+}
+
+PhysicsWorld::BotPowerStatus PhysicsWorld::botPowerStatus(int botSlot) const {
+    BotPowerStatus s{};
+    if (botSlot < 0 || botSlot >= static_cast<int>(m->botPowers.size())) return s;
+    const Impl::BotPowerPool& p = m->botPowers[botSlot];
+    s.elecCharge = p.elecCharge;
+    s.elecMaxCharge = p.elecMaxCharge;
+    s.elecMaxOut = p.elecMaxOut;
+    s.elecDemand = p.elecDemand;
+    s.elecScale = p.elecScale;
+    s.airCharge = p.airCharge;
+    s.airMaxCharge = p.airMaxCharge;
+    s.airMaxOut = p.airMaxOut;
+    s.airDemand = p.airDemand;
+    s.airScale = p.airScale;
+    s.hasBattery = p.hasBattery;
+    s.hasAirTank = p.hasAirTank;
+    return s;
+}
+
+void PhysicsWorld::setWheelSteer(WheelId w, float angleRad) {
+    if (w < 0 || w >= static_cast<int>(m->wheels.size())) return;
+    const auto& mw = m->wheels[w];
+    if (mw.disabled || mw.steerHinge < 0 || mw.steerHinge >= static_cast<int>(m->constraints.size()) || !m->constraints[mw.steerHinge]) return;
+    const float clamped = std::clamp(angleRad, -mw.maxSteer, mw.maxSteer);
+    auto* hc = static_cast<HingeConstraint*>(m->constraints[mw.steerHinge].GetPtr());
+    if (std::fabs(clamped) > 1e-3f) {
+        BodyInterface& bi = m->system.GetBodyInterface();
+        bi.ActivateBody(BodyID(mw.chassis));
+        bi.ActivateBody(BodyID(mw.wheel));
+    }
+    const float eScale = (mw.botSlot >= 0 && mw.elecRate > 0.f) ? m->botElecScale(mw.botSlot) : 1.f;
+    const float sc = eScale * mw.hpScale;
+    MotorSettings& ms = hc->GetMotorSettings();
+    ms.mMinTorqueLimit = -800.f * sc;
+    ms.mMaxTorqueLimit = 800.f * sc;
+    hc->SetMotorState(EMotorState::Position);
+    hc->SetTargetAngle(clamped);
+}
+
+void PhysicsWorld::setMagicMaxSpeed(float v) { m->maxSpeed = std::max(v, 0.1f); }
+
+PhysicsWorld::ZoneId PhysicsWorld::addZone(const std::vector<float>& xyz, BodyId hostBody, int ignoreGroup) {
+    if (xyz.size() < 9) return -1;
+    Vec3 lo(1e9f, 1e9f, 1e9f), hi(-1e9f, -1e9f, -1e9f);
+    for (size_t i = 0; i + 2 < xyz.size(); i += 3) {
+        Vec3 p(xyz[i], xyz[i + 1], xyz[i + 2]);
+        lo = Vec3::sMin(lo, p);
+        hi = Vec3::sMax(hi, p);
+    }
+    const Vec3 center = 0.5f * (lo + hi);
+    Array<Vec3> pts;
+    pts.reserve(xyz.size() / 3);
+    for (size_t i = 0; i + 2 < xyz.size(); i += 3) {
+        pts.push_back(Vec3(xyz[i], xyz[i + 1], xyz[i + 2]) - center);
+    }
+    ShapeSettings::ShapeResult sr = ConvexHullShapeSettings(pts, 0.01f).Create();
+    if (sr.HasError()) {
+        const Vec3 he = Vec3::sMax(0.5f * (hi - lo), Vec3::sReplicate(0.05f));
+        sr = BoxShapeSettings(he).Create();
+        if (sr.HasError()) return -1;
+    }
+    Impl::Zone z;
+    z.shape = sr.Get();
+    z.hostBody = hostBody;
+    z.localOffset = center;
+    z.ignoreGroup = ignoreGroup;
+    if (hostBody != kInvalidBody) {
+        BodyLockRead lock(m->system.GetBodyLockInterface(), BodyID(hostBody));
+        if (lock.Succeeded()) {
+            z.localOffset -= lock.GetBody().GetShape()->GetCenterOfMass();
+        }
+    }
+    m->zones.push_back(std::move(z));
+    return static_cast<ZoneId>(m->zones.size() - 1);
+}
+
+std::vector<PhysicsWorld::ZoneEvent> PhysicsWorld::updateZones() {
+    std::vector<ZoneEvent> events;
+    const int nZones = static_cast<int>(m->zones.size());
+    if (nZones == 0) return events;
+    const NarrowPhaseQuery& nq = m->system.GetNarrowPhaseQuery();
+    const BodyLockInterface& bli = m->system.GetBodyLockInterface();
+
+    // Phase 1: Parallel read-only zone CollideShape queries.
+    m->parallelFor(nZones, 4, [&](int b, int e) {
+        for (int zoneId = b; zoneId < e; ++zoneId) {
+            Impl::Zone& z = m->zones[zoneId];
+            z.scratchCurrent.clear();
+            if (z.disabled) continue;
+            RMat44 zoneTm = RMat44::sTranslation(RVec3(z.localOffset));
+            if (z.hostBody != kInvalidBody) {
+                BodyLockRead lock(bli, BodyID(z.hostBody));
+                if (!lock.Succeeded()) continue;
+                zoneTm = lock.GetBody().GetCenterOfMassTransform() * Mat44::sTranslation(z.localOffset);
+            }
+            struct ZoneBodyFilter final : public BodyFilter {
+                int ignoreGroup;
+                explicit ZoneBodyFilter(int ig) : ignoreGroup(ig) {}
+                bool ShouldCollideLocked(const Body& inBody) const override {
+                    if (ignoreGroup < 0) return true;
+                    const auto grp = inBody.GetCollisionGroup().GetGroupID();
+                    return grp == CollisionGroup::cInvalidGroup || static_cast<int>(grp) != ignoreGroup;
+                }
+            } bodyFilter(z.ignoreGroup);
+            AllHitCollisionCollector<CollideShapeCollector> col;
+            nq.CollideShape(z.shape, Vec3::sReplicate(1.f), zoneTm, CollideShapeSettings{}, RVec3::sZero(), col,
+                            SpecifiedBroadPhaseLayerFilter(BroadLayers::kMoving),
+                            SpecifiedObjectLayerFilter(Layers::kMoving), bodyFilter);
+            for (const CollideShapeResult& hit : col.mHits) {
+                int grp = -1;
+                bool isChassis = false;
+                {
+                    BodyLockRead lock(bli, hit.mBodyID2);
+                    if (!lock.Succeeded()) continue;
+                    const CollisionGroup& cg = lock.GetBody().GetCollisionGroup();
+                    if (cg.GetGroupID() == CollisionGroup::cInvalidGroup || cg.GetSubGroupID() >= 31) continue;
+                    grp = static_cast<int>(cg.GetGroupID());
+                    isChassis = cg.GetSubGroupID() == 0;
+                }
+                bool found = false;
+                for (auto& p : z.scratchCurrent) {
+                    if (p.first == grp) {
+                        p.second = p.second || isChassis;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) z.scratchCurrent.push_back({grp, isChassis});
+            }
+        }
+    });
+
+    // Phase 2: Sequential deterministic enter/exit diff.
+    for (int zoneId = 0; zoneId < nZones; ++zoneId) {
+        Impl::Zone& z = m->zones[zoneId];
+        for (const auto& cur : z.scratchCurrent) {
+            bool wasActive = false;
+            for (const auto& prev : z.active) {
+                if (prev.first == cur.first) { wasActive = true; break; }
+            }
+            if (!wasActive) events.push_back({zoneId, 1, cur.first, cur.second});
+        }
+        for (const auto& prev : z.active) {
+            bool stillActive = false;
+            for (const auto& cur : z.scratchCurrent) {
+                if (cur.first == prev.first) { stillActive = true; break; }
+            }
+            if (!stillActive) events.push_back({zoneId, -1, prev.first, prev.second});
+        }
+        std::swap(z.active, z.scratchCurrent);
+    }
+    return events;
+}
+
+bool PhysicsWorld::isZoneOccupied(ZoneId zone) const {
+    return zone >= 0 && zone < static_cast<int>(m->zones.size()) && !m->zones[zone].active.empty();
+}
+
+std::vector<int> PhysicsWorld::zoneOccupants(ZoneId zone) const {
+    std::vector<int> out;
+    if (zone < 0 || zone >= static_cast<int>(m->zones.size())) return out;
+    out.reserve(m->zones[zone].active.size());
+    for (const auto& p : m->zones[zone].active) out.push_back(p.first);
+    return out;
+}
+
+PhysicsWorld::ConstraintId PhysicsWorld::addHinge(BodyId a, BodyId b, V3 point, V3 axis, int botSlot, float elecRate) {
+    if (a == kInvalidBody || b == kInvalidBody) return -1;
+    const Vec3 ax = toJ(axis).Normalized();
+    HingeConstraintSettings hs;
+    hs.mSpace = EConstraintSpace::WorldSpace;
+    hs.mPoint1 = hs.mPoint2 = RVec3(point.x, point.y, point.z);
+    hs.mHingeAxis1 = hs.mHingeAxis2 = ax;
+    hs.mNormalAxis1 = hs.mNormalAxis2 = ax.GetNormalizedPerpendicular();
+    hs.mMotorSettings.mMinTorqueLimit = 0.f;
+    hs.mMotorSettings.mMaxTorqueLimit = 0.f;
+    const BodyID ids[2] = {BodyID(a), BodyID(b)};
+    BodyLockMultiWrite lock(m->system.GetBodyLockInterface(), ids, 2);
+    Body* ba = lock.GetBody(0);
+    Body* bb = lock.GetBody(1);
+    if (!ba || !bb) return -1;
+    Constraint* c = hs.Create(*ba, *bb);
+    m->system.AddConstraint(c);
+    m->constraints.push_back(Ref<Constraint>(c));
+    const ConstraintId cid = static_cast<ConstraintId>(m->constraints.size()) - 1;
+    if (cid >= static_cast<int>(m->hingePowers.size())) m->hingePowers.resize(cid + 1);
+    m->hingePowers[cid] = {botSlot, std::max(0.f, elecRate), 0.f, 0.f, 0.f};
+    return cid;
+}
+
+void PhysicsWorld::setHingeMotor(ConstraintId c, float w, float maxTorque, float throttleFrac) {
+    if (c < 0 || c >= static_cast<int>(m->constraints.size()) || !m->constraints[c]) return;
+    float sc = 1.f;
+    if (c < static_cast<int>(m->hingePowers.size())) {
+        Impl::PoweredJoint& hp = m->hingePowers[c];
+        if (hp.disabled) return;
+        hp.cmdVel = w;
+        hp.cmdLimit = maxTorque;
+        hp.demandFrac = (throttleFrac >= 0.f) ? std::clamp(throttleFrac, 0.f, 1.f)
+                                              : ((std::fabs(w) > 1e-3f && maxTorque > 0.f) ? 1.f : 0.f);
+        if (hp.botSlot >= 0 && hp.rate > 0.f) sc = m->botElecScale(hp.botSlot);
+        sc *= hp.hpScale;
+    }
+    auto* h = static_cast<HingeConstraint*>(m->constraints[c].GetPtr());
+    MotorSettings& ms = h->GetMotorSettings();
+    ms.mMinTorqueLimit = -maxTorque * sc;
+    ms.mMaxTorqueLimit = maxTorque * sc;
+    h->SetMotorState(EMotorState::Velocity);
+    h->SetTargetAngularVelocity(w * sc);
+}
+
+PhysicsWorld::BurstId PhysicsWorld::addBurstMotor(ConstraintId hinge, BodyId bodyA, BodyId bodyB, float sweep,
+                                                  float fireSpeed, float fireTorque, float retractSpeed,
+                                                  float retractTorque, float holdSecs, int botSlot, float elecRate) {
+    if (hinge < 0 || hinge >= static_cast<int>(m->constraints.size())) return -1;
+    sweep = std::clamp(sweep, -JPH_PI + 0.01f, JPH_PI - 0.01f);
+    auto* h = static_cast<HingeConstraint*>(m->constraints[hinge].GetPtr());
+    h->SetLimits(0.f, 0.f);
+    h->SetMotorState(EMotorState::Off);
+    Impl::BurstActuator bm;
+    bm.constraint = hinge;
+    bm.bodyA = bodyA;
+    bm.bodyB = bodyB;
+    bm.target = sweep;
+    bm.fireSpeed = std::max(0.1f, fireSpeed);
+    bm.fireLimit = std::max(0.f, fireTorque);
+    bm.retractSpeed = std::max(0.1f, retractSpeed);
+    bm.retractLimit = std::max(0.f, retractTorque);
+    bm.holdSecs = std::max(0.f, holdSecs);
+    bm.drainWindow = 0.60f;  // RA2 BurstMotor::vt[2] (0x446810) active draw timer = 0.6s
+    bm.locked = true;
+    bm.botSlot = botSlot;
+    bm.powerRate = std::max(0.f, elecRate);
+    m->bursts.push_back(bm);
+    return static_cast<BurstId>(m->bursts.size()) - 1;
+}
+
+void PhysicsWorld::triggerBurstMotor(BurstId id, bool fire) {
+    if (id < 0 || id >= static_cast<int>(m->bursts.size())) return;
+    Impl::BurstActuator& bm = m->bursts[id];
+    if (bm.disabled || bm.constraint < 0 || bm.constraint >= static_cast<int>(m->constraints.size()) || !m->constraints[bm.constraint]) return;
+    const float readyTol = std::clamp(std::fabs(bm.target) * 0.06f, 0.03f, 0.08f);
+    const bool nearStart = bm.locked || std::fabs(hingeAngle(bm.constraint)) <= readyTol;
+    if (fire && bm.state == BurstState::Idle && nearStart) bm.fireRequested = true;
+}
+
+PhysicsWorld::BurstState PhysicsWorld::burstMotorState(BurstId id) const {
+    if (id < 0 || id >= static_cast<int>(m->bursts.size()) || m->bursts[id].disabled) return BurstState::Idle;
+    return m->bursts[id].state;
+}
+
+float PhysicsWorld::hingeAngle(ConstraintId c) const {
+    if (c < 0 || c >= static_cast<int>(m->constraints.size()) || !m->constraints[c]) return 0.f;
+    return static_cast<const HingeConstraint*>(m->constraints[c].GetPtr())->GetCurrentAngle();
+}
+
+PhysicsWorld::ConstraintId PhysicsWorld::addSlider(BodyId a, BodyId b, V3 axis, float lo, float hi,
+                                                   float maxFrictionForce, int botSlot, float airRate) {
+    if (a == kInvalidBody || b == kInvalidBody) return -1;
+    const Vec3 axRaw = toJ(axis);
+    const float axLen = axRaw.Length();
+    if (axLen < 1e-6f) return -1;
+    const Vec3 ax = axRaw / axLen;
+    SliderConstraintSettings ss;
+    ss.mSpace = EConstraintSpace::WorldSpace;
+    ss.mAutoDetectPoint = true;
+    ss.mSliderAxis1 = ss.mSliderAxis2 = ax;
+    ss.mNormalAxis1 = ss.mNormalAxis2 = ax.GetNormalizedPerpendicular();
+    ss.mLimitsMin = std::min(0.f, lo);
+    ss.mLimitsMax = std::max(0.f, hi);
+    ss.mMaxFrictionForce = std::max(0.f, maxFrictionForce);
+    ss.mMotorSettings.mMinForceLimit = 0.f;
+    ss.mMotorSettings.mMaxForceLimit = 0.f;
+    const BodyID ids[2] = {BodyID(a), BodyID(b)};
+    BodyLockMultiWrite lock(m->system.GetBodyLockInterface(), ids, 2);
+    Body* ba = lock.GetBody(0);
+    Body* bb = lock.GetBody(1);
+    if (!ba || !bb) return -1;
+    Constraint* c = ss.Create(*ba, *bb);
+    m->system.AddConstraint(c);
+    m->constraints.push_back(Ref<Constraint>(c));
+    const ConstraintId cid = static_cast<ConstraintId>(m->constraints.size()) - 1;
+    if (cid >= static_cast<int>(m->sliderPowers.size())) m->sliderPowers.resize(cid + 1);
+    m->sliderPowers[cid] = {botSlot, std::max(0.f, airRate), 0.f, 0.f, 0.f};
+    return cid;
+}
+
+void PhysicsWorld::setSliderMotor(ConstraintId c, float velocity, float maxForce, float throttleFrac) {
+    if (c < 0 || c >= static_cast<int>(m->constraints.size()) || !m->constraints[c]) return;
+    float sc = 1.f;
+    if (c < static_cast<int>(m->sliderPowers.size())) {
+        Impl::PoweredJoint& sp = m->sliderPowers[c];
+        if (sp.disabled) return;
+        sp.cmdVel = velocity;
+        sp.cmdLimit = maxForce;
+        sp.demandFrac = (throttleFrac >= 0.f) ? std::clamp(throttleFrac, 0.f, 1.f)
+                                              : ((std::fabs(velocity) > 1e-3f && maxForce > 0.f) ? 1.f : 0.f);
+        if (sp.botSlot >= 0 && sp.rate > 0.f) sc = m->botAirScale(sp.botSlot);
+        sc *= sp.hpScale;
+    }
+    auto* s = static_cast<SliderConstraint*>(m->constraints[c].GetPtr());
+    MotorSettings& ms = s->GetMotorSettings();
+    ms.mMinForceLimit = -maxForce * sc;
+    ms.mMaxForceLimit = maxForce * sc;
+    s->SetMotorState(EMotorState::Velocity);
+    s->SetTargetVelocity(velocity * sc);
+}
+
+float PhysicsWorld::sliderPosition(ConstraintId c) const {
+    if (c < 0 || c >= static_cast<int>(m->constraints.size()) || !m->constraints[c]) return 0.f;
+    return static_cast<const SliderConstraint*>(m->constraints[c].GetPtr())->GetCurrentPosition();
+}
+
+PhysicsWorld::PistonId PhysicsWorld::addBurstPiston(ConstraintId slider, BodyId bodyA, BodyId bodyB, float stroke,
+                                                    float fireSpeed, float fireForce, float retractSpeed,
+                                                    float retractForce, float holdSecs, float cooldownSecs,
+                                                    int botSlot, float airRate) {
+    if (slider < 0 || slider >= static_cast<int>(m->constraints.size())) return -1;
+    stroke = std::max(0.f, stroke);
+    auto* s = static_cast<SliderConstraint*>(m->constraints[slider].GetPtr());
+    s->SetLimits(0.f, stroke);
+    Impl::BurstActuator bp;
+    bp.constraint = slider;
+    bp.bodyA = bodyA;
+    bp.bodyB = bodyB;
+    bp.target = stroke;
+    bp.fireSpeed = std::max(0.1f, fireSpeed);
+    bp.fireLimit = std::max(0.f, fireForce);
+    bp.retractSpeed = std::max(0.1f, retractSpeed);
+    bp.retractLimit = std::max(0.f, retractForce);
+    bp.holdSecs = std::max(0.f, holdSecs);
+    bp.cooldownSecs = std::max(0.f, cooldownSecs);
+    bp.drainWindow = 0.25f;  // RA2 BurstPiston (0x448750) active draw timer = 0.25s
+    bp.botSlot = botSlot;
+    bp.powerRate = std::max(0.f, airRate);
+    m->pistons.push_back(bp);
+    return static_cast<PistonId>(m->pistons.size()) - 1;
+}
+
+void PhysicsWorld::triggerBurstPiston(PistonId id, bool fire) {
+    if (id < 0 || id >= static_cast<int>(m->pistons.size())) return;
+    Impl::BurstActuator& bp = m->pistons[id];
+    if (!bp.disabled && fire && bp.state == BurstState::Idle && bp.cooldownTimer <= 0.f && m->botCanFireAir(bp.botSlot))
+        bp.fireRequested = true;
+}
+
+PhysicsWorld::BurstState PhysicsWorld::burstPistonState(PistonId id) const {
+    if (id < 0 || id >= static_cast<int>(m->pistons.size()) || m->pistons[id].disabled) return BurstState::Idle;
+    return m->pistons[id].state;
+}
+
+bool PhysicsWorld::burstPistonReady(PistonId id) const {
+    if (id < 0 || id >= static_cast<int>(m->pistons.size())) return false;
+    const Impl::BurstActuator& bp = m->pistons[id];
+    return !bp.disabled && bp.state == BurstState::Idle && bp.cooldownTimer <= 0.f && m->botCanFireAir(bp.botSlot);
+}
+
+namespace {
+template <typename DriveFn, typename LockFn>
+void stepBurstActuator(BodyInterface& bi, PhysicsWorld::BurstState& state, float& timer, bool& fireRequested,
+                       bool& locked, float& cooldownTimer, float cooldownSecs, float& drainTimer, float drainWindow,
+                       BodyId bodyA, BodyId bodyB, float target, float cur, float fireSpeed, float fireLimit,
+                       float retractSpeed, float retractLimit, float holdSecs, float dt, float fireTol, float retractTol,
+                       float latchTol, float minFireTime, float minRetractTime, float fireDenom, float retractDenom,
+                       DriveFn&& drive, LockFn&& setLocked) {
+    if (cooldownTimer > 0.f) cooldownTimer = std::max(0.f, cooldownTimer - dt);
+    const bool wasIdle = (state == PhysicsWorld::BurstState::Idle);
+    if (!wasIdle && drainTimer > 0.f) drainTimer = std::max(0.f, drainTimer - dt);
+    auto driveHold = [&](float goal, float maxSpeed, float maxLim) {
+        const float err = goal - cur;
+        const float v = std::clamp(err * 30.f, -maxSpeed, maxSpeed);
+        drive(v, maxLim);
+    };
+    auto wakeBoth = [&]() {
+        if (bodyA != kInvalidBody) bi.ActivateBody(BodyID(bodyA));
+        if (bodyB != kInvalidBody) bi.ActivateBody(BodyID(bodyB));
+    };
+    if (std::fabs(target) < 1e-3f) {
+        if (latchTol > 0.f) {
+            if (!locked) setLocked(true);
+        } else {
+            driveHold(0.f, retractSpeed, retractLimit);
+        }
+        return;
+    }
+    const float dir = target >= 0.f ? 1.f : -1.f;
+    const float absTarget = std::fabs(target);
+    if (state == PhysicsWorld::BurstState::Idle) {
+        const float readyTol = (latchTol > 0.f) ? std::max(latchTol * 1.25f, 0.04f) : 0.f;
+        const bool nearStart = (latchTol <= 0.f) || locked || (std::fabs(cur) <= readyTol);
+        if (fireRequested && cooldownTimer <= 0.f && nearStart) {
+            if (locked) setLocked(false);
+            state = PhysicsWorld::BurstState::Firing;
+            timer = 0.f;
+            cooldownTimer = cooldownSecs;
+            drainTimer = drainWindow;
+            fireRequested = false;
+            wakeBoth();
+        } else {
+            fireRequested = false;
+            if (latchTol > 0.f) {
+                const float relockTol = std::min(latchTol * 0.5f, 0.02f);
+                if (locked) {
+                    if (std::fabs(cur) <= latchTol) return;
+                    setLocked(false);
+                } else if (std::fabs(cur) <= relockTol) {
+                    setLocked(true);
+                    return;
+                }
+                wakeBoth();
+                driveHold(0.f, retractSpeed, retractLimit);
+                return;
+            } else {
+                driveHold(0.f, retractSpeed, retractLimit);
+                return;
+            }
+        }
+    }
+    if (locked) setLocked(false);
+    if (state == PhysicsWorld::BurstState::Firing) {
+        timer += dt;
+        fireRequested = false;
+        wakeBoth();
+        const float rem = (target - cur) * dir;
+        const float maxFireTime = std::max(minFireTime, (absTarget / std::max(fireSpeed, fireDenom)) * 3.0f);
+        drive(dir * fireSpeed, fireLimit);
+        if (rem <= fireTol || timer >= maxFireTime) {
+            state = PhysicsWorld::BurstState::Holding;
+            timer = 0.f;
+        }
+    } else if (state == PhysicsWorld::BurstState::Holding) {
+        timer += dt;
+        fireRequested = false;
+        wakeBoth();
+        driveHold(target, retractSpeed, retractLimit);
+        if (timer >= holdSecs) {
+            state = PhysicsWorld::BurstState::Retracting;
+            timer = 0.f;
+        }
+    } else if (state == PhysicsWorld::BurstState::Retracting) {
+        timer += dt;
+        fireRequested = false;
+        wakeBoth();
+        driveHold(0.f, retractSpeed, retractLimit);
+        const float doneTol = latchTol > 0.f ? std::min(retractTol, std::min(latchTol * 0.5f, 0.02f)) : retractTol;
+        const float maxRetractTime = std::max(minRetractTime, (absTarget / std::max(retractSpeed, retractDenom)) * 3.0f);
+        if ((std::fabs(cur) <= doneTol && timer >= 0.05f) || timer >= maxRetractTime) {
+            state = PhysicsWorld::BurstState::Idle;
+            timer = 0.f;
+            if (latchTol > 0.f && std::fabs(cur) <= latchTol) setLocked(true);
+        }
+    }
+}
+}  // namespace
+
+void PhysicsWorld::Impl::stepPowerPools() {
+    if (botPowers.empty()) return;
+    for (BotPowerPool& p : botPowers) {
+        p.elecDemand = 0.f;
+        p.airDemand = 0.f;
+    }
+    auto addElec = [&](int slot, float d) {
+        if (slot >= 0 && slot < static_cast<int>(botPowers.size()) && botPowers[slot].configured)
+            botPowers[slot].elecDemand += d;
+    };
+    auto addAir = [&](int slot, float d) {
+        if (slot >= 0 && slot < static_cast<int>(botPowers.size()) && botPowers[slot].configured)
+            botPowers[slot].airDemand += d;
+    };
+    auto isBurstDraining = [](const BurstActuator& b) {
+        return b.powerRate > 0.f &&
+               (b.drainTimer > 0.f || (b.state == BurstState::Idle && b.fireRequested && b.cooldownTimer <= 0.f));
+    };
+    for (const MagicWheel& w : wheels) {
+        if (!w.disabled && w.botSlot >= 0 && w.elecRate > 0.f && (std::fabs(w.drive) > 1e-3f || std::fabs(w.spin) > 1e-3f)) {
+            const float th = (std::fabs(w.spin) > 1e-3f) ? std::clamp(std::fabs(w.spin), 0.f, 1.f) : 1.f;
+            addElec(w.botSlot, w.elecRate * th);
+        }
+    }
+    for (const PoweredJoint& hp : hingePowers) {
+        if (!hp.disabled && hp.botSlot >= 0 && hp.rate > 0.f && hp.demandFrac > 0.f) addElec(hp.botSlot, hp.rate * hp.demandFrac);
+    }
+    for (const BurstActuator& bm : bursts) {
+        if (!bm.disabled && bm.botSlot >= 0 && isBurstDraining(bm)) addElec(bm.botSlot, bm.powerRate);
+    }
+    for (const PoweredJoint& sp : sliderPowers) {
+        if (!sp.disabled && sp.botSlot >= 0 && sp.rate > 0.f && sp.demandFrac > 0.f) addAir(sp.botSlot, sp.rate * sp.demandFrac);
+    }
+    for (const BurstActuator& bp : pistons) {
+        if (!bp.disabled && bp.botSlot >= 0 && isBurstDraining(bp)) addAir(bp.botSlot, bp.powerRate);
+    }
+    auto stepExpPool = [&](bool hasSrc, float& charge, float maxCharge, float maxOut, float supplyHpScale, float demand,
+                           float& scale, float minEffFloor) {
+        if (!hasSrc || maxCharge <= 0.f || maxOut <= 0.f) {
+            scale = 0.f;
+            return;
+        }
+        const float frac = std::clamp(charge / maxCharge, 0.f, 1.f);
+        const float liveOut = maxOut * frac * supplyHpScale;
+        if (demand > 0.f) {
+            const float draw = std::min(demand, liveOut);
+            charge = std::max(1e-5f * maxCharge, charge - draw * kStep);
+            scale = liveOut > 0.f ? std::clamp(liveOut / demand, minEffFloor, 1.f) : 0.f;
+        } else {
+            scale = frac > 0.f ? 1.f : 0.f;
+        }
+    };
+    for (BotPowerPool& p : botPowers) {
+        if (!p.configured) continue;
+        // RA2 Robot::Update (0x4dc3f0): Battery and AirTank both decay exponentially via charge * (maxOut / maxCharge);
+        // electricity efficiency floors at 0.25 while battery charge remains, whereas air efficiency scales down to 0.0.
+        stepExpPool(p.hasBattery, p.elecCharge, p.elecMaxCharge, p.elecMaxOut, p.elecSupplyHpScale, p.elecDemand, p.elecScale, 0.25f);
+        stepExpPool(p.hasAirTank, p.airCharge, p.airMaxCharge, p.airMaxOut, p.airSupplyHpScale, p.airDemand, p.airScale, 0.f);
+    }
+    for (size_t c = 0; c < hingePowers.size() && c < constraints.size(); ++c) {
+        const PoweredJoint& hp = hingePowers[c];
+        if (hp.disabled || !constraints[c] || hp.botSlot < 0 || hp.rate <= 0.f) continue;
+        const float sc = botElecScale(hp.botSlot) * hp.hpScale;
+        auto* h = static_cast<HingeConstraint*>(constraints[c].GetPtr());
+        MotorSettings& ms = h->GetMotorSettings();
+        ms.mMinTorqueLimit = -hp.cmdLimit * sc;
+        ms.mMaxTorqueLimit = hp.cmdLimit * sc;
+        h->SetTargetAngularVelocity(hp.cmdVel * sc);
+    }
+    for (size_t c = 0; c < sliderPowers.size() && c < constraints.size(); ++c) {
+        const PoweredJoint& sp = sliderPowers[c];
+        if (sp.disabled || !constraints[c] || sp.botSlot < 0 || sp.rate <= 0.f) continue;
+        const float sc = botAirScale(sp.botSlot) * sp.hpScale;
+        auto* s = static_cast<SliderConstraint*>(constraints[c].GetPtr());
+        MotorSettings& ms = s->GetMotorSettings();
+        ms.mMinForceLimit = -sp.cmdLimit * sc;
+        ms.mMaxForceLimit = sp.cmdLimit * sc;
+        s->SetTargetVelocity(sp.cmdVel * sc);
+    }
+}
+
+void PhysicsWorld::Impl::stepBurstMotors() {
+    BodyInterface& bi = system.GetBodyInterface();
+    for (BurstActuator& bm : bursts) {
+        if (bm.disabled || bm.constraint < 0 || bm.constraint >= static_cast<int>(constraints.size()) || !constraints[bm.constraint]) continue;
+        auto* h = static_cast<HingeConstraint*>(constraints[bm.constraint].GetPtr());
+        const float cur = h->GetCurrentAngle();
+        const float latchTol = std::clamp(std::fabs(bm.target) * 0.05f, 0.02f, 0.06f);
+        const float fireScale = (bm.botSlot >= 0 && bm.powerRate > 0.f) ? botElecScale(bm.botSlot) : 1.f;
+        const float rawBatScale = (bm.botSlot >= 0 && bm.powerRate > 0.f) ? botLiveOutRatio(bm.botSlot, bm.powerRate) : 1.f;
+        // Never allow retract torque to spike back to 1.0 when the 0.6s fire drainTimer ends while battery is weak.
+        const float retractScale = std::min(fireScale, rawBatScale);
+        if (bm.state == BurstState::Idle) {
+            if (bm.locked || std::fabs(cur) <= latchTol || rawBatScale >= 0.45f) bm.lifeless = false;
+            else if (retractScale <= 0.06f) bm.lifeless = true;
+        } else if (bm.state == BurstState::Firing) {
+            bm.lifeless = false;
+        } else if (bm.state == BurstState::Retracting) {
+            if (retractScale <= 0.06f) {
+                bm.lifeless = true;
+            } else if (rawBatScale < 0.35f && bm.timer >= 0.40f) {
+                bm.retractCheckT += kStep;
+                if (bm.retractCheckT >= 0.40f) {
+                    if (std::fabs(cur) > latchTol && std::fabs(cur) >= bm.retractBestAbs - 0.04f) bm.lifeless = true;
+                    bm.retractBestAbs = std::min(bm.retractBestAbs, std::fabs(cur));
+                    bm.retractCheckT = 0.f;
+                }
+            }
+        }
+        auto setMotorLock = [&](bool lock) {
+            if (lock) {
+                h->SetLimits(0.f, 0.f);
+                h->SetMotorState(EMotorState::Off);
+            } else {
+                h->SetLimits(std::min(0.f, bm.target), std::max(0.f, bm.target));
+            }
+            h->ResetWarmStart();
+            bm.locked = lock;
+        };
+        if (bm.state == BurstState::Idle && bm.lifeless) {
+            bm.fireRequested = false;
+            h->SetMotorState(EMotorState::Off);
+            continue;
+        }
+        if (bm.state == BurstState::Retracting && bm.lifeless) {
+            bm.state = BurstState::Idle;
+            bm.timer = 0.f;
+            if (bm.locked) setMotorLock(false);
+            h->SetMotorState(EMotorState::Off);
+            continue;
+        }
+        const BurstState prevState = bm.state;
+        const float fSc = fireScale * bm.hpScale;
+        const float rSc = retractScale * bm.hpScale;
+        stepBurstActuator(
+            bi, bm.state, bm.timer, bm.fireRequested, bm.locked, bm.cooldownTimer, bm.cooldownSecs, bm.drainTimer,
+            bm.drainWindow, bm.bodyA, bm.bodyB, bm.target, cur, bm.fireSpeed * fSc,
+            bm.fireLimit * fSc, bm.retractSpeed * rSc, bm.retractLimit * rSc,
+            bm.holdSecs, kStep, 0.05f, 0.06f, latchTol, 0.45f, 3.0f, 1.0f, 0.5f,
+            [&](float w, float maxTorque) {
+                if (bm.lifeless || maxTorque <= 0.f) {
+                    h->SetMotorState(EMotorState::Off);
+                    return;
+                }
+                MotorSettings& ms = h->GetMotorSettings();
+                ms.mMinTorqueLimit = -maxTorque;
+                ms.mMaxTorqueLimit = maxTorque;
+                h->SetMotorState(EMotorState::Velocity);
+                h->SetTargetAngularVelocity(w);
+            },
+            setMotorLock);
+        if (prevState != BurstState::Retracting && bm.state == BurstState::Retracting) {
+            bm.retractCheckT = 0.f;
+            bm.retractBestAbs = std::fabs(h->GetCurrentAngle());
+        } else if (prevState == BurstState::Retracting && bm.state == BurstState::Idle && !bm.locked &&
+                   std::fabs(h->GetCurrentAngle()) > latchTol && rawBatScale < 0.40f) {
+            bm.lifeless = true;
+            h->SetMotorState(EMotorState::Off);
+        }
+    }
+}
+
+void PhysicsWorld::Impl::stepBurstPistons() {
+    BodyInterface& bi = system.GetBodyInterface();
+    for (BurstActuator& bp : pistons) {
+        if (bp.disabled || bp.constraint < 0 || bp.constraint >= static_cast<int>(constraints.size()) || !constraints[bp.constraint]) continue;
+        auto* s = static_cast<SliderConstraint*>(constraints[bp.constraint].GetPtr());
+        if (bp.state == BurstState::Idle && bp.fireRequested && !botCanFireAir(bp.botSlot)) bp.fireRequested = false;
+        const float aScale = ((bp.botSlot >= 0 && bp.powerRate > 0.f) ? botAirScale(bp.botSlot) : 1.f) * bp.hpScale;
+        stepBurstActuator(
+            bi, bp.state, bp.timer, bp.fireRequested, bp.locked, bp.cooldownTimer, bp.cooldownSecs, bp.drainTimer,
+            bp.drainWindow, bp.bodyA, bp.bodyB, bp.target, s->GetCurrentPosition(), bp.fireSpeed * aScale,
+            bp.fireLimit * aScale, bp.retractSpeed * bp.hpScale, bp.retractLimit * bp.hpScale, bp.holdSecs, kStep, 0.015f, 0.015f, 0.f, 0.35f,
+            2.0f, 0.5f, 0.25f,
+            [&](float v, float maxForce) {
+                MotorSettings& ms = s->GetMotorSettings();
+                ms.mMinForceLimit = -maxForce;
+                ms.mMaxForceLimit = maxForce;
+                s->SetMotorState(EMotorState::Velocity);
+                s->SetTargetVelocity(v);
+            },
+            [](bool) {});
+    }
+}
+
+void PhysicsWorld::Impl::stepDebrisGrace() {
+    if (debrisGrace.empty()) return;
+    const BodyLockInterface& bli = system.GetBodyLockInterface();
+    BodyInterface& bi = system.GetBodyInterface();
+    for (size_t i = 0; i < debrisGrace.size();) {
+        debrisGrace[i].timer -= kStep;
+        if (debrisGrace[i].timer <= 0.f) {
+            const BodyID bid(debrisGrace[i].body);
+            bool cleared = false;
+            {
+                BodyLockWrite lock(bli, bid);
+                if (lock.Succeeded()) {
+                    lock.GetBody().SetCollisionGroup(CollisionGroup());
+                    cleared = true;
+                }
+            }
+            if (cleared) bi.ActivateBody(bid);
+            debrisGrace[i] = debrisGrace.back();
+            debrisGrace.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
+
+void PhysicsWorld::wake(BodyId id) { m->system.GetBodyInterface().ActivateBody(BodyID(id)); }
+
+V3 PhysicsWorld::origin(BodyId id) const {
+    return fromJ(Vec3(m->system.GetBodyInterface().GetPosition(BodyID(id))));
+}
+
+void PhysicsWorld::massInfo(BodyId id, float& mass, V3& comLocal) const {
+    BodyLockRead lock(m->system.GetBodyLockInterface(), BodyID(id));
+    mass = 0.f;
+    comLocal = {};
+    if (!lock.Succeeded()) return;
+    const Body& b = lock.GetBody();
+    if (!b.IsDynamic()) return;
+    mass = 1.f / b.GetMotionProperties()->GetInverseMass();
+    comLocal = fromJ(b.GetShape()->GetCenterOfMass());
+}
+
+V3 PhysicsWorld::position(BodyId id) const {
+    return fromJ(Vec3(m->system.GetBodyInterface().GetCenterOfMassPosition(BodyID(id))));
+}
+
+Quat4 PhysicsWorld::orientation(BodyId id) const {
+    Quat q = m->system.GetBodyInterface().GetRotation(BodyID(id));
+    return Quat4{q.GetX(), q.GetY(), q.GetZ(), q.GetW()};
+}
+
+V3 PhysicsWorld::linearVelocity(BodyId id) const {
+    return fromJ(m->system.GetBodyInterface().GetLinearVelocity(BodyID(id)));
+}
+
+V3 PhysicsWorld::angularVelocity(BodyId id) const {
+    return fromJ(m->system.GetBodyInterface().GetAngularVelocity(BodyID(id)));
+}
+
+void PhysicsWorld::setLinearVelocity(BodyId id, V3 v) {
+    if (id != kInvalidBody) m->system.GetBodyInterface().SetLinearVelocity(BodyID(id), toJ(v));
+}
+
+float PhysicsWorld::ra2Mass(BodyId id) const {
+    if (id == kInvalidBody) return 0.f;
+    const uint32_t idx = BodyID(id).GetIndex();
+    return idx < m->bodyMeta.size() ? m->bodyMeta[idx].ra2Mass : 0.f;
+}
+
+void PhysicsWorld::Impl::flushStepImpacts() {
+    if (stepRawImpacts.empty()) return;
+    auto epKey = [](int bot, int comp, BodyId bid) -> std::uint32_t {
+        if (bot >= 0) {
+            return (1u << 31) | ((static_cast<std::uint32_t>(bot) & 0x7FFFu) << 16) |
+                   (static_cast<std::uint32_t>(comp) & 0xFFFFu);
+        }
+        return static_cast<std::uint32_t>(bid) & 0x7FFFFFFFu;
+    };
+    struct Cand {
+        ImpactEvent ev;
+    };
+    std::unordered_map<std::uint64_t, Cand> bestByPair;
+    bestByPair.reserve(stepRawImpacts.size());
+    for (const ImpactEvent& ev : stepRawImpacts) {
+        const std::uint32_t ka = epKey(ev.botA, ev.compA, ev.bodyA);
+        const std::uint32_t kb = epKey(ev.botB, ev.compB, ev.bodyB);
+        const std::uint64_t lo = std::min(ka, kb), hi = std::max(ka, kb);
+        const std::uint64_t pairKey = (lo << 32) | hi;
+        auto it = bestByPair.find(pairKey);
+        if (it == bestByPair.end() || ev.closingSpeed > it->second.ev.closingSpeed) {
+            bestByPair.insert_or_assign(pairKey, Cand{ev});
+        }
+    }
+    stepRawImpacts.clear();
+
+    const std::uint64_t cd = static_cast<std::uint64_t>(std::max(1, impactCooldownSteps));
+    for (auto& kv : bestByPair) {
+        const std::uint64_t pairKey = kv.first;
+        auto lit = lastImpactStep.find(pairKey);
+        if (lit != lastImpactStep.end() && (steps - lit->second) < cd) continue;
+        lastImpactStep[pairKey] = steps;
+        kv.second.ev.step = steps;
+        emittedImpacts.push_back(kv.second.ev);
+    }
+
+    constexpr size_t kMaxBufferedImpacts = 4096;
+    if (emittedImpacts.size() > kMaxBufferedImpacts) {
+        const size_t drop = emittedImpacts.size() - 2048;
+        emittedImpacts.erase(emittedImpacts.begin(), emittedImpacts.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    if ((steps % 240u) == 0u && !lastImpactStep.empty()) {
+        for (auto it = lastImpactStep.begin(); it != lastImpactStep.end();) {
+            if (steps - it->second > 240u) it = lastImpactStep.erase(it);
+            else ++it;
+        }
+    }
+}
+
+std::vector<PhysicsWorld::ImpactEvent> PhysicsWorld::drainImpacts() {
+    std::vector<ImpactEvent> out;
+    out.swap(m->emittedImpacts);
+    return out;
+}
+
+void PhysicsWorld::setImpactCooldownSteps(int steps) {
+    m->impactCooldownSteps = std::max(1, steps);
+}
+
+int PhysicsWorld::bodyCount() const { return m->bodies; }
+
+std::vector<PhysicsWorld::StaticHit> PhysicsWorld::raycastStaticAll(V3 from, V3 to) const {
+    std::vector<StaticHit> out;
+    const Vec3 p0 = toJ(from);
+    const Vec3 delta = toJ(to) - p0;
+    if (delta.LengthSq() < 1e-12f) return out;
+    struct StaticBPFilter final : public BroadPhaseLayerFilter {
+        bool ShouldCollide(BroadPhaseLayer l) const override { return l == BroadLayers::kStatic; }
+    } bpFilter;
+    struct StaticObjFilter final : public ObjectLayerFilter {
+        bool ShouldCollide(ObjectLayer l) const override { return l == Layers::kStatic; }
+    } objFilter;
+    RayCastSettings settings;
+    settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
+    settings.mBackFaceModeConvex = EBackFaceMode::CollideWithBackFaces;
+    settings.mTreatConvexAsSolid = false;
+    AllHitCollisionCollector<CastRayCollector> col;
+    const RRayCast ray(RVec3(p0), delta);
+    m->system.GetNarrowPhaseQuery().CastRay(ray, settings, col, bpFilter, objFilter);
+    col.Sort();
+    out.reserve(col.mHits.size());
+    for (const RayCastResult& h : col.mHits) {
+        BodyLockRead lock(m->system.GetBodyLockInterface(), h.mBodyID);
+        if (!lock.Succeeded()) continue;
+        const Body& body = lock.GetBody();
+        const RVec3 hp = ray.GetPointOnRay(h.mFraction);
+        const Vec3 n = body.GetWorldSpaceSurfaceNormal(h.mSubShapeID2, hp);
+        out.push_back({h.mFraction, fromJ(Vec3(hp)), fromJ(n)});
+    }
+    return out;
+}
+
+bool PhysicsWorld::raycastStaticWall(V3 from, V3 to, float maxAbsNy) const {
+    for (const StaticHit& h : raycastStaticAll(from, to)) {
+        if (std::fabs(h.normal.y) <= maxAbsNy) return true;
+    }
+    return false;
+}
+
+bool PhysicsWorld::hasStaticOverlapCylinder(V3 center, float radius, float halfHeight) const {
+    const float r = std::max(0.05f, radius);
+    const float hh = std::max(0.05f, halfHeight);
+    const float convexR = std::min(0.05f, std::min(r, hh) * 0.5f);
+    CylinderShape cyl(hh, r, convexR);
+    CollideShapeSettings settings;
+    settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
+    AnyHitCollisionCollector<CollideShapeCollector> col;
+    m->system.GetNarrowPhaseQuery().CollideShape(
+        &cyl, Vec3::sReplicate(1.f), RMat44::sTranslation(RVec3(center.x, center.y, center.z)),
+        settings, RVec3::sZero(), col,
+        SpecifiedBroadPhaseLayerFilter(BroadLayers::kStatic),
+        SpecifiedObjectLayerFilter(Layers::kStatic));
+    return col.HadHit();
+}
+
+}  // namespace ra2::sim

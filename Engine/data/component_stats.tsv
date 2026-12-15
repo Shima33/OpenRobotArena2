@@ -1,0 +1,132 @@
+# file	base	speed	gain	grip	resistance	burst_force	burst_speed	burst_gain	prismatic_body	p_ax	p_ay	p_az	p_lo	p_hi	p_damp	attaching	contact	elec_total	elec_rate	air_total	air_rate	mass	category	piercing	concussion	material	damage_scale	hitpoints	fracture	damageable	normal
+components\airtank.txt	AirTank	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	800	120	0	1	0	1	metal	0.1	400	0	1	
+components\airtank_big1.txt	AirTank	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	2000	200	0	1	0	1	metal	0.1	400	0	1	
+components\anchor1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	0	
+components\anglemotor1.txt	SpinMotor	18	14	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	-80	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\angler1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\axe.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.4	0.9	metal	0.8	1000	20	1	false -1 0 0
+components\axle1.txt	AxleMount	0	0	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	0	0	0	0	2	0	1	metal	0.1	100	15	0	
+components\ballast1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	1000	60	0	
+components\battery2.txt	Battery	0	0	1	0.2	0	0	0		0	0	0	0	0	0			24000	400	0	0	0	1	0	1	metal	0.1	400	0	1	
+components\battleaxe1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.4	0.9	metal	0.8	1000	20	1	true 1 0 0
+components\battpack1.txt	Battery	0	0	1	0.2	0	0	0		0	0	0	0	0	0			7000	100	0	0	0	1	0	1	metal	0.1	400	0	1	
+components\bearclaw1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.3	0.8	metal	0.8	1000	20	1	false 0 0 1 0 1 0
+components\blade1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.3	0.8	metal	0.8	1000	20	1	false -1 0 0
+components\bracket_wedge1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	1000	60	1	
+components\burst motor.txt	BurstMotor	5	35	1	0.2	0	50	90		0	0	0	0	0	0			0	-500	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\burst_small1.txt	BurstMotor	4	5	1	0.2	0	20	25		0	0	0	0	0	0			0	-400	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\burstpiston1.txt	BurstPiston	60	100	1	0.2	0	0	0	shaft	0	0	1	0	-0.6	0.8	shaft		0	0	0	-100	0	3	0	1	metal	0.1	400	20	1	
+components\cannon1.txt	Cannon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	-100	0	3	0	1	metal	0.1	400	20	1	
+components\carsteering1.txt	Steering	14	0	1	0.2	0	0	0		0	0	0	0	0	0			0	-200	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\caster.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	4	0	1	rubber	0	400	20	0	
+components\chewblade1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0	1	metal	0.8	1000	20	1	true 1 0 0 0 1 0
+components\controlboard.txt	ControlBoard	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	1	0	1	metal	0.1	400	0	0	
+components\darkspike1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.8	0.1	metal	0.8	1000	20	1	
+components\disc1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	500	20	1	
+components\extender1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\extenderb1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\fatboy_wheel1.txt	Wheel	0	0	1	0.2	0	0	0		0	0	0	0	0	0		wheel_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\fireaxe1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.4	0.9	metal	0.8	1000	20	1	true 1 0 0
+components\flamethrower.txt	Flamethrower	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	-100	0	-100	0	3	0	1	metal	0.1	400	20	1	
+components\flipper1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	600	20	1	
+components\forkarm1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	1000	60	1	
+components\hammer.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0	1	metal	0.8	1000	20	1	false -1 0 0
+components\hovercraft.txt	Hovercraft	14	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	-20	0	3	0	1	metal	0.1	400	20	1	
+components\icepick1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.8	0.1	metal	0.8	1000	20	1	true 1 0 0
+components\ironfist1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0	1	metal	0.8	1000	20	1	
+components\linear_actuator1.txt	ServoPiston	1	40	1	0.2	0	0	0	slider	0	0	1	0	-0.5	0.4	slider		0	0	0	-80	0	3	0	1	metal	0.1	400	20	1	
+components\mace1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.5	0.5	metal	0.8	1000	20	1	
+components\magnet.txt	Magnet	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	-600	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\miniwheel.txt	Wheel	0	0	1	0.1	0	0	0		0	0	0	0	0	0		wheel_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\mower_blade1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.3	0.8	metal	0.8	1000	20	1	true 0 1 0
+components\mud_tire.txt	Wheel	0	0	1	0.2	0	0	0		0	0	0	0	0	0		wheel_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\night wheel.txt	Wheel	0	0	1	0.2	0	0	0		0	0	0	0	0	0		wheel_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\ninjastar1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0	1	metal	0.8	1000	20	1	true 1 0 0 0 1 0
+components\pointy_tip.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	1	0	metal	0.8	1000	20	1	false 0 1 0
+components\polespike1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	1	0	metal	0.8	1000	20	1	false -1 0 0
+components\ramplate1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.4	1000	40	1	
+components\razortip1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	1	0	metal	0.8	500	20	1	
+components\redbird1.txt	SpinMotor	26	18	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	-140	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\rotatorbar1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	500	20	1	
+components\rubber wheel.txt	Wheel	0	0	1	0.2	0	0	0		0	0	0	0	0	0		wheel_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\samurai1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.3	0.8	metal	0.8	1000	20	1	false 1 0 0
+components\sawblade1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0	1	metal	0.8	1000	20	1	true 1 0 0 0 1 0
+components\sd_snowplow.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	1000	60	1	
+components\servo_motor.txt	ServoMotor	3	26	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	-50	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\servopiston1.txt	ServoPiston	1	20	1	0.2	0	0	0	shaft	0	0	1	0	-0.6	0.2	shaft		0	0	0	-80	0	3	0	1	metal	0.1	400	20	1	
+components\shinywheel1.txt	Wheel	0	0	1	0.12	0	0	0		0	0	0	0	0	0		wheel_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\sledgehammer1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0	1	metal	0.8	1000	20	1	
+components\small_wedge1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	1000	60	1	
+components\smartzone1.txt	SmartZone	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	1	0	1	metal	0.1	400	0	1	
+components\snapper2.txt	BurstMotor	4	25	1	0.2	0	40	60		0	0	0	0	0	0			0	-300	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\snowplow1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	1000	60	1	
+components\spikeclub1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.5	0.5	metal	0.8	1000	20	1	
+components\spikestrip1.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.8	0.1	metal	0.8	1000	20	1	false -1 0 0 0 1 0
+components\sq_extender1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\anchor2.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	0	
+components\styles\anchor3.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	0	
+components\styles\anchor4.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	0	
+components\styles\anchor5.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	0	
+components\styles\anglemotor2.txt	SpinMotor	18	14	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	-80	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\styles\angler2.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\angler3.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\angler4.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\ballast2.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	1000	60	0	
+components\styles\ballast3.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	6	0	1	metal	0.1	1000	60	0	
+components\styles\blade2.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.3	0.8	metal	0.8	1000	20	1	false -1 0 0
+components\styles\blade3.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.3	0.8	metal	0.8	1000	20	1	false -1 0 0
+components\styles\blade4.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.3	0.8	metal	0.8	1000	20	1	false -1 0 0
+components\styles\burstpiston2.txt	BurstPiston	60	100	1	0.2	0	0	0	shaft	0	0	1	0	-0.73	0.2	shaft		0	0	0	-100	0	3	0	1	metal	0.1	400	20	1	
+components\styles\burstpiston3.txt	BurstPiston	60	100	1	0.2	0	0	0	shaft	0	0	1	0	-0.86	0.2	shaft		0	0	0	-100	0	3	0	1	metal	0.1	400	20	1	
+components\styles\burstpiston4.txt	BurstPiston	60	100	1	0.2	0	0	0	shaft	0	0	1	0	-1	0.2	shaft		0	0	0	-100	0	3	0	1	metal	0.1	400	20	1	
+components\styles\carsteering2.txt	Steering	14	0	1	0.2	0	0	0		0	0	0	0	0	0			0	-200	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\styles\carsteering3.txt	Steering	14	0	1	0.2	0	0	0		0	0	0	0	0	0			0	-200	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\styles\caster2.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	4	0	1	rubber	0	400	20	0	
+components\styles\caster3.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	4	0	1	rubber	0	400	20	0	
+components\styles\caster4.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	4	0	1	rubber	0	400	20	0	
+components\styles\disc2.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	500	20	1	
+components\styles\disc3.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	500	20	1	
+components\styles\disc4.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	500	20	1	
+components\styles\disc5.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	500	20	1	
+components\styles\extender2.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extender3.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extender4.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extender5.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extender6.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extender7.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extenderb2.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extenderb3.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extenderb4.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extenderb5.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\extenderb6.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\icepick2.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	0.8	0.1	metal	0.8	1000	20	1	false -1 0 0
+components\styles\linear_actuator2.txt	ServoPiston	1	40	1	0.2	0	0	0	slider	0	0	1	0	-0.65	0.3	slider		0	0	0	-80	0	3	0	1	metal	0.1	400	20	1	
+components\styles\linear_actuator3.txt	ServoPiston	1	40	1	0.2	0	0	0	slider	0	0	1	0	-0.83	0.3	slider		0	0	0	-80	0	3	0	1	metal	0.1	400	20	1	
+components\styles\linear_actuator4.txt	ServoPiston	1	40	1	0.2	0	0	0	slider	0	0	1	0	-0.99	0.3	slider		0	0	0	-80	0	3	0	1	metal	0.1	400	20	1	
+components\styles\polespike2.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	1	0	metal	0.8	1000	20	1	false -1 0 0
+components\styles\polespike3.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	5	1	0	metal	0.8	1000	20	1	false -1 0 0
+components\styles\sawblade2.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	18	5	0	1	metal	0.8	1000	20	1	true 1 0 0 0 1 0
+components\styles\sawblade3.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	20	5	0	1	metal	0.8	1000	20	1	true 1 0 0 0 1 0
+components\styles\sawblade4.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	22	5	0	1	metal	0.8	1000	20	1	true 1 0 0 0 1 0
+components\styles\sawblade5.txt	Weapon	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	24	5	0	1	metal	0.8	1000	20	1	true 1 0 0 0 1 0
+components\styles\servo_motor2.txt	ServoMotor	4	40	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	-90	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\styles\servo_motor3.txt	ServoMotor	4	40	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	-90	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\styles\servopiston2.txt	ServoPiston	1	30	1	0.2	0	0	0	shaft	0	0	1	0	-0.73	0.2	shaft		0	0	0	-80	0	3	0	1	metal	0.1	400	20	1	
+components\styles\servopiston3.txt	ServoPiston	1	30	1	0.2	0	0	0	shaft	0	0	1	0	-0.86	0.2	shaft		0	0	0	-80	0	3	0	1	metal	0.1	400	20	1	
+components\styles\servopiston4.txt	ServoPiston	1	30	1	0.2	0	0	0	shaft	0	0	1	0	-1	0.2	shaft		0	0	0	-80	0	3	0	1	metal	0.1	400	20	1	
+components\styles\smartzone2.txt	SmartZone	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	1	0	1	metal	0.1	400	0	1	
+components\styles\smartzone3.txt	SmartZone	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	1	0	1	metal	0.1	400	0	1	
+components\styles\sq_extender2.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\sq_extender3.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\sq_extender4.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\sq_extender5.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\sq_extender6.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\sq_extender7.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\styles\ztek2.txt	SpinMotor	36	48	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	-400	0	0	0	3	0	1	metal	0.1	400	20	1	
+components\supervolt battery.txt	Battery	0	0	1	0.2	0	0	0		0	0	0	0	0	0			52000	800	0	0	0	1	0	1	metal	0.1	400	0	1	
+components\universalt1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\universaly1.txt	Component	0	0	1	0.2	0	0	0		0	0	0	0	0	0			0	0	0	0	0	2	0	1	metal	0.1	100	15	1	
+components\wheel_slim.txt	Wheel	0	0	1	0.2	0	0	0		0	0	0	0	0	0		slimwheel_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\wheel_slipperbottom.txt	Wheel	0	0	1	0.2	0	0	0		0	0	0	0	0	0		whitewheel_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\yellow wheel.txt	Wheel	0	0	1	0.2	0	0	0		0	0	0	0	0	0		wheel3_traction	0	0	0	0	0	4	0	1	rubber	0	400	20	1	
+components\ztek1.txt	SpinMotor	36	24	1	0.2	0	0	0		0	0	0	0	0	0	axle		0	-200	0	0	0	3	0	1	metal	0.1	400	20	1	
