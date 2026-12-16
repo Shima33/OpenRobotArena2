@@ -12,3 +12,7 @@ void setCrashBot(int slot, const char* botPath);
 
 // Writes a crash report for a caught top-level C++ exception (e.g. in main()).
 void reportCaughtException(const char* typeName, const char* what);
+
+// Attaches to a parent console (for CLI invocations) or allocates a new one when forceAlloc is true.
+// Preserves already-redirected pipe/file stdout/stderr handles.
+void attachOrAllocConsole(bool forceAlloc);

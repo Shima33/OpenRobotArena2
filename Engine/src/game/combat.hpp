@@ -40,6 +40,7 @@ struct CompCombatState {
     bool normalBothSides = true;
     std::string decalFile;
     float decalSx = 0.f, decalSy = 0.f;
+    std::vector<std::string> damageSounds;
     std::vector<Vec3> bodyEdgeNormals;  // unit edge normals in body-local physics space
     Vec3 bodyLocalPos{};                // component origin offset in body-local physics space
     int detachState = 0;                // 0 = attached (reserved for Phase 4 detachment)

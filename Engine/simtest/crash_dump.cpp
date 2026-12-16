@@ -271,3 +271,27 @@ void reportCaughtException(const char* typeName, const char* what) {
                  reason, g_stage, g_file);
 #endif
 }
+
+void attachOrAllocConsole(bool forceAlloc) {
+#ifdef _WIN32
+    auto hasStream = [](DWORD stdId) -> bool {
+        HANDLE h = GetStdHandle(stdId);
+        return h != nullptr && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+    };
+    const bool outOk = hasStream(STD_OUTPUT_HANDLE);
+    const bool errOk = hasStream(STD_ERROR_HANDLE);
+    if (outOk && errOk) return;
+
+    bool haveConsole = (AttachConsole(ATTACH_PARENT_PROCESS) != 0);
+    if (!haveConsole && forceAlloc) {
+        haveConsole = (AllocConsole() != 0);
+    }
+    if (!haveConsole) return;
+
+    FILE* fp = nullptr;
+    if (!outOk) freopen_s(&fp, "CONOUT$", "w", stdout);
+    if (!errOk) freopen_s(&fp, "CONOUT$", "w", stderr);
+#else
+    (void)forceAlloc;
+#endif
+}

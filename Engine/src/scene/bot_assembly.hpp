@@ -41,6 +41,9 @@ struct ComponentStats {
     bool hidden = false;              // Component .txt `hidden = true` (internal parts hidden during combat)
     std::string decalFile;            // Weapon .txt `decal = file.tga x y z sx sy type`
     float decalSx = 0.f, decalSy = 0.f;
+    std::string motorSound;                // Component .txt `motorsound = sounds\motorloop.wav`
+    std::string fireSound;                 // Component .txt `firesound = sounds\burst_trigger.wav`
+    std::vector<std::string> damageSounds; // Component .txt `damagesounds = a.wav,b.wav`
 
     bool hasPrismatic() const { return !prismaticBody.empty() && std::fabs(prismaticHi - prismaticLo) > 1e-4f; }
 };

@@ -29,8 +29,12 @@
 #include "raylib.h"
 #include "rlgl.h"
 #include "formats/bot.hpp"
+#include "audio/audio_engine.hpp"
+#include "audio/crowd_director.hpp"
+#include "audio/announcer.hpp"
 #include "game/ai_data.hpp"
 #include "game/combat.hpp"
+#include "game/ra2_config.hpp"
 #include "scene/bot_assembly.hpp"
 #include "sim/physics_world.hpp"
 #include "bot_ai.hpp"
@@ -143,6 +147,8 @@ struct AxleDef {
     ra2::sim::V3 steerAxis{0, 1, 0};
     float elecRate = 0.f;
     float airRate = 0.f;
+    std::string motorSound;
+    std::string fireSound;
 };
 
 struct BotZoneDef {
@@ -1612,6 +1618,8 @@ static bool loadBotScene(const std::string& botPath, const ComponentCatalog& cat
                 a.burstGain = isBurstMotor ? st->burstGain : 0.f;
                 if (st->base == "SpinMotor") a.elecRate = rawDrain ? std::fabs(st->elecRate) : 100.f;
                 else if (isBurstMotor || st->base == "ServoMotor") a.elecRate = std::fabs(st->elecRate);
+                if (!isCasterWheel && !isBurstMotor) a.motorSound = st->motorSound;
+                if (isBurstMotor) a.fireSound = st->fireSound;
                 axles.push_back(a);
             }
             const bool isBurstPiston = st && st->base == "BurstPiston";
@@ -1635,6 +1643,7 @@ static bool loadBotScene(const std::string& botPath, const ComponentCatalog& cat
                 a.stroke = std::fabs(st->prismaticHi - st->prismaticLo);
                 a.slideDamp = st->prismaticDamp;
                 a.airRate = std::fabs(st->airRate);
+                if (isBurstPiston) a.fireSound = st->fireSound;
                 axles.push_back(a);
             }
             if (st && st->base == "Steering" && !p.model->carWheels.empty()) {
@@ -1667,6 +1676,7 @@ static bool loadBotScene(const std::string& botPath, const ComponentCatalog& cat
                     a.steerHub = static_cast<int>(k);
                     a.mountId = mountId;
                     a.elecRate = hubElec;
+                    a.motorSound = st->motorSound;
                     axles.push_back(a);
                 }
             }
@@ -1872,15 +1882,27 @@ struct Slot {
     bool loaded = false;
 };
 
+static bool gUiInputBlocked = false;
+static ra2::audio::AudioEngine* gUiAudio = nullptr;
+static void playUiClick(float vol = 0.60f, float pitch = 1.0f) {
+    if (gUiAudio && gUiAudio->isEnabled() && gUiAudio->effectiveSfxGain() > 1e-4f) {
+        gUiAudio->play2D("sounds\\button_click.wav", vol, pitch, ra2::audio::AudioBus::Sfx);
+    }
+}
+
 static bool uiButton(Rectangle r, const char* label, bool selected = false, bool enabled = true, int fontSize = 18) {
-    const bool hov = enabled && CheckCollisionPointRec(GetMousePosition(), r);
+    const bool hov = !gUiInputBlocked && enabled && CheckCollisionPointRec(GetMousePosition(), r);
     Color bg = !enabled ? Color{30, 34, 42, 200} : selected ? Color{50, 110, 190, 240} : hov ? Color{60, 80, 115, 240} : Color{38, 48, 66, 235};
     DrawRectangleRec(r, bg);
     DrawRectangleLinesEx(r, 1.f, selected ? Color{140, 190, 255, 255} : Color{90, 105, 130, 255});
     const int tw = MeasureText(label, fontSize);
     DrawText(label, static_cast<int>(r.x + (r.width - tw) / 2), static_cast<int>(r.y + (r.height - fontSize) / 2), fontSize,
              enabled ? RAYWHITE : GRAY);
-    return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        playUiClick();
+        return true;
+    }
+    return false;
 }
 
 static std::string fitText(const std::string& s, int maxW, int fontSize) {
@@ -1904,19 +1926,22 @@ static int uiPickList(Rectangle r, const char* title, const std::vector<BotEntry
     drawTextOutlined(title, static_cast<int>(r.x) + 10, static_cast<int>(r.y) + 8, 16, SKYBLUE);
     const int rowH = 26, top = static_cast<int>(r.y) + 34;
     const int rows = std::max(1, (static_cast<int>(r.height) - 42) / rowH);
-    if (CheckCollisionPointRec(mouse, r))
+    if (!gUiInputBlocked && CheckCollisionPointRec(mouse, r))
         scroll = std::clamp(scroll - static_cast<int>(GetMouseWheelMove()), 0, std::max(0, static_cast<int>(items.size()) - rows));
     if (items.empty()) drawTextOutlined("Nothing found", static_cast<int>(r.x) + 10, top + 6, 16, LIGHTGRAY);
     int clicked = -1;
     const int end = std::min(static_cast<int>(items.size()), scroll + rows);
     for (int i = scroll; i < end; ++i) {
         Rectangle row{r.x + 6, static_cast<float>(top + (i - scroll) * rowH), r.width - 12, static_cast<float>(rowH - 2)};
-        const bool hov = CheckCollisionPointRec(mouse, row);
+        const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, row);
         if (hov) DrawRectangleRec(row, Color{55, 75, 110, 220});
         else if (samePath(items[i].path, current)) DrawRectangleRec(row, Color{40, 58, 82, 180});
         drawTextOutlined(fitText(items[i].label, static_cast<int>(row.width) - 12, 15).c_str(), static_cast<int>(row.x) + 6,
                          static_cast<int>(row.y) + 4, 15, hov ? WHITE : RAYWHITE);
-        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) clicked = i;
+        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+            clicked = i;
+            playUiClick();
+        }
     }
     return clicked;
 }
@@ -1932,7 +1957,7 @@ static int uiBotList(Rectangle r, const char* title, const std::vector<BotEntry>
     const Rectangle view{r.x + 1, r.y + 34, r.width - 2, r.height - 36};
     float total = 0.f;
     for (size_t i = 0; i < items.size(); ++i) total += (i == 0 || items[i].team != items[i - 1].team) ? hdrH + rowH : rowH;
-    if (CheckCollisionPointRec(mouse, r))
+    if (!gUiInputBlocked && CheckCollisionPointRec(mouse, r))
         scroll = std::clamp(scroll - GetMouseWheelMove() * 48.f, 0.f, std::max(0.f, total - view.height));
     int clicked = -1;
     BeginScissorMode(static_cast<int>(view.x), static_cast<int>(view.y), static_cast<int>(view.width), static_cast<int>(view.height));
@@ -1954,7 +1979,7 @@ static int uiBotList(Rectangle r, const char* title, const std::vector<BotEntry>
         }
         Rectangle row{view.x + 14, y, view.width - 28, rowH - 2};
         if (y + rowH >= view.y && y <= view.y + view.height) {
-            const bool hov = CheckCollisionPointRec(mouse, row) && CheckCollisionPointRec(mouse, view);
+            const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, row) && CheckCollisionPointRec(mouse, view);
             const bool mismatch = anchorClass >= 0 && e.cls != anchorClass;
             if (hov) DrawRectangleRec(row, Color{55, 75, 110, 220});
             else if (samePath(e.path, current)) DrawRectangleRec(row, Color{40, 58, 82, 180});
@@ -1978,7 +2003,7 @@ static int uiBotList(Rectangle r, const char* title, const std::vector<BotEntry>
         DrawRectangleRec({track.x, thumbY, track.width, thumbH}, Color{120, 150, 200, 255});
         static bool dragging = false;
         const Rectangle hit{track.x - 8, track.y, track.width + 16, track.height};
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, hit)) dragging = true;
+        if (!gUiInputBlocked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, hit)) dragging = true;
         if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) dragging = false;
         if (dragging) {
             const float t = std::clamp((mouse.y - track.y - thumbH * 0.5f) / (track.height - thumbH), 0.f, 1.f);
@@ -1986,6 +2011,7 @@ static int uiBotList(Rectangle r, const char* title, const std::vector<BotEntry>
             clicked = -1;
         }
     }
+    if (clicked >= 0) playUiClick();
     return clicked;
 }
 
@@ -2031,7 +2057,7 @@ static void drawCementBg(Texture2D bg, float sw, float sh) {
 }
 
 static bool uiRa2Button(Rectangle r, const char* label, bool selected = false, bool enabled = true, int fontSize = 18) {
-    const bool hov = enabled && CheckCollisionPointRec(GetMousePosition(), r);
+    const bool hov = !gUiInputBlocked && enabled && CheckCollisionPointRec(GetMousePosition(), r);
     const Color bg = !enabled  ? Color{46, 48, 52, 225}
                    : selected  ? Color{102, 84, 184, 245}
                    : hov       ? Color{92, 96, 108, 245}
@@ -2044,12 +2070,16 @@ static bool uiRa2Button(Rectangle r, const char* label, bool selected = false, b
     const int tw = MeasureText(label, fontSize);
     DrawText(label, static_cast<int>(r.x + (r.width - tw) * 0.5f), static_cast<int>(r.y + (r.height - fontSize) * 0.5f),
              fontSize, enabled ? WHITE : Color{130, 134, 140, 220});
-    return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        playUiClick();
+        return true;
+    }
+    return false;
 }
 
-static void uiCheckbox(Rectangle hit, const char* label, bool& val, Texture2D texOn, Texture2D texOff, int fontSize = 16) {
+static void uiCheckbox(Rectangle hit, const char* label, bool& val, Texture2D texOn, Texture2D texOff, int fontSize = 16, bool clickSfx = true) {
     const Vector2 m = GetMousePosition();
-    const bool hov = CheckCollisionPointRec(m, hit);
+    const bool hov = !gUiInputBlocked && CheckCollisionPointRec(m, hit);
     const float sz = 16.f;
     const float cy = hit.y + (hit.height - sz) * 0.5f;
     Texture2D tx = val ? texOn : texOff;
@@ -2063,14 +2093,116 @@ static void uiCheckbox(Rectangle hit, const char* label, bool& val, Texture2D te
     }
     drawTextOutlined(label, static_cast<int>(hit.x + sz + 8.f), static_cast<int>(hit.y + (hit.height - fontSize) * 0.5f),
                      fontSize, hov ? WHITE : RAYWHITE);
-    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) val = !val;
+    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        val = !val;
+        if (clickSfx) playUiClick();
+    }
+}
+
+static void drawTiledDialogBg(Texture2D pat, Rectangle r) {
+    DrawRectangleRec(r, Color{58, 60, 64, 248});
+    if (pat.id) {
+        BeginScissorMode(static_cast<int>(r.x), static_cast<int>(r.y),
+                         static_cast<int>(r.width), static_cast<int>(r.height));
+        const float tw = static_cast<float>(std::max(1, pat.width));
+        const float th = static_cast<float>(std::max(1, pat.height));
+        for (float y = r.y; y < r.y + r.height; y += th) {
+            for (float x = r.x; x < r.x + r.width; x += tw) {
+                DrawTexture(pat, static_cast<int>(x), static_cast<int>(y), WHITE);
+            }
+        }
+        EndScissorMode();
+    }
+    DrawRectangleLinesEx(r, 1.f, Color{12, 14, 16, 255});
+    DrawRectangleLinesEx({r.x + 1.f, r.y + 1.f, r.width - 2.f, r.height - 2.f}, 1.f, Color{135, 138, 146, 175});
+}
+
+static bool uiRadio(Rectangle hit, const char* label, bool selected, Texture2D texOn, Texture2D texOff, int fontSize = 16) {
+    const Vector2 m = GetMousePosition();
+    const bool hov = !gUiInputBlocked && CheckCollisionPointRec(m, hit);
+    const float sz = 16.f;
+    const float cy = hit.y + (hit.height - sz) * 0.5f;
+    Texture2D tx = selected ? texOn : texOff;
+    if (tx.id) {
+        DrawTexturePro(tx, {0, 0, static_cast<float>(tx.width), static_cast<float>(tx.height)},
+                       {hit.x, cy, sz, sz}, {0, 0}, 0.f, WHITE);
+    } else {
+        DrawCircle(static_cast<int>(hit.x + 8.f), static_cast<int>(cy + 8.f), 8.f, Color{36, 38, 42, 255});
+        DrawCircleLines(static_cast<int>(hit.x + 8.f), static_cast<int>(cy + 8.f), 8.f, hov ? WHITE : LIGHTGRAY);
+        if (selected) DrawCircle(static_cast<int>(hit.x + 8.f), static_cast<int>(cy + 8.f), 4.f, WHITE);
+    }
+    drawTextOutlined(label, static_cast<int>(hit.x + sz + 8.f), static_cast<int>(hit.y + (hit.height - fontSize) * 0.5f),
+                     fontSize, hov ? WHITE : RAYWHITE);
+    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        playUiClick();
+        return true;
+    }
+    return false;
+}
+
+static bool uiHorizSlider(Rectangle trackHit, float& val01, bool& dragging, bool& releasedNow, Texture2D knobTex) {
+    val01 = std::clamp(val01, 0.f, 1.f);
+    releasedNow = false;
+    const Vector2 m = GetMousePosition();
+    if (!gUiInputBlocked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(m, trackHit)) {
+        dragging = true;
+    }
+    if (dragging && !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        dragging = false;
+        releasedNow = true;
+    }
+    bool changed = false;
+    const float pad = 8.f;
+    const float span = std::max(1.f, trackHit.width - 2.f * pad);
+    if (dragging) {
+        const float nv = std::clamp((m.x - (trackHit.x + pad)) / span, 0.f, 1.f);
+        if (std::fabs(nv - val01) > 1e-4f) {
+            val01 = nv;
+            changed = true;
+        }
+    }
+    const float ty = trackHit.y + trackHit.height * 0.5f - 3.f;
+    DrawRectangleRec({trackHit.x + pad, ty, span, 6.f}, Color{16, 18, 20, 255});
+    const float kx = trackHit.x + pad + val01 * span;
+    if (knobTex.id) {
+        DrawTexturePro(knobTex, {0, 0, static_cast<float>(knobTex.width), static_cast<float>(knobTex.height)},
+                       {kx - 8.f, trackHit.y + trackHit.height * 0.5f - 14.f, 16.f, 28.f}, {0, 0}, 0.f, WHITE);
+    } else {
+        DrawRectangleRec({kx - 7.f, trackHit.y + trackHit.height * 0.5f - 12.f, 14.f, 24.f},
+                         dragging ? Color{170, 174, 184, 255} : Color{135, 138, 146, 255});
+        DrawRectangleLinesEx({kx - 7.f, trackHit.y + trackHit.height * 0.5f - 12.f, 14.f, 24.f}, 1.f, BLACK);
+    }
+    return changed;
+}
+
+static bool uiDropdownButton(Rectangle r, const char* text, Texture2D texDown, bool open) {
+    const Vector2 m = GetMousePosition();
+    const bool hov = !gUiInputBlocked && CheckCollisionPointRec(m, r);
+    DrawRectangleRec(r, Color{8, 10, 12, 250});
+    DrawRectangleLinesEx(r, 1.f, (open || hov) ? Color{210, 215, 224, 255} : Color{130, 134, 142, 255});
+    DrawText(text, static_cast<int>(r.x) + 8, static_cast<int>(r.y + (r.height - 15) * 0.5f), 15, Color{245, 145, 45, 255});
+    const float aw = r.height - 4.f;
+    const Rectangle ar{r.x + r.width - aw - 2.f, r.y + 2.f, aw, aw};
+    if (texDown.id) {
+        DrawTexturePro(texDown, {0, 0, static_cast<float>(texDown.width), static_cast<float>(texDown.height)},
+                       ar, {0, 0}, 0.f, WHITE);
+    } else {
+        DrawRectangleRec(ar, Color{90, 94, 102, 255});
+        DrawRectangleLinesEx(ar, 1.f, BLACK);
+        DrawText("v", static_cast<int>(ar.x + aw * 0.3f), static_cast<int>(ar.y + 1.f), 14, BLACK);
+    }
+    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        playUiClick();
+        return true;
+    }
+    return false;
 }
 
 static bool uiIntSlider(Rectangle trackHit, int& val, int minVal, int maxVal, int& dragId, int myId, Texture2D knobTex) {
     maxVal = std::max(minVal, maxVal);
     val = std::clamp(val, minVal, maxVal);
     const Vector2 m = GetMousePosition();
-    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(m, trackHit)) dragId = myId;
+    if (!gUiInputBlocked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(m, trackHit)) dragId = myId;
     if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT) && dragId == myId) dragId = -1;
     bool changed = false;
     const float pad = 8.f;
@@ -2105,7 +2237,7 @@ static int uiArenaList(Rectangle r, const std::vector<ArenaEntry>& allArenas, co
     const float rowH = 26.f;
     const float total = static_cast<float>(indices.size()) * rowH;
     const Rectangle view{r.x + 2, r.y + 4, r.width - 14, r.height - 8};
-    if (CheckCollisionPointRec(mouse, r))
+    if (!gUiInputBlocked && CheckCollisionPointRec(mouse, r))
         scroll = std::clamp(scroll - GetMouseWheelMove() * 44.f, 0.f, std::max(0.f, total - view.height));
     int clicked = -1;
     BeginScissorMode(static_cast<int>(view.x), static_cast<int>(view.y), static_cast<int>(view.width), static_cast<int>(view.height));
@@ -2115,12 +2247,15 @@ static int uiArenaList(Rectangle r, const std::vector<ArenaEntry>& allArenas, co
         if (y + rowH < view.y || y > view.y + view.height) continue;
         Rectangle row{view.x + 2, y, view.width - 4, rowH - 2};
         const bool sel = (aIdx == currentArenaIdx);
-        const bool hov = CheckCollisionPointRec(mouse, row) && CheckCollisionPointRec(mouse, view);
+        const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, row) && CheckCollisionPointRec(mouse, view);
         if (sel) DrawRectangleRec(row, Color{48, 52, 168, 255});
         else if (hov) DrawRectangleRec(row, Color{38, 42, 72, 220});
         DrawText(fitText(allArenas[aIdx].name, static_cast<int>(row.width) - 12, 16).c_str(),
                  static_cast<int>(row.x) + 6, static_cast<int>(row.y) + 4, 16, WHITE);
-        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) clicked = aIdx;
+        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+            clicked = aIdx;
+            playUiClick();
+        }
     }
     EndScissorMode();
     const float maxScroll = std::max(0.f, total - view.height);
@@ -2301,7 +2436,6 @@ static std::string pickInstall(std::vector<Install>& installs, const std::vector
         const Rectangle btn{static_cast<float>(GetScreenWidth()) - 200.f, static_cast<float>(GetScreenHeight()) - 50.f, 180.f, 38.f};
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(m, btn)) launch = true;
         if (launch && sel >= 0 && sel < static_cast<int>(installs.size())) { chosen = installs[sel].path; break; }
-
         BeginDrawing();
         ClearBackground(Color{20, 22, 28, 255});
         DrawText("Multiple Robot Arena 2 folders found", 24, 18, 26, WHITE);
@@ -2359,8 +2493,16 @@ static void showFatal(const std::string& line1, const std::string& line2) {
 }
 
 int main(int argc, char** argv) {
+    bool wantConsoleAlloc = (std::getenv("RA2_CONSOLE") != nullptr);
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--console") == 0) wantConsoleAlloc = true;
+    }
+    if (wantConsoleAlloc || argc > 1) {
+        attachOrAllocConsole(wantConsoleAlloc);
+    }
     installCrashHandler();
     setCrashStage("init");
+    if (!std::getenv("RA2_RAYLIB_LOG")) SetTraceLogLevel(LOG_WARNING);
     try {
     std::string botPath, arenaPath, assets, data, shot, outPath, cliMode;
     std::vector<std::string> botPaths;
@@ -2397,6 +2539,7 @@ int main(int argc, char** argv) {
         else if (a == "--runs" && i + 1 < argc) headlessRuns = std::max(1, std::atoi(argv[++i]));
         else if (a == "--until-over") untilOver = true;
         else if (a == "--out" && i + 1 < argc) outPath = argv[++i];
+        else if (a == "--console") {}
         else if (a == "--meshes") meshesShot = true;
         else if (a == "--menu") menuShot = true;
         else if (a == "--setup") { menuShot = true; setupShot = true; }
@@ -2473,6 +2616,54 @@ int main(int argc, char** argv) {
         alphaCutLoc = GetShaderLocation(shader, "alphaCutoff");
         SetExitKey(KEY_NULL);
     }
+    ra2::audio::AudioEngine audio;
+    audio.init(assets, headless);
+    gUiAudio = &audio;
+    if (audio.isEnabled()) {
+        static constexpr const char* kPreloadCombatSfx[] = {
+            "sounds\\burst_trigger.wav", "sounds\\burstmotor_fire.wav", "sounds\\air_trigger.wav",
+            "sounds\\frc_generic1.wav", "sounds\\frc_generic2.wav",
+            "sounds\\frc_generic4.wav", "sounds\\frc_generic5.wav",
+            "sounds\\critical_hit.wav", "sounds\\zapped_1.wav", "sounds\\zapped_2.wav", "sounds\\zapped_3.wav",
+            "sounds\\plastic_collision.wav",
+            "sounds\\aluminum_collision.wav", "sounds\\aluminum_collision2.wav", "sounds\\aluminum_collision3.wav",
+            "sounds\\steel_collision.wav", "sounds\\steel_collision2.wav",
+            "sounds\\titanium_hit.wav", "sounds\\titanium_hit2.wav",
+            "sounds\\rubber_collision.wav", "sounds\\rubber_collision2.wav",
+            "sounds\\metal_collision_light.wav", "sounds\\button_click.wav",
+            "sounds\\crowd\\med_burstcheer.wav", "sounds\\crowd\\loud_burstcheer.wav",
+            "sounds\\crowd\\hitemagain.wav", "sounds\\crowd\\waytogo.wav",
+            "sounds\\crowd\\boo.wav", "sounds\\crowd\\comeon.wav", "sounds\\crowd\\youmakemesick.wav",
+            "sounds\\crowd\\chant.wav", "sounds\\crowd\\stompstompclap.wav",
+            "sounds\\match_countdown.wav", "sounds\\match_countdown_high.wav",
+            "sounds\\immobile_countdown.wav", "sounds\\start_scoring.wav"
+        };
+        for (const char* sfx : kPreloadCombatSfx) audio.preload(sfx, 8);
+    }
+    const std::string cfgPath = (exeDir / "openra2.cfg").string();
+    ra2::RA2Config ra2Cfg = ra2::loadRA2ConfigFile(cfgPath);
+    if (!headless) {
+        std::error_code cfgEc;
+        if (!fs::exists(cfgPath, cfgEc)) ra2::saveRA2ConfigFile(cfgPath, ra2Cfg);
+    }
+    auto applyAudioConfig = [&](const ra2::RA2Config& c) {
+        audio.setSfxGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.soundVolumeDb)));
+        audio.setSfxMuted(c.soundMuted);
+        audio.setMusicGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.musicVolumeDb)));
+        audio.setMusicMuted(c.musicMuted);
+        audio.setCrowdGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.crowdVolumeDb)));
+        audio.setCrowdMuted(c.crowdMuted);
+        audio.setAnnouncerGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.announcerVolumeDb)));
+        audio.setAnnouncerMuted(c.announcerMuted);
+    };
+    auto applyScreenMode = [&](bool borderless) {
+        if (headless) return;
+        if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) != borderless) {
+            ToggleBorderlessWindowed();
+        }
+    };
+    applyAudioConfig(ra2Cfg);
+    applyScreenMode(ra2Cfg.borderless);
     ArenaScene arena;
     setCrashStage("scanAiBots");
     setCrashFile(assets.c_str());
@@ -2850,6 +3041,26 @@ int main(int argc, char** argv) {
         focus = f;
         if (f != -2) { dist = f < 0 ? overviewDist : 3.4f; camDistSmooth = dist; }
     };
+    bool autoOrbit = false;
+    auto applyDefaultCamera = [&]() {
+        const std::string dc = ra2::RA2Config::normalizeCameraName(ra2Cfg.defaultCamera);
+        if (dc == "static" && !arena.staticCams.empty()) {
+            camMode = CamMode::Static;
+            staticCamIdx = 0;
+            autoOrbit = false;
+            return;
+        }
+        if (dc == "watch" && !arena.watchCams.empty()) {
+            camMode = CamMode::Watch;
+            watchCamIdx = 0;
+            watchInit = false;
+            autoOrbit = false;
+            return;
+        }
+        applyFocus(-1);
+        autoOrbit = false;
+        pitch = 28.f;
+    };
     int hudMode = 0;
     Vector3 frameTarget{0, 0, 0};
     bool frameInit = false;
@@ -2962,6 +3173,7 @@ int main(int argc, char** argv) {
             applyMatchType(matchType, explicitArenaArg);
             loadAllActiveSlots();
         }
+        if (shotStatic <= 0 && shotWatch <= 0) applyDefaultCamera();
         screen = Scr::Match;
     } else {
         applyMatchType(matchType, explicitArenaArg);
@@ -2974,8 +3186,53 @@ int main(int argc, char** argv) {
         }
     }
     (void)resetOverview;
-    bool autoOrbit = false;
     bool showControls = false;
+    bool showPauseMenu = false;
+    bool showOptions = false;
+    bool optionsFromPause = false;
+    int optionsTab = 0;  // 0: Video, 1: Audio
+    ra2::RA2Config draftCfg = ra2Cfg;
+    bool optScreenDrop = false, optCamDrop = false;
+    bool dragSfxVol = false, dragMusVol = false, dragCrowdVol = false, dragAnnVol = false;
+    bool musicPreviewActive = false;
+    float musicPreviewT = 0.f;
+    constexpr float kMusicPreviewBaseVol = 0.55f;
+    constexpr float kMusicPreviewHoldSecs = 1.0f;
+    constexpr float kMusicPreviewFadeSecs = 0.8f;
+    auto stopMusicPreview = [&]() {
+        if (musicPreviewActive) {
+            audio.stopMusic();
+            musicPreviewActive = false;
+            musicPreviewT = 0.f;
+        }
+    };
+    auto openOptions = [&](bool fromPause) {
+        draftCfg = ra2Cfg;
+        showOptions = true;
+        optionsFromPause = fromPause;
+        optScreenDrop = optCamDrop = false;
+        dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
+        stopMusicPreview();
+    };
+    auto cancelOptions = [&]() {
+        stopMusicPreview();
+        if (screen != Scr::Match || optionsFromPause) audio.stopAnnouncer();
+        applyAudioConfig(ra2Cfg);
+        showOptions = false;
+        optScreenDrop = optCamDrop = false;
+        dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
+    };
+    auto commitOptions = [&]() {
+        stopMusicPreview();
+        if (screen != Scr::Match || optionsFromPause) audio.stopAnnouncer();
+        ra2Cfg = draftCfg;
+        applyAudioConfig(ra2Cfg);
+        applyScreenMode(ra2Cfg.borderless);
+        ra2::saveRA2ConfigFile(cfgPath, ra2Cfg);
+        showOptions = false;
+        optScreenDrop = optCamDrop = false;
+        dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
+    };
     bool showChassis = !noChassis;
     bool showMeshes = meshesShot;
     enum class ElimReason { None, Immobile, RingOut, Destroyed };
@@ -2987,6 +3244,29 @@ int main(int argc, char** argv) {
     static constexpr const char* kTimeLabels[] = {"No Limit", "1:00", "2:00", "3:00", "4:00", "5:00", "10:00", "15:00", "20:00"};
     int timeLimitIdx = 3;  // 3:00 default
     float matchElapsed = 0.f;
+    enum class MatchPhase { Intro, Countdown, Fighting };
+    MatchPhase matchPhase = MatchPhase::Fighting;
+    float introTimer = 0.f;
+    float introDuration = 5.5f;
+    std::string introMusicTrack;
+    float countdownRem = 0.f;
+    int countdownLastSec = 4;
+    bool matchEndAnnounced = false;
+    ra2::audio::AnnouncerQueue announcerQueue;
+    auto beginMatchCountdown = [&](bool fromIntro) {
+        matchPhase = MatchPhase::Countdown;
+        countdownRem = 3.0f;
+        countdownLastSec = 4;
+        if (fromIntro) {
+            announcerQueue.clear();
+            audio.stopAnnouncer();
+            if (!musicPreviewActive && audio.isMusicPlaying() &&
+                audio.currentMusicKey() != "music/main ui/enter the battlefield.mp3") {
+                audio.stopMusic();
+            }
+            applyDefaultCamera();
+        }
+    };
     static constexpr float kTimeScales[] = {0.25f, 0.5f, 1.f, 2.f, 4.f, 8.f};
     static constexpr const char* kTimeScaleLabels[] = {"0.25x", "0.5x", "1x", "2x", "4x", "8x"};
     int timeScaleIdx = 2;  // 1x default
@@ -3004,9 +3284,15 @@ int main(int argc, char** argv) {
         bool isSteering = false;
         int bodyIdx = -1;
         bool detached = false;
+        int parentBodyIdx = 0;
+        std::string motorSound;
+        std::string fireSound;
+        float lastThrottle = 0.f;
         std::vector<int> wheelComps;
         ra2::sim::PhysicsWorld::BurstState lastBurstState = ra2::sim::PhysicsWorld::BurstState::Idle;
         ra2::sim::PhysicsWorld::BurstState lastPistonState = ra2::sim::PhysicsWorld::BurstState::Idle;
+        ra2::sim::PhysicsWorld::BurstState lastAudioBurstState = ra2::sim::PhysicsWorld::BurstState::Idle;
+        ra2::sim::PhysicsWorld::BurstState lastAudioPistonState = ra2::sim::PhysicsWorld::BurstState::Idle;
         struct CompiledLink {
             int sigIdx = -1;
             float sign = 1.f;
@@ -3052,6 +3338,9 @@ int main(int argc, char** argv) {
         bool prevWhipping = false;
         float prevTurn = 0.f;
         bool prevInZone = false;
+        float lastImpactSfxT = -1.f;
+        float lastBumpSfxT = -1.f;
+        int lastImmobileBeepSec = -1;
         // Precomputed AI & control bindings (zero per-tick heap allocations / string scans)
         bool aiInitialized = false;
         bool hasAiDrive = false;
@@ -3161,6 +3450,16 @@ int main(int argc, char** argv) {
     Texture2D texChkOn = headless ? Texture2D{} : uiTex(exeDir, assets, "common/checkbox_checked.tga");
     Texture2D texChkOff = headless ? Texture2D{} : uiTex(exeDir, assets, "common/checkbox_unchecked.tga");
     Texture2D texSlider = headless ? Texture2D{} : uiTex(exeDir, assets, "common/slider_h.tga");
+    Texture2D texDialogPat = headless ? Texture2D{} : uiTex(exeDir, assets, "common/dialog_pattern1.bmp");
+    Texture2D texOptVidOn = headless ? Texture2D{} : uiTex(exeDir, assets, "common/opt_video_bc.bmp");
+    Texture2D texOptVidOff = headless ? Texture2D{} : uiTex(exeDir, assets, "common/opt_video_bn.bmp");
+    Texture2D texOptAudOn = headless ? Texture2D{} : uiTex(exeDir, assets, "common/opt_audio_bc.bmp");
+    Texture2D texOptAudOff = headless ? Texture2D{} : uiTex(exeDir, assets, "common/opt_audio_bn.bmp");
+    Texture2D texRadioOn = headless ? Texture2D{} : uiTex(exeDir, assets, "common/radio_checked.tga");
+    Texture2D texRadioOff = headless ? Texture2D{} : uiTex(exeDir, assets, "common/radio_unchecked.tga");
+    Texture2D texDownArrow = headless ? Texture2D{} : uiTex(exeDir, assets, "common/downarrow.bmp");
+    Texture2D texWashers = headless ? Texture2D{} : uiTex(exeDir, assets, "common/junk_washers.tga");
+    Texture2D texBolt = headless ? Texture2D{} : uiTex(exeDir, assets, "common/junk_bolt.tga");
     Texture2D texSampleArena = headless ? Texture2D{} : uiTex(exeDir, assets, "exhibition/sample_arena.bmp");
     Texture2D texModeCard[5] = {};
     if (!headless) {
@@ -3272,8 +3571,421 @@ int main(int argc, char** argv) {
         s.chassisDecals.dirty = false;
         if (!s.chassisDecals.hasStamps) s.chassisDecals.releaseCpuCache();
     };
+    constexpr int kMaxMotorVoices = 16;
+    struct MotorAudioPool {
+        static int maxVoices() { return kMaxMotorVoices; }
+        struct VoiceSlot {
+            ra2::audio::AudioEngine::LoopId loopId = ra2::audio::AudioEngine::kInvalidLoop;
+            int botSlot = -1;
+            bool isWeapon = false;
+            std::string clip;
+            float curVol = 0.f;
+            float curPitch = 1.f;
+            float curPan = 0.5f;
+            bool inUse = false;
+        };
+        VoiceSlot voices[16]{};
+
+        void stopAll(ra2::audio::AudioEngine& audio) {
+            for (VoiceSlot& v : voices) {
+                if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.setLoopState(v.loopId, false, 0.f);
+                }
+                v.inUse = false;
+                v.curVol = 0.f;
+            }
+        }
+
+        void destroyAll(ra2::audio::AudioEngine& audio) {
+            for (VoiceSlot& v : voices) {
+                if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(v.loopId);
+                }
+                v = VoiceSlot{};
+            }
+        }
+
+        void update(float dt, float timeScale, ra2::audio::AudioEngine& audio,
+                    const ra2::sim::PhysicsWorld* physics, const std::vector<BotSimState>& sim,
+                    bool inMatch, bool paused) {
+            if (!audio.isEnabled() || !physics || !inMatch || paused) {
+                stopAll(audio);
+                return;
+            }
+
+            struct GroupAgg {
+                bool isWeapon = false;
+                std::string clip;
+                float omega = 0.f;
+                float pwrScale = 0.f;
+                bool commanded = false;
+                float ratedGain = 20.f;
+                ra2::Vec3 pos{};
+            };
+            struct Candidate {
+                int botSlot = -1;
+                bool isWeapon = false;
+                std::string clip;
+                float volume = 0.f;
+                float pitch = 1.f;
+                float pan = 0.5f;
+            };
+
+            std::vector<Candidate> cands;
+            std::vector<GroupAgg> botGroups;
+            const ra2::Vec3 lisPos = audio.listenerPos();
+            const ra2::Vec3 lisRight = audio.listenerRight();
+
+            for (size_t s = 0; s < sim.size(); ++s) {
+                const auto& st = sim[s];
+                if (st.eliminated || st.dropBody == ra2::sim::kInvalidBody || st.drives.empty()) continue;
+
+                const float elecScale = physics->botPowerStatus(static_cast<int>(s)).elecScale;
+                const auto bodyPos = physics->position(st.dropBody);
+                botGroups.clear();
+
+                for (const Drive& d : st.drives) {
+                    if (d.detached || d.motorSound.empty()) continue;
+                    const bool isWeapon = (d.wheel < 0 && d.burst < 0 && d.slider < 0 && d.piston < 0);
+                    const float compHp = st.combat.compHpScale(d.comp);
+                    const float pwrScale = std::clamp(elecScale * compHp, 0.f, 1.f);
+                    const bool commanded = (std::fabs(d.lastThrottle) > 0.05f);
+
+                    float omega = 0.f;
+                    ra2::Vec3 pos{bodyPos.x, bodyPos.y, bodyPos.z};
+                    if (isWeapon) {
+                        if (d.bodyIdx < 0 || d.bodyIdx >= static_cast<int>(st.simBodies.size()) ||
+                            d.parentBodyIdx < 0 || d.parentBodyIdx >= static_cast<int>(st.simBodies.size())) {
+                            continue;
+                        }
+                        const auto bAxle = st.simBodies[d.bodyIdx];
+                        const auto bParent = st.simBodies[d.parentBodyIdx];
+                        if (bAxle == ra2::sim::kInvalidBody || bParent == ra2::sim::kInvalidBody) continue;
+                        const auto wa = physics->angularVelocity(bAxle);
+                        const auto wp = physics->angularVelocity(bParent);
+                        const float dx = wa.x - wp.x, dy = wa.y - wp.y, dz = wa.z - wp.z;
+                        omega = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        const auto ap = physics->position(bAxle);
+                        pos = {ap.x, ap.y, ap.z};
+                    } else if (d.isSteering && d.wheel >= 0) {
+                        const float ratedSpd = (d.speed > 0.f) ? d.speed : 28.f;
+                        const float cmdOmega = std::fabs(d.lastThrottle) * ratedSpd * pwrScale;
+                        const auto vLin = physics->linearVelocity(st.dropBody);
+                        const float rollOmega = std::min(ratedSpd, std::sqrt(vLin.x * vLin.x + vLin.y * vLin.y + vLin.z * vLin.z) / 0.22f);
+                        omega = commanded ? std::max(cmdOmega, rollOmega * 0.5f) : 0.f;
+                    } else if (d.wheel >= 0) {
+                        float actualOmega = 0.f;
+                        if (d.bodyIdx >= 0 && d.bodyIdx < static_cast<int>(st.simBodies.size()) &&
+                            d.parentBodyIdx >= 0 && d.parentBodyIdx < static_cast<int>(st.simBodies.size())) {
+                            const auto bAxle = st.simBodies[d.bodyIdx];
+                            const auto bParent = st.simBodies[d.parentBodyIdx];
+                            if (bAxle != ra2::sim::kInvalidBody && bParent != ra2::sim::kInvalidBody) {
+                                const auto wa = physics->angularVelocity(bAxle);
+                                const auto wp = physics->angularVelocity(bParent);
+                                const float dx = wa.x - wp.x, dy = wa.y - wp.y, dz = wa.z - wp.z;
+                                actualOmega = std::sqrt(dx * dx + dy * dy + dz * dz);
+                            }
+                        }
+                        const float ratedSpd = (d.speed > 0.f) ? d.speed : 24.f;
+                        const float cmdOmega = std::fabs(d.lastThrottle) * ratedSpd * pwrScale;
+                        omega = commanded ? std::max(actualOmega, cmdOmega * 0.45f) : actualOmega;
+                    } else {
+                        continue;
+                    }
+
+                    GroupAgg* grp = nullptr;
+                    for (GroupAgg& g : botGroups) {
+                        if (g.isWeapon == isWeapon && g.clip == d.motorSound) {
+                            grp = &g;
+                            break;
+                        }
+                    }
+                    if (!grp) {
+                        botGroups.push_back({isWeapon, d.motorSound, omega, pwrScale, commanded, d.gain, pos});
+                    } else {
+                        grp->commanded = grp->commanded || commanded;
+                        if (omega >= grp->omega) {
+                            grp->omega = omega;
+                            grp->pwrScale = std::max(grp->pwrScale, pwrScale);
+                            grp->ratedGain = std::max(grp->ratedGain, d.gain);
+                            grp->pos = pos;
+                        }
+                    }
+                }
+
+                for (const GroupAgg& g : botGroups) {
+                    ra2::audio::MotorAudioParams mp =
+                        ra2::audio::computeMotorAudio(g.omega, g.pwrScale, g.commanded, g.isWeapon, g.ratedGain);
+                    if (!mp.active) continue;
+                    if (timeScale < 1.f) mp.pitch *= std::max(0.55f, timeScale);
+                    const ra2::audio::SpatialParams sp =
+                        ra2::audio::computeSpatial(g.pos, lisPos, lisRight, mp.volume, 12.0f, 90.0f);
+                    if (!sp.audible) continue;
+                    cands.push_back({static_cast<int>(s), g.isWeapon, g.clip, sp.volume, mp.pitch, sp.pan});
+                }
+            }
+
+            constexpr int kMaxVoices = 16;
+            if (cands.size() > static_cast<size_t>(kMaxVoices)) {
+                std::partial_sort(cands.begin(), cands.begin() + kMaxVoices, cands.end(),
+                                  [](const Candidate& a, const Candidate& b) { return a.volume > b.volume; });
+                cands.resize(static_cast<size_t>(kMaxVoices));
+            }
+
+            bool voiceMatched[kMaxVoices] = {};
+            std::vector<bool> candMatched(cands.size(), false);
+
+            // 1. Keep existing active voices on matching (botSlot, isWeapon, clip) to avoid seams/re-seeks.
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                const Candidate& c = cands[ci];
+                for (int vi = 0; vi < kMaxVoices; ++vi) {
+                    VoiceSlot& v = voices[vi];
+                    if (v.inUse && !voiceMatched[vi] && v.botSlot == c.botSlot &&
+                        v.isWeapon == c.isWeapon && v.clip == c.clip) {
+                        voiceMatched[vi] = true;
+                        candMatched[ci] = true;
+                        const float cdt = std::clamp(dt, 0.001f, 0.1f);
+                        const float alpha = 1.f - std::exp(-cdt / 0.055f);
+                        v.curVol += (c.volume - v.curVol) * alpha;
+                        v.curPitch += (c.pitch - v.curPitch) * alpha;
+                        v.curPan += (c.pan - v.curPan) * alpha;
+                        audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, v.curPan);
+                        break;
+                    }
+                }
+            }
+
+            // 2. Assign new top candidates into free or reusable voice slots.
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                if (candMatched[ci]) continue;
+                const Candidate& c = cands[ci];
+                int slotIdx = -1;
+                for (int vi = 0; vi < kMaxVoices; ++vi) {
+                    if (!voices[vi].inUse && !voiceMatched[vi] &&
+                        voices[vi].loopId != ra2::audio::AudioEngine::kInvalidLoop && voices[vi].clip == c.clip) {
+                        slotIdx = vi;
+                        break;
+                    }
+                }
+                if (slotIdx < 0) {
+                    for (int vi = 0; vi < kMaxVoices; ++vi) {
+                        if (!voices[vi].inUse && !voiceMatched[vi]) {
+                            slotIdx = vi;
+                            break;
+                        }
+                    }
+                }
+                if (slotIdx < 0) {
+                    float minVol = 1e9f;
+                    for (int vi = 0; vi < kMaxVoices; ++vi) {
+                        if (!voiceMatched[vi] && voices[vi].curVol < minVol) {
+                            minVol = voices[vi].curVol;
+                            slotIdx = vi;
+                        }
+                    }
+                }
+                if (slotIdx < 0) continue;
+
+                VoiceSlot& v = voices[slotIdx];
+                if (v.loopId == ra2::audio::AudioEngine::kInvalidLoop || v.clip != c.clip) {
+                    if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) audio.destroyLoop(v.loopId);
+                    const float phase = std::fmod(static_cast<float>(c.botSlot) * 0.37f + (c.isWeapon ? 0.51f : 0.f), 0.90f);
+                    v.loopId = audio.createLoop(c.clip, phase);
+                    v.clip = c.clip;
+                }
+                if (v.loopId == ra2::audio::AudioEngine::kInvalidLoop) continue;
+                v.botSlot = c.botSlot;
+                v.isWeapon = c.isWeapon;
+                v.curVol = c.volume;
+                v.curPitch = c.pitch;
+                v.curPan = c.pan;
+                v.inUse = true;
+                voiceMatched[slotIdx] = true;
+                audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, v.curPan);
+            }
+
+            // 3. Smoothly fade out and silence unmatched voices.
+            const float fadeAlpha = 1.f - std::exp(-std::clamp(dt, 0.001f, 0.1f) / 0.045f);
+            for (int vi = 0; vi < kMaxVoices; ++vi) {
+                VoiceSlot& v = voices[vi];
+                if (!v.inUse || voiceMatched[vi]) continue;
+                v.curVol *= (1.f - fadeAlpha);
+                if (v.curVol < 0.008f) {
+                    if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) audio.setLoopState(v.loopId, false, 0.f);
+                    v.curVol = 0.f;
+                    v.inUse = false;
+                } else if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, v.curPan);
+                }
+            }
+        }
+    } motorAudio;
+    struct CrowdAudioPlayer {
+        ra2::audio::CrowdAudioDirector director;
+        ra2::audio::AudioEngine::LoopId ambientLoop = ra2::audio::AudioEngine::kInvalidLoop;
+        ra2::audio::AudioEngine::LoopId bedLoop = ra2::audio::AudioEngine::kInvalidLoop;
+        ra2::audio::AudioEngine::LoopId prevBedLoop = ra2::audio::AudioEngine::kInvalidLoop;
+        ra2::audio::AudioEngine::LoopId chantLoop = ra2::audio::AudioEngine::kInvalidLoop;
+        std::string curBedClip;
+        std::string curChantClip;
+        float bedTargetVol = 0.32f;
+        float bedFade = 1.f;
+        float prevBedVol = 0.f;
+        float prevBedFade = 0.f;
+        float chantFade = 0.f;
+        int lastCountdownSec = -1;
+        bool prevKothScoring = false;
+        float lastImmobileBeepT = -1.f;
+        std::vector<ra2::audio::OneShotCmd> tmpOneShots;
+
+        void emitOneShots(ra2::audio::AudioEngine& audio, const std::vector<ra2::audio::OneShotCmd>& cmds) {
+            if (!audio.isEnabled()) return;
+            for (const auto& cmd : cmds) {
+                if (cmd.clip && cmd.volume > 1e-3f) {
+                    audio.play2D(cmd.clip, cmd.volume, 1.0f, ra2::audio::AudioBus::Crowd);
+                }
+            }
+        }
+
+        void onDamageHit(ra2::audio::AudioEngine& audio, bool active, float dmg, bool isCrit, bool isFracture) {
+            tmpOneShots.clear();
+            director.onDamageHit(dmg, isCrit, isFracture, tmpOneShots);
+            if (active) emitOneShots(audio, tmpOneShots);
+        }
+
+        void onElimination(ra2::audio::AudioEngine& audio, bool active, bool matchEnding) {
+            tmpOneShots.clear();
+            director.onElimination(matchEnding, tmpOneShots);
+            if (active) emitOneShots(audio, tmpOneShots);
+        }
+
+        void stopAll(ra2::audio::AudioEngine& audio) {
+            for (auto id : {ambientLoop, bedLoop, prevBedLoop, chantLoop}) {
+                if (id != ra2::audio::AudioEngine::kInvalidLoop) audio.setLoopState(id, false, 0.f);
+            }
+        }
+
+        void destroyAll(ra2::audio::AudioEngine& audio) {
+            for (auto* idp : {&ambientLoop, &bedLoop, &prevBedLoop, &chantLoop}) {
+                if (*idp != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(*idp);
+                    *idp = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+            }
+            curBedClip.clear();
+            curChantClip.clear();
+            bedTargetVol = 0.32f;
+            bedFade = 1.f;
+            prevBedVol = 0.f;
+            prevBedFade = 0.f;
+            chantFade = 0.f;
+            lastCountdownSec = -1;
+            prevKothScoring = false;
+            lastImmobileBeepT = -1.f;
+            director.reset();
+        }
+
+        void update(float dt, ra2::audio::AudioEngine& audio, bool active, bool matchOver) {
+            if (!audio.isEnabled() || !active) {
+                stopAll(audio);
+                return;
+            }
+
+            const auto out = director.step(dt, matchOver);
+            emitOneShots(audio, out.oneShots);
+
+            if (ambientLoop == ra2::audio::AudioEngine::kInvalidLoop) {
+                ambientLoop = audio.createLoop("sounds\\crowd\\ambient_stadium.wav", 0.0f, ra2::audio::AudioBus::Crowd);
+            }
+            if (ambientLoop != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.setLoopState(ambientLoop, true, out.ambientVolume, 1.0f, 0.5f);
+            }
+
+            const std::string wantBed = out.bedClip ? out.bedClip : "";
+            if (wantBed != curBedClip) {
+                if (prevBedLoop != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(prevBedLoop);
+                    prevBedLoop = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+                if (bedLoop != ra2::audio::AudioEngine::kInvalidLoop) {
+                    prevBedLoop = bedLoop;
+                    prevBedVol = bedTargetVol * bedFade;
+                    prevBedFade = 1.0f;
+                    bedLoop = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+                curBedClip = wantBed;
+                if (!curBedClip.empty()) {
+                    bedLoop = audio.createLoop(curBedClip, 0.0f, ra2::audio::AudioBus::Crowd);
+                }
+                bedFade = (prevBedLoop != ra2::audio::AudioEngine::kInvalidLoop) ? 0.05f : 1.0f;
+            }
+            bedTargetVol = out.bedVolume;
+
+            const float cdt = std::clamp(dt, 0.001f, 0.1f);
+            bedFade = std::min(1.0f, bedFade + cdt / 0.80f);
+            if (bedLoop != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.setLoopState(bedLoop, true, bedTargetVol * bedFade, 1.0f, 0.5f);
+            }
+            if (prevBedLoop != ra2::audio::AudioEngine::kInvalidLoop) {
+                prevBedFade = std::max(0.0f, prevBedFade - cdt / 0.80f);
+                if (prevBedFade <= 0.01f) {
+                    audio.destroyLoop(prevBedLoop);
+                    prevBedLoop = ra2::audio::AudioEngine::kInvalidLoop;
+                } else {
+                    audio.setLoopState(prevBedLoop, true, prevBedVol * prevBedFade, 1.0f, 0.5f);
+                }
+            }
+
+            // chant.wav / stompstompclap.wav loop ONLY while director allows it in LoudCheer_Loop.
+            const std::string wantChant = out.chantLoopClip ? out.chantLoopClip : "";
+            if (!wantChant.empty()) {
+                if (wantChant != curChantClip) {
+                    if (chantLoop != ra2::audio::AudioEngine::kInvalidLoop) {
+                        audio.destroyLoop(chantLoop);
+                        chantLoop = ra2::audio::AudioEngine::kInvalidLoop;
+                    }
+                    curChantClip = wantChant;
+                    chantLoop = audio.createLoop(curChantClip, 0.0f, ra2::audio::AudioBus::Crowd);
+                    chantFade = 0.0f;
+                }
+                chantFade = std::min(1.0f, chantFade + cdt / 0.35f);
+                if (chantLoop != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.setLoopState(chantLoop, true, out.chantLoopVolume * chantFade, 1.0f, 0.5f);
+                }
+            } else if (chantLoop != ra2::audio::AudioEngine::kInvalidLoop) {
+                chantFade = std::max(0.0f, chantFade - cdt / 0.35f);
+                if (chantFade <= 0.01f) {
+                    audio.destroyLoop(chantLoop);
+                    chantLoop = ra2::audio::AudioEngine::kInvalidLoop;
+                    curChantClip.clear();
+                    chantFade = 0.0f;
+                } else {
+                    audio.setLoopState(chantLoop, true, 0.42f * chantFade, 1.0f, 0.5f);
+                }
+            }
+        }
+    } crowdAudio;
+    std::uint32_t audioRngState = 0x5A17BEEFu;
+    float lastCritSfxT = -1.f;
+    auto nextAudioRand01 = [&]() -> float {
+        audioRngState ^= audioRngState << 13;
+        audioRngState ^= audioRngState >> 17;
+        audioRngState ^= audioRngState << 5;
+        return static_cast<float>(audioRngState & 0xFFFFu) / 65535.f;
+    };
+    auto pickAudioVariant = [&](const std::vector<std::string>& list) -> const std::string& {
+        const size_t idx = static_cast<size_t>(nextAudioRand01() * static_cast<float>(list.size())) % list.size();
+        return list[idx];
+    };
     auto startDrop = [&]() {
         setCrashStage("startDrop");
+        showPauseMenu = false;
+        motorAudio.destroyAll(audio);
+        crowdAudio.destroyAll(audio);
+        announcerQueue.clear();
+        audio.stopAnnouncer();
+        matchEndAnnounced = false;
+        lastCritSfxT = -1.f;
         physics = std::make_unique<ra2::sim::PhysicsWorld>();
         const int nSlots = static_cast<int>(slots.size());
         decalFlushCursor = 0;
@@ -3465,6 +4177,17 @@ int main(int argc, char** argv) {
                         cc.damageScale = 0.1f;
                         cc.piercing = 0.f;
                         cc.concussion = 1.f;
+                        static constexpr const char* kChassisTxt[] = {
+                            "Components\\chassis_plast.txt",
+                            "Components\\chassis_alum.txt",
+                            "Components\\chassis_steel.txt",
+                            "Components\\chassis_tit.txt"
+                        };
+                        const int aid = std::clamp(comp.armorId, 0, 3);
+                        if (const ComponentStats* chSt = catalog.statsFor(kChassisTxt[aid])) {
+                            cc.damageSounds = chSt->damageSounds;
+                        }
+                        if (cc.damageSounds.empty()) cc.damageSounds.push_back("sounds\\aluminum_collision.wav");
                     } else if (const ComponentStats* cst = catalog.statsFor(comp.file)) {
                         cc.maxHp = std::max(1.f, cst->hitpoints);
                         cc.curHp = cc.maxHp;
@@ -3478,6 +4201,7 @@ int main(int argc, char** argv) {
                         cc.decalFile = cst->decalFile;
                         cc.decalSx = cst->decalSx;
                         cc.decalSy = cst->decalSy;
+                        cc.damageSounds = cst->damageSounds;
                     }
                     if (ci < s.compCombatGeom.size()) {
                         cc.bodyLocalPos = s.compCombatGeom[ci].localPos;
@@ -3521,6 +4245,8 @@ int main(int argc, char** argv) {
                             steerBodyToRoll[sit->second] = static_cast<int>(st.steerRolls.size()) - 1;
                         }
                         Drive nd{sh, wheel, -1, -1, -1, a.comp, a.speed, a.gain, true, 0.f, true, sit->second};
+                        nd.parentBodyIdx = st.bodyOfComp[a.comp];
+                        nd.motorSound = a.motorSound;
                         nd.wheelComps = collectWheelComps(a);
                         st.drives.push_back(std::move(nd));
                     }
@@ -3542,7 +4268,10 @@ int main(int argc, char** argv) {
                                                              fireSpeed, fireForce, retractSpeed, fireForce * 0.5f,
                                                              0.20f, 1.0f, i, a.airRate);
                         }
-                        st.drives.push_back({-1, -1, -1, slider, piston, a.comp, a.speed, a.gain, false, a.stroke, false, st.axleIdx[a.comp]});
+                        Drive nd{-1, -1, -1, slider, piston, a.comp, a.speed, a.gain, false, a.stroke, false, st.axleIdx[a.comp]};
+                        nd.parentBodyIdx = st.bodyOfComp[a.comp];
+                        nd.fireSound = a.fireSound;
+                        st.drives.push_back(std::move(nd));
                     }
                     if (std::getenv("RA2_DBGOBJ"))
                         std::fprintf(stderr, "slider comp %d axis (%.3f %.3f %.3f) stroke %.3f body %d parentbody %d\n",
@@ -3568,6 +4297,9 @@ int main(int argc, char** argv) {
                                                        0.5f, i, a.elecRate);
                     }
                     Drive nd{hinge, wheel, burst, -1, -1, a.comp, a.speed, a.gain, a.freewheel, 0.f, false, st.axleIdx[a.comp]};
+                    nd.parentBodyIdx = st.bodyOfComp[a.comp];
+                    nd.motorSound = a.motorSound;
+                    nd.fireSound = a.fireSound;
                     if (a.isWheel) nd.wheelComps = collectWheelComps(a);
                     st.drives.push_back(std::move(nd));
                 }
@@ -3875,6 +4607,33 @@ int main(int argc, char** argv) {
             }
             st.aiInitialized = true;
         }
+        if (headless || !shot.empty() || dropShot || benchSecs > 0.f) {
+            matchPhase = MatchPhase::Fighting;
+            countdownRem = 0.f;
+            introTimer = 0.f;
+        } else if (ra2Cfg.arenaIntros) {
+            matchPhase = MatchPhase::Intro;
+            introTimer = 0.f;
+            introDuration = 5.5f;
+            countdownRem = 0.f;
+            countdownLastSec = 4;
+            applyFocus(-1);
+            pitch = 24.f;
+            introMusicTrack = pickAudioVariant(ra2::audio::introMusicTracks());
+            if (audio.isEnabled() && !musicPreviewActive) {
+                audio.playMusic(introMusicTrack, 0.45f, false);
+            }
+            const auto welc = ra2::audio::arenaWelcomeLines(arenaPath);
+            if (!welc.empty()) {
+                announcerQueue.enqueue(pickAudioVariant(welc), ra2::audio::AnnouncerPriority::High, 0.90f, 6.0f, false);
+            }
+            const auto flav = ra2::audio::arenaFlavorIntroLines(arenaPath);
+            if (!flav.empty()) {
+                announcerQueue.enqueue(pickAudioVariant(flav), ra2::audio::AnnouncerPriority::Normal, 0.88f, 6.0f, false);
+            }
+        } else {
+            beginMatchCountdown(false);
+        }
     };
     // Sets every driven axle of a bot from its precompiled control links (zero heap allocations).
     auto evalPairLinks = [&](const Drive& d, const std::vector<float>& signal, std::uint8_t rolePos, std::uint8_t roleNeg) {
@@ -3905,7 +4664,11 @@ int main(int argc, char** argv) {
     auto applyDrive = [&](int slot, const std::vector<float>& signal) {
         if (slot < 0 || slot >= static_cast<int>(sim.size())) return;
         for (Drive& d : sim[slot].drives) {
-            if (d.detached) continue;
+            if (d.detached) {
+                d.lastThrottle = 0.f;
+                continue;
+            }
+            d.lastThrottle = 0.f;
             if (d.piston >= 0) {
                 physics->triggerBurstPiston(d.piston, fireOf(d, signal));
             } else if (d.slider >= 0) {
@@ -3917,16 +4680,19 @@ int main(int argc, char** argv) {
             } else if (d.isSteering && d.wheel >= 0) {
                 const float thr = evalPairLinks(d, signal, 3, 4);
                 const float stv = evalPairLinks(d, signal, 5, 6);
+                d.lastThrottle = thr;
                 physics->setWheelDrive(d.wheel, motorSign * thr * d.gain * torqueScale * wheelDriveScale, motorSign * thr);
                 physics->setWheelSteer(d.wheel, stv * 0.61f);
             } else if (d.wheel >= 0) {
                 const float t = evalPairLinks(d, signal, 0, 1);
+                d.lastThrottle = t;
                 physics->setWheelDrive(d.wheel, motorSign * t * d.gain * torqueScale * wheelDriveScale, motorSign * t);
             } else {
                 const float t = evalPairLinks(d, signal, 0, 1);
+                d.lastThrottle = t;
                 const float power = d.gain * torqueScale * kMotorPowerFrac;
                 const float throttleFrac = !d.freewheel ? (std::fabs(t) * sim[slot].combat.compHpScale(d.comp)) : -1.f;
-                physics->setHingeMotor(d.hinge, -motorSign * t * d.speed, t == 0.f && d.freewheel ? power * 0.5f : power, throttleFrac);
+                physics->setHingeMotor(d.hinge, motorSign * t * d.speed, t == 0.f && d.freewheel ? power * 0.5f : power, throttleFrac);
             }
         }
     };
@@ -3969,6 +4735,53 @@ int main(int argc, char** argv) {
                                  kStateNames[static_cast<int>(d.lastPistonState)],
                                  kStateNames[static_cast<int>(st)], pos);
                     d.lastPistonState = st;
+                }
+            }
+        }
+    };
+    auto pollWeaponFireAudio = [&]() {
+        if (!audio.isEnabled() || !physics || screen != Scr::Match || showControls) return;
+        const float slowPitch = (kTimeScales[timeScaleIdx] < 1.f) ? std::max(0.60f, kTimeScales[timeScaleIdx]) : 1.f;
+        for (size_t s = 0; s < sim.size(); ++s) {
+            if (sim[s].eliminated) continue;
+            const auto ps = physics->botPowerStatus(static_cast<int>(s));
+            auto drivePos = [&](const Drive& d) -> Vec3 {
+                if (d.bodyIdx >= 0 && d.bodyIdx < static_cast<int>(sim[s].simBodies.size()) &&
+                    sim[s].simBodies[d.bodyIdx] != ra2::sim::kInvalidBody) {
+                    const auto p = physics->position(sim[s].simBodies[d.bodyIdx]);
+                    return {p.x, p.y, p.z};
+                }
+                if (sim[s].dropBody != ra2::sim::kInvalidBody) {
+                    const auto p = physics->position(sim[s].dropBody);
+                    return {p.x, p.y, p.z};
+                }
+                return {0.f, 0.f, 0.f};
+            };
+            for (Drive& d : sim[s].drives) {
+                if (d.detached) continue;
+                if (d.burst >= 0) {
+                    const auto st = physics->burstMotorState(d.burst);
+                    if (st == ra2::sim::PhysicsWorld::BurstState::Firing &&
+                        d.lastAudioBurstState != ra2::sim::PhysicsWorld::BurstState::Firing &&
+                        !d.fireSound.empty()) {
+                        const float pwr = std::clamp(ps.elecScale * sim[s].combat.compHpScale(d.comp), 0.f, 1.f);
+                        const float vol = 0.78f * (0.55f + 0.45f * pwr);
+                        const float pitch = (0.94f + 0.06f * pwr + (nextAudioRand01() - 0.5f) * 0.04f) * slowPitch;
+                        audio.play3D(d.fireSound, drivePos(d), vol, pitch, 7.0f, 55.0f);
+                    }
+                    d.lastAudioBurstState = st;
+                }
+                if (d.piston >= 0) {
+                    const auto st = physics->burstPistonState(d.piston);
+                    if (st == ra2::sim::PhysicsWorld::BurstState::Firing &&
+                        d.lastAudioPistonState != ra2::sim::PhysicsWorld::BurstState::Firing &&
+                        !d.fireSound.empty()) {
+                        const float pwr = std::clamp(ps.airScale * sim[s].combat.compHpScale(d.comp), 0.f, 1.f);
+                        const float vol = 0.78f * (0.55f + 0.45f * pwr);
+                        const float pitch = (0.94f + 0.06f * pwr + (nextAudioRand01() - 0.5f) * 0.04f) * slowPitch;
+                        audio.play3D(d.fireSound, drivePos(d), vol, pitch, 7.0f, 55.0f);
+                    }
+                    d.lastAudioPistonState = st;
                 }
             }
         }
@@ -4270,6 +5083,12 @@ int main(int argc, char** argv) {
                              ? slots[k].bot.name : ("Bot " + std::to_string(k + 1));
         recentElims.push_back(nm + " (" + rTxt + ")");
         if (recentElims.size() > 3) recentElims.erase(recentElims.begin());
+        int aliveLoaded = 0;
+        for (size_t j = 0; j < slots.size() && j < sim.size(); ++j) {
+            if (slots[j].loaded && !sim[j].eliminated) ++aliveLoaded;
+        }
+        const bool activeAudio = audio.isEnabled() && screen == Scr::Match && !showControls && !showPauseMenu && !showOptions;
+        crowdAudio.onElimination(audio, activeAudio, aliveLoaded <= 1);
     };
     auto updateImmobility = [&](float dt) {
         for (size_t k = 0; k < sim.size(); ++k) {
@@ -4303,7 +5122,22 @@ int main(int argc, char** argv) {
             if (distXZ > st.immobileR || std::fabs(dy) > immobileY ||
                 (canTurnReset && std::fabs(st.turned) > 3.14159f)) {
                 st.anchor = {p.x, p.y, p.z}; st.turned = 0.f; st.immobileT = 0.f;
-            } else st.immobileT += dt;
+                st.lastImmobileBeepSec = -1;
+            } else {
+                st.immobileT += dt;
+                if (st.immobileT > kImmobileGrace) {
+                    const int rem = std::max(0, static_cast<int>(std::ceil(kImmobileGrace + kImmobileCountdown - st.immobileT)));
+                    if (rem >= 1 && rem <= 10 && rem != st.lastImmobileBeepSec) {
+                        st.lastImmobileBeepSec = rem;
+                        if (audio.isEnabled() && screen == Scr::Match && (matchElapsed - crowdAudio.lastImmobileBeepT) >= 0.25f) {
+                            audio.play3D("sounds\\immobile_countdown.wav", {p.x, p.y, p.z}, 0.55f, 1.0f, 10.0f, 55.0f);
+                            crowdAudio.lastImmobileBeepT = matchElapsed;
+                        }
+                    }
+                } else {
+                    st.lastImmobileBeepSec = -1;
+                }
+            }
             if (st.immobileT > kImmobileGrace + kImmobileCountdown) { markBotEliminated(k, ElimReason::Immobile); }
         }
     };
@@ -4645,6 +5479,27 @@ int main(int argc, char** argv) {
         const auto impacts = physics->drainImpacts();
         if (matchOver || impacts.empty()) return;
         std::vector<std::pair<int, int>> pendingFractures;
+        struct PendingImpactSfx {
+            std::string clip;
+            Vec3 pos{};
+            float volume = 0.f;
+            float pitch = 1.f;
+            float refDist = 6.f;
+            float maxDist = 55.f;
+            float priority = 0.f;
+        };
+        std::vector<PendingImpactSfx> pendingImpactSfx;
+        const bool playCombatAudio = audio.isEnabled() && screen == Scr::Match && !showControls;
+        const float slowPitch = (kTimeScales[timeScaleIdx] < 1.f) ? std::max(0.60f, kTimeScales[timeScaleIdx]) : 1.f;
+        const Vec3 lisPos = audio.listenerPos();
+        const Vec3 lisRight = audio.listenerRight();
+        auto queueImpactSfx = [&](const std::string& clip, Vec3 pos, float vol, float pitch,
+                                  float refDist, float maxDist, float bonusPriority = 0.f) {
+            if (!playCombatAudio || clip.empty() || vol <= 1e-3f) return;
+            const auto sp = ra2::audio::computeSpatial(pos, lisPos, lisRight, vol, refDist, maxDist);
+            if (!sp.audible) return;
+            pendingImpactSfx.push_back({clip, pos, vol, pitch, refDist, maxDist, sp.volume + bonusPriority});
+        };
 
         auto applyOneDir = [&](int atkBot, int atkComp, ra2::sim::BodyId atkBody, bool atkStatic,
                                int tgtBot, int tgtComp, float closingSpeed, float impulseJ,
@@ -4654,15 +5509,18 @@ int main(int argc, char** argv) {
             if (tgtState.combat.comps.empty()) return;
             const int tgtCompIdx =
                 (tgtComp >= 0 && tgtComp < static_cast<int>(tgtState.combat.comps.size())) ? tgtComp : 0;
-            const MaterialKind tgtMat = tgtState.combat.comps[tgtCompIdx].material;
+            const auto& tgtCc = tgtState.combat.comps[tgtCompIdx];
+            const MaterialKind tgtMat = tgtCc.material;
 
             ra2::combat::AttackerSpec atkSpec = ra2::combat::AttackerSpec::arenium();
+            const ra2::combat::CompCombatState* atkCcPtr = nullptr;
             float atkQuat[4] = {0.f, 0.f, 0.f, 1.f};
             if (!atkStatic && atkBot >= 0 && atkBot < static_cast<int>(sim.size()) && !sim[atkBot].combat.comps.empty()) {
                 const auto& atkState = sim[atkBot];
                 const int atkCompIdx =
                     (atkComp >= 0 && atkComp < static_cast<int>(atkState.combat.comps.size())) ? atkComp : 0;
-                atkSpec = ra2::combat::AttackerSpec::fromComp(atkState.combat.comps[atkCompIdx]);
+                atkCcPtr = &atkState.combat.comps[atkCompIdx];
+                atkSpec = ra2::combat::AttackerSpec::fromComp(*atkCcPtr);
                 if (atkBody != ra2::sim::kInvalidBody) {
                     const auto q = physics->orientation(atkBody);
                     atkQuat[0] = q.x; atkQuat[1] = q.y; atkQuat[2] = q.z; atkQuat[3] = q.w;
@@ -4672,11 +5530,21 @@ int main(int argc, char** argv) {
             const float dmg = ra2::combat::computeImpactDamage(
                 atkSpec, tgtMat, closingSpeed, impulseJ, normalAtkToTgt, atkQuat);
             if (dmg < ra2::combat::kMinDamageThreshold) {
-                if (!headless && closingSpeed > 2.5f && tgtMat != MaterialKind::Rubber &&
+                if (!headless && ra2Cfg.graphicEffects && closingSpeed > 2.5f && tgtMat != MaterialKind::Rubber &&
                     atkSpec.material != MaterialKind::Rubber) {
                     particles.emitImpactSparks(impactPt.x, impactPt.y, impactPt.z,
                                               -normalAtkToTgt.x, -normalAtkToTgt.y, -normalAtkToTgt.z,
                                               0.f, false);
+                }
+                if (playCombatAudio && closingSpeed >= 2.5f && (matchElapsed - tgtState.lastBumpSfxT) >= 0.18f) {
+                    const auto da = ra2::audio::computeDamageAudio(0.f, closingSpeed, false, false, nextAudioRand01());
+                    if (da.audible) {
+                        const std::string& clip = !tgtCc.damageSounds.empty() ? pickAudioVariant(tgtCc.damageSounds)
+                                                : (atkCcPtr && !atkCcPtr->damageSounds.empty()) ? pickAudioVariant(atkCcPtr->damageSounds)
+                                                : std::string("sounds\\metal_collision_light.wav");
+                        queueImpactSfx(clip, impactPt, da.volume, da.pitch * slowPitch, 5.5f, 40.f);
+                        tgtState.lastBumpSfxT = matchElapsed;
+                    }
                 }
                 return;
             }
@@ -4686,18 +5554,58 @@ int main(int argc, char** argv) {
                 [&](int ci) { return compWorldPos(tgtBot, ci); });
             if (res.fracturedComp >= 0) pendingFractures.emplace_back(tgtBot, res.fracturedComp);
             if (res.appliedDmg <= 0.f) return;
-            if (!headless) {
-                particles.emitImpactSparks(impactPt.x, impactPt.y, impactPt.z,
-                                          -normalAtkToTgt.x, -normalAtkToTgt.y, -normalAtkToTgt.z,
-                                          dmg, tgtMat == MaterialKind::Rubber);
-                if (res.critTriggered) {
-                    particles.emitCritBurst(impactPt.x, impactPt.y, impactPt.z, tgtState.combat.critHits);
-                    electricArcs.emitChassisCritArcs(tgtBot, tgtState.combat.critHits,
-                                                     slots[tgtBot].chassisDeform.curVerts.size(),
-                                                     slots[tgtBot].half.x, slots[tgtBot].half.y, slots[tgtBot].half.z);
+            crowdAudio.onDamageHit(audio, playCombatAudio, res.appliedDmg, res.critTriggered, res.fracturedComp >= 0);
+            if (playCombatAudio) {
+                const bool atkHasSfx = (atkCcPtr && !atkCcPtr->isChassis && !atkCcPtr->damageSounds.empty());
+                const float minCd = (atkHasSfx && atkCcPtr->damageSounds[0].find("sawblade") != std::string::npos) ? 0.18f : 0.065f;
+                if (res.critTriggered || res.fracturedComp >= 0 || (matchElapsed - tgtState.lastImpactSfxT) >= minCd) {
+                    const auto da = ra2::audio::computeDamageAudio(
+                        res.appliedDmg, closingSpeed, atkHasSfx, res.critTriggered, nextAudioRand01());
+                    if (da.audible) {
+                        const float bonus = res.critTriggered ? 0.50f : (res.fracturedComp >= 0 ? 0.35f : 0.f);
+                        const float pitch = da.pitch * slowPitch;
+                        if (atkHasSfx) {
+                            queueImpactSfx(pickAudioVariant(atkCcPtr->damageSounds), impactPt,
+                                           da.volume, pitch, 7.0f, 60.f, bonus);
+                            if (!tgtCc.damageSounds.empty() && res.appliedDmg >= 35.f) {
+                                queueImpactSfx(pickAudioVariant(tgtCc.damageSounds), impactPt,
+                                               da.volume * 0.52f, pitch, 6.5f, 50.f, bonus * 0.5f);
+                            }
+                        } else {
+                            const std::string& clip = !tgtCc.damageSounds.empty()
+                                                          ? pickAudioVariant(tgtCc.damageSounds)
+                                                          : std::string("sounds\\aluminum_collision.wav");
+                            queueImpactSfx(clip, impactPt, da.volume, pitch, 7.0f, 60.f, bonus);
+                        }
+                        tgtState.lastImpactSfxT = matchElapsed;
+                    }
                 }
-                dmgPopups.addHit(tgtBot, impactPt.x, impactPt.y, impactPt.z,
-                                 res.appliedDmg, res.critTriggered, res.fracturedComp >= 0);
+                if (res.critTriggered && (matchElapsed - lastCritSfxT) >= 0.15f) {
+                    static constexpr const char* kZapSfx[] = {
+                        "sounds\\zapped_1.wav", "sounds\\zapped_2.wav", "sounds\\zapped_3.wav"
+                    };
+                    const int zi = static_cast<int>(nextAudioRand01() * 3.f) % 3;
+                    audio.play3D("sounds\\critical_hit.wav", impactPt, 0.95f, slowPitch, 10.0f, 70.0f);
+                    audio.play3D(kZapSfx[zi], impactPt, 0.55f, (0.98f + 0.04f * nextAudioRand01()) * slowPitch, 8.0f, 60.0f);
+                    lastCritSfxT = matchElapsed;
+                }
+            }
+            if (!headless) {
+                if (ra2Cfg.graphicEffects) {
+                    particles.emitImpactSparks(impactPt.x, impactPt.y, impactPt.z,
+                                              -normalAtkToTgt.x, -normalAtkToTgt.y, -normalAtkToTgt.z,
+                                              dmg, tgtMat == MaterialKind::Rubber);
+                    if (res.critTriggered) {
+                        particles.emitCritBurst(impactPt.x, impactPt.y, impactPt.z, tgtState.combat.critHits);
+                        electricArcs.emitChassisCritArcs(tgtBot, tgtState.combat.critHits,
+                                                         slots[tgtBot].chassisDeform.curVerts.size(),
+                                                         slots[tgtBot].half.x, slots[tgtBot].half.y, slots[tgtBot].half.z);
+                    }
+                }
+                if (ra2Cfg.statusMessages) {
+                    dmgPopups.addHit(tgtBot, impactPt.x, impactPt.y, impactPt.z,
+                                     res.appliedDmg, res.critTriggered, res.fracturedComp >= 0);
+                }
                 if (tgtState.combat.comps[tgtCompIdx].isChassis && tgtState.dropBody != ra2::sim::kInvalidBody) {
                     Slot& tgtSlot = slots[tgtBot];
                     if (tgtSlot.chassisDeform.valid() || tgtSlot.chassisDecals.valid()) {
@@ -4778,6 +5686,29 @@ int main(int argc, char** argv) {
         }
         for (const auto& [bIdx, cIdx] : pendingFractures) {
             detachBotComponent(bIdx, cIdx);
+            if (playCombatAudio) {
+                static constexpr const char* kFrcSfx[] = {
+                    "sounds\\frc_generic1.wav", "sounds\\frc_generic2.wav",
+                    "sounds\\frc_generic4.wav", "sounds\\frc_generic5.wav"
+                };
+                const int fi = static_cast<int>(nextAudioRand01() * 4.f) % 4;
+                audio.play3D(kFrcSfx[fi], compWorldPos(bIdx, cIdx), 0.88f,
+                             (0.98f + 0.04f * nextAudioRand01()) * slowPitch, 8.0f, 60.0f);
+            }
+        }
+        if (!pendingImpactSfx.empty()) {
+            constexpr size_t kMaxImpactSfxPerTick = 8;
+            if (pendingImpactSfx.size() > kMaxImpactSfxPerTick) {
+                std::partial_sort(pendingImpactSfx.begin(), pendingImpactSfx.begin() + kMaxImpactSfxPerTick,
+                                  pendingImpactSfx.end(),
+                                  [](const PendingImpactSfx& a, const PendingImpactSfx& b) {
+                                      return a.priority > b.priority;
+                                  });
+                pendingImpactSfx.resize(kMaxImpactSfxPerTick);
+            }
+            for (const PendingImpactSfx& sfx : pendingImpactSfx) {
+                audio.play3D(sfx.clip, sfx.pos, sfx.volume, sfx.pitch, sfx.refDist, sfx.maxDist);
+            }
         }
     };
     auto pollZones = [&]() {
@@ -4835,6 +5766,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (aliveInZone.size() == 1) {
+                crowdAudio.prevKothScoring = true;
                 const int k = aliveInZone[0];
                 if (kothSoleKing != k) { kothSoleKing = k; kothScoreAccum = 0.f; }
                 kothContested = false;
@@ -4842,6 +5774,9 @@ int main(int argc, char** argv) {
                 while (kothScoreAccum >= 1.0f) {
                     sim[k].kothPoints += 10;
                     kothScoreAccum -= 1.0f;
+                    if (!headless && audio.isEnabled() && screen == Scr::Match) {
+                        audio.play2D("sounds\\start_scoring.wav", 0.72f, 1.0f, ra2::audio::AudioBus::Sfx);
+                    }
                     if (dbgZone || headless)
                         std::fprintf(stderr, "[KOTH] t=%.2fs slot=%d(%s) pts=%d\n",
                                      matchElapsed, k + 1, slots[k].bot.name.c_str(), sim[k].kothPoints);
@@ -4852,8 +5787,10 @@ int main(int argc, char** argv) {
                     return;
                 }
             } else if (aliveInZone.size() > 1) {
+                crowdAudio.prevKothScoring = false;
                 kothContested = true;
             } else {
+                crowdAudio.prevKothScoring = false;
                 kothSoleKing = -1;
                 kothContested = false;
                 kothScoreAccum = 0.f;
@@ -4886,6 +5823,17 @@ int main(int argc, char** argv) {
             return;
         }
         const float effectiveTimeLimit = headless ? headlessTimeLimit : static_cast<float>(kTimeLimits[timeLimitIdx]);
+        if (!headless && effectiveTimeLimit > 0.f && audio.isEnabled() && screen == Scr::Match) {
+            if (matchElapsed >= effectiveTimeLimit - 1e-3f) {
+                audio.play2D("sounds\\match_countdown_high.wav", 0.85f, 1.0f);
+            } else {
+                const int rem = static_cast<int>(std::ceil(effectiveTimeLimit - matchElapsed));
+                if (rem >= 1 && rem <= 10 && rem != crowdAudio.lastCountdownSec) {
+                    crowdAudio.lastCountdownSec = rem;
+                    audio.play2D("sounds\\match_countdown.wav", 0.72f, 1.0f);
+                }
+            }
+        }
         if (effectiveTimeLimit > 0.f && matchElapsed >= effectiveTimeLimit - 1e-3f) {
             matchOver = true;
             timeUp = true;
@@ -5099,7 +6047,7 @@ int main(int argc, char** argv) {
         const float sw = static_cast<float>(GetScreenWidth());
         const float sh = static_cast<float>(GetScreenHeight());
         const float wheel = GetMouseWheelMove();
-        if (screen == Scr::Match && camMode == CamMode::Orbit) {
+        if (screen == Scr::Match && camMode == CamMode::Orbit && !showControls && !showPauseMenu && !showOptions) {
             dist = std::clamp(dist - wheel * (focus < 0 ? 0.75f : 0.25f), 0.8f, 60.f);
             if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
                 Vector2 d = GetMouseDelta();
@@ -5120,125 +6068,200 @@ int main(int argc, char** argv) {
         auto debugKeyPressed = [&](int rk) -> bool {
             return IsKeyPressed(rk) && (hudMode >= 1 || !isPlayerBoundKey(rk));
         };
-        if (screen == Scr::Match) {
+        if (showOptions) {
+            if (IsKeyPressed(KEY_ESCAPE)) cancelOptions();
+        } else if (screen == Scr::Match) {
+            const bool matchModalOpen = (showControls || showPauseMenu);
             if (!playerControlled || matchOver) showControls = false;
-            if (IsKeyPressed(KEY_F1) && playerControlled && !matchOver) showControls = !showControls;
-            if (IsKeyPressed(KEY_H)) hudMode = (hudMode + 1) % 3;
-            if (debugKeyPressed(KEY_M) && !showControls) showMeshes = !showMeshes;
-            if (debugKeyPressed(KEY_SPACE) && camMode == CamMode::Orbit && !showControls) autoOrbit = !autoOrbit;
-            if (debugKeyPressed(KEY_C) && !showControls) showChassis = !showChassis;
-            if (debugKeyPressed(KEY_P) && !showControls) { if (physics) physics.reset(); else startDrop(); }
-            if (debugKeyPressed(KEY_MINUS) || debugKeyPressed(KEY_KP_SUBTRACT) || debugKeyPressed(KEY_LEFT_BRACKET))
-                timeScaleIdx = std::max(0, timeScaleIdx - 1);
-            if (debugKeyPressed(KEY_EQUAL) || debugKeyPressed(KEY_KP_ADD) || debugKeyPressed(KEY_RIGHT_BRACKET))
-                timeScaleIdx = std::min(5, timeScaleIdx + 1);
-            if (debugKeyPressed(KEY_BACKSPACE) || debugKeyPressed(KEY_BACKSLASH))
-                timeScaleIdx = 2;
-            if (IsKeyPressed(KEY_F2)) applyFocus(-2);
-            if (IsKeyPressed(KEY_F3) && !arena.staticCams.empty()) {
-                if (camMode != CamMode::Static) { camMode = CamMode::Static; staticCamIdx = 0; }
-                else staticCamIdx = (staticCamIdx + 1) % static_cast<int>(arena.staticCams.size());
-                autoOrbit = false;
-            }
-            if (IsKeyPressed(KEY_F4) && !arena.watchCams.empty()) {
-                if (camMode != CamMode::Watch) { camMode = CamMode::Watch; watchCamIdx = 0; }
-                else watchCamIdx = (watchCamIdx + 1) % static_cast<int>(arena.watchCams.size());
-                watchInit = false;
-                autoOrbit = false;
-            }
-            if (debugKeyPressed(KEY_ZERO)) applyFocus(-1);
-            const int maxKeySlots = std::min(9, static_cast<int>(slots.size()));
-            for (int i = 0; i < maxKeySlots; ++i) if (debugKeyPressed(KEY_ONE + i) && slots[i].loaded) applyFocus(i);
-            if (debugKeyPressed(KEY_N) && !slots.empty()) {
-                for (size_t step = 1; step <= slots.size(); ++step) {
-                    const int cand = (std::max(focus, -1) + static_cast<int>(step)) % static_cast<int>(slots.size());
-                    if (slots[cand].loaded) { applyFocus(cand); break; }
+            if (IsKeyPressed(KEY_F1) && playerControlled && !matchOver && !showPauseMenu) showControls = !showControls;
+            if (!matchModalOpen) {
+                if (IsKeyPressed(KEY_H)) hudMode = (hudMode + 1) % 3;
+                if (debugKeyPressed(KEY_M)) showMeshes = !showMeshes;
+                if (IsKeyPressed(KEY_F7) && camMode == CamMode::Orbit) autoOrbit = !autoOrbit;
+                if (debugKeyPressed(KEY_C)) showChassis = !showChassis;
+                if (debugKeyPressed(KEY_P)) {
+                    if (physics) {
+                        motorAudio.destroyAll(audio);
+                        crowdAudio.destroyAll(audio);
+                        announcerQueue.clear();
+                        audio.stopAnnouncer();
+                        matchPhase = MatchPhase::Fighting;
+                        physics.reset();
+                    } else startDrop();
+                }
+                if (debugKeyPressed(KEY_MINUS) || debugKeyPressed(KEY_KP_SUBTRACT) || debugKeyPressed(KEY_LEFT_BRACKET))
+                    timeScaleIdx = std::max(0, timeScaleIdx - 1);
+                if (debugKeyPressed(KEY_EQUAL) || debugKeyPressed(KEY_KP_ADD) || debugKeyPressed(KEY_RIGHT_BRACKET))
+                    timeScaleIdx = std::min(5, timeScaleIdx + 1);
+                if (debugKeyPressed(KEY_BACKSPACE) || debugKeyPressed(KEY_BACKSLASH))
+                    timeScaleIdx = 2;
+                if (IsKeyPressed(KEY_F2)) applyFocus(-2);
+                if (IsKeyPressed(KEY_F3) && !arena.staticCams.empty()) {
+                    if (camMode != CamMode::Static) { camMode = CamMode::Static; staticCamIdx = 0; }
+                    else staticCamIdx = (staticCamIdx + 1) % static_cast<int>(arena.staticCams.size());
+                    autoOrbit = false;
+                }
+                if (IsKeyPressed(KEY_F4) && !arena.watchCams.empty()) {
+                    if (camMode != CamMode::Watch) { camMode = CamMode::Watch; watchCamIdx = 0; }
+                    else watchCamIdx = (watchCamIdx + 1) % static_cast<int>(arena.watchCams.size());
+                    watchInit = false;
+                    autoOrbit = false;
+                }
+                if (debugKeyPressed(KEY_ZERO)) applyFocus(-1);
+                const int maxKeySlots = std::min(9, static_cast<int>(slots.size()));
+                for (int i = 0; i < maxKeySlots; ++i) if (debugKeyPressed(KEY_ONE + i) && slots[i].loaded) applyFocus(i);
+                if (debugKeyPressed(KEY_N) && !slots.empty()) {
+                    for (size_t step = 1; step <= slots.size(); ++step) {
+                        const int cand = (std::max(focus, -1) + static_cast<int>(step)) % static_cast<int>(slots.size());
+                        if (slots[cand].loaded) { applyFocus(cand); break; }
+                    }
                 }
             }
             if (IsKeyPressed(KEY_ESCAPE)) {
                 if (showControls) showControls = false;
-                else { screen = Scr::Setup; applyFocus(-1); autoOrbit = false; pitch = 28.f; }
+                else showPauseMenu = !showPauseMenu;
             }
         } else {
             autoOrbit = false;
             showControls = false;
+            showPauseMenu = false;
             if (screen == Scr::Setup && IsKeyPressed(KEY_ESCAPE)) {
                 if (pick != PickMode::None) pick = PickMode::None; else screen = Scr::Main;
             }
         }
-        if (autoOrbit && !showControls) yaw += dt * 25.f;
+        const bool matchPaused = (showControls || showPauseMenu || showOptions);
+        if (autoOrbit && !matchPaused) yaw += dt * 25.f;
 
-        if (physics && screen != Scr::Match && !dropShot) physics.reset();
-        if (physics && !showControls) {
+        if (physics && screen != Scr::Match && !dropShot) {
+            motorAudio.destroyAll(audio);
+            crowdAudio.destroyAll(audio);
+            announcerQueue.clear();
+            audio.stopAnnouncer();
+            matchPhase = MatchPhase::Fighting;
+            physics.reset();
+        }
+        if (physics && !matchPaused) {
             setCrashStage("match_tick");
             const float simDt = std::min(dt, 0.1f) * kTimeScales[timeScaleIdx];
-            if (screen == Scr::Match) {
+            if (screen == Scr::Match && matchPhase == MatchPhase::Intro) {
+                const float uiDt = std::min(dt, 0.1f);
+                introTimer += uiDt;
+                yaw += uiDt * 16.f;
                 for (size_t k = 0; k < sim.size(); ++k) {
-                    if (sim[k].eliminated) sim[k].elimAge += dt;
+                    if (!sim[k].drives.empty()) applyDrive(static_cast<int>(k), kZeroSignals);
                 }
-                if (autoDrive) {
+                physics->advance(simDt);
+                const float rem = introDuration - introTimer;
+                if (!musicPreviewActive && audio.isEnabled() && rem < 0.8f && audio.isMusicPlaying()) {
+                    const float u = std::clamp(rem / 0.8f, 0.f, 1.f);
+                    audio.setMusicVolume(0.45f * (u * u));
+                }
+                const bool skipIntro = (introTimer > 0.25f) &&
+                                       (IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_ENTER) ||
+                                        (!gUiInputBlocked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)));
+                const bool voiceDone = (introTimer >= 3.2f && !announcerQueue.isBusy() && !audio.isAnnouncerPlaying());
+                if (skipIntro || introTimer >= introDuration || voiceDone) {
+                    beginMatchCountdown(true);
+                }
+            } else if (screen == Scr::Match && matchPhase == MatchPhase::Countdown) {
+                const float uiDt = std::min(dt, 0.1f);
+                for (size_t k = 0; k < sim.size(); ++k) {
+                    if (!sim[k].drives.empty()) applyDrive(static_cast<int>(k), kZeroSignals);
+                }
+                physics->advance(simDt);
+                countdownRem -= uiDt;
+                const int sec = static_cast<int>(std::ceil(countdownRem));
+                if (sec >= 1 && sec <= 3 && sec != countdownLastSec) {
+                    countdownLastSec = sec;
+                    if (audio.isEnabled()) audio.play2D("sounds\\match_countdown.wav", 0.78f, 1.0f);
+                }
+                if (countdownRem <= 0.f) {
+                    matchPhase = MatchPhase::Fighting;
+                    countdownRem = 0.f;
+                    if (audio.isEnabled()) {
+                        audio.play2D("sounds\\match_countdown_high.wav", 0.88f, 1.0f);
+                        announcerQueue.enqueue(pickAudioVariant(ra2::audio::beginLines()),
+                                               ra2::audio::AnnouncerPriority::High, 0.92f, 4.0f, true);
+                    }
+                }
+            } else {
+                if (screen == Scr::Match) {
                     for (size_t k = 0; k < sim.size(); ++k) {
-                        if (sim[k].drives.empty()) continue;
-                        if (sim[k].eliminated || (matchOver && static_cast<int>(k) != winnerSlot)) {
-                            applyDrive(static_cast<int>(k), kZeroSignals);
-                        } else {
-                            applyDrive(static_cast<int>(k), autoSignals(static_cast<int>(k)));
+                        if (sim[k].eliminated) sim[k].elimAge += dt;
+                    }
+                    if (autoDrive) {
+                        for (size_t k = 0; k < sim.size(); ++k) {
+                            if (sim[k].drives.empty()) continue;
+                            if (sim[k].eliminated || (matchOver && static_cast<int>(k) != winnerSlot)) {
+                                applyDrive(static_cast<int>(k), kZeroSignals);
+                            } else {
+                                applyDrive(static_cast<int>(k), autoSignals(static_cast<int>(k)));
+                            }
+                        }
+                    } else {
+                        stepAiBatch(simDt, true);
+                    }
+                }
+                physics->advance(simDt);
+                processCombatImpacts();
+                if (!headless) {
+                    for (Slot& s : slots) {
+                        if (s.loaded && s.chassisDeform.dirty) flushChassisMesh(s);
+                    }
+                    if (!slots.empty()) {
+                        constexpr int kMaxDecalUploadsPerFrame = 10;
+                        int uploaded = 0;
+                        const size_t nSl = slots.size();
+                        for (size_t off = 0; off < nSl && uploaded < kMaxDecalUploadsPerFrame; ++off) {
+                            const size_t idx = (decalFlushCursor + off) % nSl;
+                            if (slots[idx].loaded && slots[idx].chassisDecals.dirty) {
+                                flushChassisDecalTex(slots[idx]);
+                                ++uploaded;
+                                decalFlushCursor = (idx + 1) % nSl;
+                            }
                         }
                     }
-                } else {
-                    stepAiBatch(simDt, true);
-                }
-            }
-            physics->advance(simDt);
-            processCombatImpacts();
-            if (!headless) {
-                for (Slot& s : slots) {
-                    if (s.loaded && s.chassisDeform.dirty) flushChassisMesh(s);
-                }
-                if (!slots.empty()) {
-                    constexpr int kMaxDecalUploadsPerFrame = 10;
-                    int uploaded = 0;
-                    const size_t nSl = slots.size();
-                    for (size_t off = 0; off < nSl && uploaded < kMaxDecalUploadsPerFrame; ++off) {
-                        const size_t idx = (decalFlushCursor + off) % nSl;
-                        if (slots[idx].loaded && slots[idx].chassisDecals.dirty) {
-                            flushChassisDecalTex(slots[idx]);
-                            ++uploaded;
-                            decalFlushCursor = (idx + 1) % nSl;
-                        }
-                    }
-                }
-                particles.step(simDt, arena.hasFloorY ? arena.floorY : -1e9f);
-                dmgPopups.step(simDt);
-                electricArcs.step(simDt);
-                smokeEmitAcc = std::min(smokeEmitAcc + simDt, 0.25f);
-                while (smokeEmitAcc >= 0.125f) {
-                    smokeEmitAcc -= 0.125f;
-                    ++smokeTickIdx;
-                    for (size_t k = 0; k < sim.size(); ++k) {
-                        if (k >= slots.size() || !slots[k].loaded || !sim[k].visible ||
-                            sim[k].dropBody == ra2::sim::kInvalidBody)
-                            continue;
-                        const auto cp = physics->position(sim[k].dropBody);
-                        if (cp.y <= arena.deathY + 0.1f) continue;
-                        const auto lv = physics->linearVelocity(sim[k].dropBody);
-                        if (sim[k].combat.destroyed && sim[k].elimAge < 25.f && ((smokeTickIdx + k) & 1u) == 0u) {
-                            particles.emitSmokePuff(cp.x, cp.y, cp.z, lv.x, lv.y, lv.z, true);
-                        }
-                        for (size_t ci = 0; ci < sim[k].combat.comps.size(); ++ci) {
-                            const auto& cc = sim[k].combat.comps[ci];
-                            if (cc.smoking && cc.detachState == 0) {
-                                const Vec3 wp = compWorldPos(static_cast<int>(k), static_cast<int>(ci));
-                                particles.emitSmokePuff(wp.x, wp.y, wp.z, lv.x, lv.y, lv.z, false);
+                    particles.step(simDt, arena.hasFloorY ? arena.floorY : -1e9f);
+                    dmgPopups.step(simDt);
+                    electricArcs.step(simDt);
+                    smokeEmitAcc = std::min(smokeEmitAcc + simDt, 0.25f);
+                    while (smokeEmitAcc >= 0.125f) {
+                        smokeEmitAcc -= 0.125f;
+                        ++smokeTickIdx;
+                        if (!ra2Cfg.graphicEffects) continue;
+                        for (size_t k = 0; k < sim.size(); ++k) {
+                            if (k >= slots.size() || !slots[k].loaded || !sim[k].visible ||
+                                sim[k].dropBody == ra2::sim::kInvalidBody)
+                                continue;
+                            const auto cp = physics->position(sim[k].dropBody);
+                            if (cp.y <= arena.deathY + 0.1f) continue;
+                            const auto lv = physics->linearVelocity(sim[k].dropBody);
+                            if (sim[k].combat.destroyed && sim[k].elimAge < 25.f && ((smokeTickIdx + k) & 1u) == 0u) {
+                                particles.emitSmokePuff(cp.x, cp.y, cp.z, lv.x, lv.y, lv.z, true);
+                            }
+                            for (size_t ci = 0; ci < sim[k].combat.comps.size(); ++ci) {
+                                const auto& cc = sim[k].combat.comps[ci];
+                                if (cc.smoking && cc.detachState == 0) {
+                                    const Vec3 wp = compWorldPos(static_cast<int>(k), static_cast<int>(ci));
+                                    particles.emitSmokePuff(wp.x, wp.y, wp.z, lv.x, lv.y, lv.z, false);
+                                }
                             }
                         }
                     }
                 }
+                logBurstTransitions();
+                logPistonTransitions();
+                pollWeaponFireAudio();
+                pollZones();
+                if (screen == Scr::Match && !matchOver) {
+                    stepMatchRules(simDt);
+                    if (matchOver && !matchEndAnnounced && !headless && audio.isEnabled()) {
+                        matchEndAnnounced = true;
+                        announcerQueue.enqueue(pickAudioVariant(ra2::audio::endLines()),
+                                               ra2::audio::AnnouncerPriority::Critical, 0.92f, 5.0f, true);
+                    }
+                }
             }
-            logBurstTransitions();
-            logPistonTransitions();
-            pollZones();
-            if (screen == Scr::Match && !matchOver) stepMatchRules(simDt);
         }
         Camera3D cam{};
         cam.projection = CAMERA_PERSPECTIVE;
@@ -5537,6 +6560,49 @@ int main(int argc, char** argv) {
             }
         };
 
+        audio.setListener(
+            {cam.position.x, cam.position.y, cam.position.z},
+            {cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z},
+            {cam.up.x, cam.up.y, cam.up.z});
+        motorAudio.update(dt, kTimeScales[timeScaleIdx], audio, physics.get(), sim,
+                          screen == Scr::Match && matchPhase == MatchPhase::Fighting, matchPaused);
+        crowdAudio.update(dt, audio,
+                          physics != nullptr && screen == Scr::Match && !matchPaused && matchPhase == MatchPhase::Fighting,
+                          matchOver);
+        if (audio.isEnabled() && !matchPaused) {
+            const auto act = announcerQueue.step(std::min(dt, 0.1f), audio.isAnnouncerPlaying());
+            if (act.stopCurrent) audio.stopAnnouncer();
+            if (!act.playClip.empty()) audio.playAnnouncer(act.playClip, act.volume);
+        }
+        if (musicPreviewActive) {
+            if (!showOptions || optionsTab != 1 || draftCfg.musicMuted) {
+                stopMusicPreview();
+            } else if (dragMusVol) {
+                audio.setMusicVolume(kMusicPreviewBaseVol);
+            } else {
+                musicPreviewT -= dt;
+                if (musicPreviewT <= 0.f) {
+                    stopMusicPreview();
+                } else if (musicPreviewT < kMusicPreviewFadeSecs) {
+                    const float u = std::clamp(musicPreviewT / kMusicPreviewFadeSecs, 0.f, 1.f);
+                    audio.setMusicVolume(kMusicPreviewBaseVol * (u * u));
+                } else {
+                    audio.setMusicVolume(kMusicPreviewBaseVol);
+                }
+            }
+        } else if (!headless && audio.isEnabled()) {
+            const bool wantMenuMusic = (screen == Scr::Main || screen == Scr::Setup) &&
+                                       !(showOptions && optionsTab == 1) && !ra2Cfg.musicMuted;
+            if (wantMenuMusic) {
+                if (audio.currentMusicKey() != "music/main ui/enter the battlefield.mp3" || !audio.isMusicPlaying()) {
+                    audio.playMusic("Music\\Main UI\\Enter the Battlefield.mp3", 0.42f, true);
+                }
+            } else if (!(screen == Scr::Match && matchPhase == MatchPhase::Intro && !ra2Cfg.musicMuted)) {
+                if (!audio.currentMusicKey().empty()) audio.stopMusic();
+            }
+        }
+        audio.update(dt);
+
         BeginDrawing();
         if (screen == Scr::Match) {
             ClearBackground(Color{28, 32, 40, 255});
@@ -5744,7 +6810,7 @@ int main(int argc, char** argv) {
                     drawPartIdx(*item.g, gi, item.slotIdx, WHITE);
                 }
             }
-            if (!headless && (particles.count() > 0 || electricArcs.count() > 0)) {
+            if (!headless && ra2Cfg.graphicEffects && (particles.count() > 0 || electricArcs.count() > 0)) {
                 const Vector3 cDiff{cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
                 const float cLen = std::max(1e-5f, std::sqrt(cDiff.x * cDiff.x + cDiff.y * cDiff.y + cDiff.z * cDiff.z));
                 const Vec3 camFwd{cDiff.x / cLen, cDiff.y / cLen, cDiff.z / cLen};
@@ -5957,7 +7023,7 @@ int main(int argc, char** argv) {
                 }
             }
             EndMode3D();
-            if (!headless && !dmgPopups.popups.empty()) {
+            if (!headless && ra2Cfg.statusMessages && !dmgPopups.popups.empty()) {
                 const bool isRumbleScale = (matchType == MatchType::Rumble || slots.size() > 8);
                 const Vector3 cDiff{cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
                 const float cLen = std::max(1e-5f, std::sqrt(cDiff.x * cDiff.x + cDiff.y * cDiff.y + cDiff.z * cDiff.z));
@@ -5998,6 +7064,7 @@ int main(int argc, char** argv) {
         } else {
             drawCementBg(texCement, sw, sh);
         }
+        gUiInputBlocked = (showOptions || showPauseMenu);
 
         if (screen == Scr::Main) {
             const float s = std::min(1.f, std::min((sw - 40.f) / 1160.f, (sh - 120.f) / 520.f));
@@ -6036,7 +7103,8 @@ int main(int argc, char** argv) {
             }
             uiRa2Button({bx, gy + 268.f * s, bw, bh}, "TEAM HQ", false, false, static_cast<int>(18 * s));
             uiRa2Button({bx, gy + 346.f * s, bw, bh}, "MULTIPLAYER", false, false, static_cast<int>(18 * s));
-            const int bnav = drawBottomNav(sw, sh, texGear, "Options", false, "Credits", false, "Quit", true);
+            const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Credits", false, "Quit", true);
+            if (bnav == 0) openOptions(false);
             if (bnav == 2) quit = true;
         } else if (screen == Scr::Setup) {
             const char* hdr = "EXHIBITION MATCH";
@@ -6069,7 +7137,7 @@ int main(int argc, char** argv) {
                     const int col = i % 3, row = i / 3;
                     const Rectangle card{areaX + col * (cw + gapX), areaY + row * (ch + gapY), cw, ch};
                     const bool sel = (matchType == kModes[i]);
-                    const bool hov = CheckCollisionPointRec(mouse, card);
+                    const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, card);
                     if (i < 5 && texModeCard[i].id) {
                         const Color tint = sel ? WHITE : hov ? Color{235, 235, 245, 215} : Color{255, 255, 255, 115};
                         DrawTexturePro(texModeCard[i], {0, 0, static_cast<float>(texModeCard[i].width), static_cast<float>(texModeCard[i].height)},
@@ -6105,7 +7173,7 @@ int main(int argc, char** argv) {
                 for (int wi = 0; wi < 4; ++wi) {
                     const Rectangle wr{areaX + 122.f + wi * 102.f, wY, 94.f, 24.f};
                     const bool wSel = (weightFilter == kWVals[wi]);
-                    const bool wHov = CheckCollisionPointRec(mouse, wr);
+                    const bool wHov = !gUiInputBlocked && CheckCollisionPointRec(mouse, wr);
                     if (texWeightBtn[wi].id) {
                         const Color wt = wSel ? WHITE : wHov ? Color{225, 225, 235, 210} : Color{180, 180, 188, 130};
                         DrawTexturePro(texWeightBtn[wi], {0, 0, static_cast<float>(texWeightBtn[wi].width), static_cast<float>(texWeightBtn[wi].height)},
@@ -6259,7 +7327,7 @@ int main(int argc, char** argv) {
                         DrawRectangleLinesEx(tBtn, 1.f, WHITE);
                         const char* tl = t0 ? "TEAM BLUE" : "TEAM RED";
                         DrawText(tl, static_cast<int>(tBtn.x + (tBtn.width - MeasureText(tl, 11)) * 0.5f), static_cast<int>(tBtn.y + 5.f), 11, WHITE);
-                        if (CheckCollisionPointRec(mouse, tBtn) && CheckCollisionPointRec(mouse, sView) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+                        if (!gUiInputBlocked && CheckCollisionPointRec(mouse, tBtn) && CheckCollisionPointRec(mouse, sView) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
                             s.team = 1 - s.team;
                         infoX += 86.f;
                     }
@@ -6341,10 +7409,11 @@ int main(int argc, char** argv) {
             if (uiRa2Button({sw - marginX - 110.f, sh - 80.f, 110.f, 28.f}, "Start Game", false, anyBot, 16)) {
                 clampRumbleSlots();
                 loadAllActiveSlots();
-                screen = Scr::Match; applyFocus(-1); autoOrbit = false; pitch = 28.f; pick = PickMode::None;
+                screen = Scr::Match; applyDefaultCamera(); pick = PickMode::None;
                 startDrop();
             }
-            const int bnav = drawBottomNav(sw, sh, texGear, "Options", false, "Main Menu", true, "Help", false);
+            const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Main Menu", true, "Help", false);
+            if (bnav == 0) openOptions(false);
             if (bnav == 1) { screen = Scr::Main; pick = PickMode::None; }
         } else {
             lastZoneMsgT = std::max(0.f, lastZoneMsgT - dt);
@@ -6578,7 +7647,7 @@ int main(int argc, char** argv) {
                         : TextFormat("%d FPS | physics paused", GetFPS());
                     drawTextOutlined(simInfo, 12, hudY, 16, GREEN);
                     hudY += 22;
-                    drawTextOutlined("Camera: LMB drag orbit  |  Wheel zoom  |  0 overview  |  1-9/N focus bot  |  F2 orbit  |  F3 static  |  F4 watch  |  Space auto-orbit", 12, hudY, 15, LIGHTGRAY);
+                    drawTextOutlined("Camera: LMB drag orbit  |  Wheel zoom  |  0 overview  |  1-9/N focus bot  |  F2 orbit  |  F3 static  |  F4 watch  |  F7 auto-orbit", 12, hudY, 15, LIGHTGRAY);
                     hudY += 20;
                     drawTextOutlined("Sim: P start/reset physics  |  - / + slower/faster speed  |  Backspace reset 1x speed  |  Esc return to setup", 12, hudY, 15, LIGHTGRAY);
                     hudY += 20;
@@ -6718,13 +7787,47 @@ int main(int argc, char** argv) {
                     startDrop();
                 }
                 if (uiRa2Button({box.x + 186.f, box.y + 114.f, 152.f, 38.f}, "SETUP", false, true, 16)) {
+                    announcerQueue.clear(); audio.stopAnnouncer(); matchPhase = MatchPhase::Fighting;
                     screen = Scr::Setup; pick = PickMode::None; applyFocus(-1); autoOrbit = false; pitch = 28.f;
                     matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
                 }
                 if (uiRa2Button({box.x + 354.f, box.y + 114.f, 142.f, 38.f}, "MAIN MENU", false, true, 16)) {
+                    announcerQueue.clear(); audio.stopAnnouncer(); matchPhase = MatchPhase::Fighting;
                     screen = Scr::Main; pick = PickMode::None; applyFocus(-1); autoOrbit = false; pitch = 28.f;
                     matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
                 }
+            }
+            if (matchPhase == MatchPhase::Intro && !showPauseMenu && !showOptions) {
+                std::string aTitle = fs::path(arenaPath).stem().string();
+                for (const ArenaEntry& ae : arenaEntries) {
+                    if (samePath(ae.path, arenaPath)) { aTitle = ae.name; break; }
+                }
+                const int twTitle = MeasureText(aTitle.c_str(), 24);
+                DrawRectangle(static_cast<int>((sw - (twTitle + 48)) * 0.5f), 22, twTitle + 48, 38, Color{0, 0, 0, 155});
+                DrawRectangleLines(static_cast<int>((sw - (twTitle + 48)) * 0.5f), 22, twTitle + 48, 38, BLACK);
+                drawTextOutlined(aTitle.c_str(), static_cast<int>((sw - twTitle) * 0.5f), 29, 24, GOLD);
+                const char* skipTxt = "Press SPACE or CLICK to skip intro";
+                const int swTxt = MeasureText(skipTxt, 15);
+                drawTextOutlined(skipTxt, static_cast<int>((sw - swTxt) * 0.5f), static_cast<int>(sh) - 56, 15, LIGHTGRAY);
+            } else if (matchPhase == MatchPhase::Countdown && !showControls && !showPauseMenu && !showOptions) {
+                const float cw = 290.f, ch = 132.f;
+                const float cx = std::floor((sw - cw) * 0.5f), cy = std::floor(sh * 0.32f);
+                DrawRectangleRec({cx, cy, cw, ch}, Color{0, 0, 0, 155});
+                DrawRectangleLinesEx({cx, cy, cw, ch}, 1.f, BLACK);
+                const char* topTxt = "COMPETITORS READY!";
+                const int topW = MeasureText(topTxt, 20);
+                drawTextOutlined(topTxt, static_cast<int>(cx + (cw - topW) * 0.5f), static_cast<int>(cy + 10.f), 20, WHITE);
+                const char* subTxt = "MATCH BEGINS IN...";
+                const int subW = MeasureText(subTxt, 16);
+                drawTextOutlined(subTxt, static_cast<int>(cx + (cw - subW) * 0.5f), static_cast<int>(cy + 36.f), 16, WHITE);
+                const float bw = 76.f, bh = 48.f;
+                const float bx = cx + (cw - bw) * 0.5f, by = cy + 68.f;
+                DrawRectangleRec({bx, by, bw, bh}, BLACK);
+                DrawRectangleLinesEx({bx, by, bw, bh}, 2.f, Color{175, 175, 175, 255});
+                const int sec = std::clamp(static_cast<int>(std::ceil(countdownRem)), 1, 3);
+                const char* dTxt = TextFormat("%d", sec);
+                const int dw = MeasureText(dTxt, 32);
+                DrawText(dTxt, static_cast<int>(bx + (bw - dw) * 0.5f), static_cast<int>(by + (bh - 32.f) * 0.5f), 32, Color{20, 255, 85, 255});
             }
             if (physics)
                 for (size_t k = 0; k < sim.size(); ++k) {
@@ -6746,6 +7849,236 @@ int main(int argc, char** argv) {
                         DrawText(txt, static_cast<int>(x) + 54 + (18 - tw) / 2, static_cast<int>(y) + 15, 12, WHITE);
                     }
                 }
+        }
+        gUiInputBlocked = false;
+        if (screen == Scr::Match && showPauseMenu && !showOptions) {
+            DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 95});
+            const float pw = 240.f, ph = 264.f;
+            const float px = std::floor((sw - pw) * 0.5f), py = std::floor((sh - ph) * 0.5f);
+            drawTiledDialogBg(texDialogPat, {px, py, pw, ph});
+            drawTextOutlined("Press F1 during match to see", static_cast<int>(px) + 18, static_cast<int>(py) + 14, 15, WHITE);
+            drawTextOutlined("robot controls reminder.", static_cast<int>(px) + 18, static_cast<int>(py) + 32, 15, WHITE);
+            const float bx = px + 30.f, bw = 180.f, bh = 32.f;
+            if (uiRa2Button({bx, py + 62.f, bw, bh}, "Resume Game", false, true, 16)) {
+                showPauseMenu = false;
+            }
+            if (uiRa2Button({bx, py + 104.f, bw, bh}, "End Match", false, true, 16)) {
+                showPauseMenu = false;
+                motorAudio.destroyAll(audio);
+                crowdAudio.destroyAll(audio);
+                announcerQueue.clear();
+                audio.stopAnnouncer();
+                matchPhase = MatchPhase::Fighting;
+                physics.reset();
+                screen = Scr::Setup;
+                applyFocus(-1);
+                autoOrbit = false;
+                pitch = 28.f;
+            }
+            if (uiRa2Button({bx, py + 146.f, bw, bh}, "Options", false, true, 16)) {
+                openOptions(true);
+            }
+            const int divY = static_cast<int>(py + 193.f);
+            DrawLine(static_cast<int>(px) + 12, divY, static_cast<int>(px + pw) - 12, divY, Color{18, 20, 24, 230});
+            DrawLine(static_cast<int>(px) + 12, divY + 1, static_cast<int>(px + pw) - 12, divY + 1, Color{110, 114, 122, 110});
+            if (uiRa2Button({bx, py + 208.f, bw, bh}, "Quit", false, true, 16)) {
+                quit = true;
+            }
+        }
+        if (showOptions) {
+            DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 115});
+            const float dw = 520.f, dh = 360.f;
+            const float dx = std::floor((sw - dw) * 0.5f), dy = std::floor((sh - dh) * 0.5f);
+            drawTiledDialogBg(texDialogPat, {dx, dy, dw, dh});
+            if (texWashers.id) DrawTexture(texWashers, static_cast<int>(dx + 12.f), static_cast<int>(dy + 8.f), WHITE);
+            if (texBolt.id) {
+                DrawTexturePro(texBolt, {0, 0, static_cast<float>(texBolt.width), static_cast<float>(texBolt.height)},
+                               {dx + 22.f, dy + 32.f, 24.f, 24.f}, {0, 0}, 0.f, WHITE);
+            }
+            if (texGear.id) DrawTexture(texGear, static_cast<int>(dx + 28.f), static_cast<int>(dy + 72.f), WHITE);
+
+            DrawRectangleRec({dx + 78.f, dy + 18.f, dw - 94.f, 34.f}, Color{18, 20, 22, 230});
+            drawTextOutlined("OPTIONS", static_cast<int>(dx + 88.f), static_cast<int>(dy + 25.f), 20, WHITE);
+
+            auto drawOptTab = [&](Rectangle r, const char* lbl, bool sel, Texture2D tOn, Texture2D tOff) -> bool {
+                const bool hov = CheckCollisionPointRec(mouse, r);
+                Texture2D tx = sel ? tOn : tOff;
+                if (tx.id) {
+                    DrawTexturePro(tx, {0, 0, static_cast<float>(tx.width), static_cast<float>(tx.height)},
+                                   r, {0, 0}, 0.f, hov ? Color{255, 255, 255, 255} : Color{238, 238, 242, 255});
+                    DrawRectangleLinesEx(r, 1.f, sel ? Color{195, 185, 255, 255} : Color{26, 28, 32, 255});
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        playUiClick();
+                        return true;
+                    }
+                    return false;
+                }
+                return uiRa2Button(r, lbl, sel, true, 16);
+            };
+            if (drawOptTab({dx + 214.f, dy + 14.f, 100.f, 40.f}, "Video", optionsTab == 0, texOptVidOn, texOptVidOff)) {
+                optionsTab = 0; optScreenDrop = optCamDrop = false;
+                stopMusicPreview();
+                if (screen != Scr::Match || optionsFromPause) audio.stopAnnouncer();
+            }
+            if (drawOptTab({dx + 324.f, dy + 14.f, 100.f, 40.f}, "Audio", optionsTab == 1, texOptAudOn, texOptAudOff)) {
+                optionsTab = 1; optScreenDrop = optCamDrop = false;
+            }
+
+            const float cx = dx + 92.f, rx = dx + 276.f;
+            const Rectangle screenDropRec{rx, dy + 90.f, 198.f, 26.f};
+            const Rectangle camDropRec{rx, dy + 232.f, 198.f, 26.f};
+            if (optionsTab == 0) {
+                drawTextOutlined("Screen Type", static_cast<int>(cx), static_cast<int>(dy + 94.f), 16, WHITE);
+                if (uiDropdownButton(screenDropRec, draftCfg.borderless ? "Borderless" : "Windowed", texDownArrow, optScreenDrop)) {
+                    optScreenDrop = !optScreenDrop;
+                    optCamDrop = false;
+                }
+
+                const bool prevBlock = gUiInputBlocked;
+                gUiInputBlocked = (optScreenDrop || optCamDrop);
+                drawTextOutlined("Effects", static_cast<int>(cx), static_cast<int>(dy + 144.f), 16, WHITE);
+                if (uiRadio({rx, dy + 140.f, 70.f, 26.f}, "Off", !draftCfg.graphicEffects, texRadioOn, texRadioOff, 16))
+                    draftCfg.graphicEffects = false;
+                if (uiRadio({rx + 96.f, dy + 140.f, 70.f, 26.f}, "On", draftCfg.graphicEffects, texRadioOn, texRadioOff, 16))
+                    draftCfg.graphicEffects = true;
+
+                drawTextOutlined("Status Messages", static_cast<int>(cx), static_cast<int>(dy + 188.f), 16, WHITE);
+                if (uiRadio({rx, dy + 184.f, 70.f, 26.f}, "Off", !draftCfg.statusMessages, texRadioOn, texRadioOff, 16))
+                    draftCfg.statusMessages = false;
+                if (uiRadio({rx + 96.f, dy + 184.f, 70.f, 26.f}, "On", draftCfg.statusMessages, texRadioOn, texRadioOff, 16))
+                    draftCfg.statusMessages = true;
+                gUiInputBlocked = prevBlock;
+
+                drawTextOutlined("Default Camera Type", static_cast<int>(cx), static_cast<int>(dy + 236.f), 16, WHITE);
+                if (uiDropdownButton(camDropRec, draftCfg.defaultCamera.c_str(), texDownArrow, optCamDrop)) {
+                    optCamDrop = !optCamDrop;
+                    optScreenDrop = false;
+                }
+            } else {
+                drawTextOutlined("Volume:", static_cast<int>(rx - 14.f), static_cast<int>(dy + 66.f), 15, WHITE);
+
+                bool sfxOn = !draftCfg.soundMuted;
+                uiCheckbox({cx, dy + 90.f, 155.f, 24.f}, "Sound Effects", sfxOn, texChkOn, texChkOff, 16, false);
+                if (sfxOn != !draftCfg.soundMuted) {
+                    draftCfg.soundMuted = !sfxOn;
+                    applyAudioConfig(draftCfg);
+                    if (!draftCfg.soundMuted) playUiClick();
+                }
+                float sfxU = ra2::RA2Config::dbToSlider01(draftCfg.soundVolumeDb);
+                bool sfxRel = false;
+                if (uiHorizSlider({rx - 14.f, dy + 88.f, 224.f, 28.f}, sfxU, dragSfxVol, sfxRel, texSlider)) {
+                    draftCfg.soundVolumeDb = ra2::RA2Config::slider01ToDb(sfxU);
+                    applyAudioConfig(draftCfg);
+                }
+                if (sfxRel) {
+                    playUiClick();
+                }
+
+                bool musOn = !draftCfg.musicMuted;
+                uiCheckbox({cx, dy + 130.f, 155.f, 24.f}, "Music", musOn, texChkOn, texChkOff, 16);
+                if (musOn != !draftCfg.musicMuted) {
+                    draftCfg.musicMuted = !musOn;
+                    applyAudioConfig(draftCfg);
+                    if (draftCfg.musicMuted) stopMusicPreview();
+                }
+                float musU = ra2::RA2Config::dbToSlider01(draftCfg.musicVolumeDb);
+                bool musRel = false;
+                if (uiHorizSlider({rx - 14.f, dy + 128.f, 224.f, 28.f}, musU, dragMusVol, musRel, texSlider)) {
+                    draftCfg.musicVolumeDb = ra2::RA2Config::slider01ToDb(musU);
+                    applyAudioConfig(draftCfg);
+                }
+                if ((dragMusVol || musRel) && !draftCfg.musicMuted && audio.isEnabled()) {
+                    if (audio.playMusic("sounds\\droneloop.wav", kMusicPreviewBaseVol, true)) {
+                        musicPreviewActive = true;
+                        musicPreviewT = kMusicPreviewHoldSecs + kMusicPreviewFadeSecs;
+                    }
+                }
+
+                bool crdOn = !draftCfg.crowdMuted;
+                uiCheckbox({cx, dy + 170.f, 155.f, 24.f}, "Crowd Noise", crdOn, texChkOn, texChkOff, 16);
+                if (crdOn != !draftCfg.crowdMuted) {
+                    draftCfg.crowdMuted = !crdOn;
+                    applyAudioConfig(draftCfg);
+                }
+                float crdU = ra2::RA2Config::dbToSlider01(draftCfg.crowdVolumeDb);
+                bool crdRel = false;
+                if (uiHorizSlider({rx - 14.f, dy + 168.f, 224.f, 28.f}, crdU, dragCrowdVol, crdRel, texSlider)) {
+                    draftCfg.crowdVolumeDb = ra2::RA2Config::slider01ToDb(crdU);
+                    applyAudioConfig(draftCfg);
+                }
+                if (crdRel && audio.isEnabled()) {
+                    audio.play2D("sounds\\crowd\\med_burstcheer.wav", 0.45f, 1.0f, ra2::audio::AudioBus::Crowd);
+                }
+
+                bool annOn = !draftCfg.announcerMuted;
+                uiCheckbox({cx, dy + 210.f, 155.f, 24.f}, "Announcer", annOn, texChkOn, texChkOff, 16);
+                if (annOn != !draftCfg.announcerMuted) {
+                    draftCfg.announcerMuted = !annOn;
+                    applyAudioConfig(draftCfg);
+                    if (draftCfg.announcerMuted) audio.stopAnnouncer();
+                }
+                float annU = ra2::RA2Config::dbToSlider01(draftCfg.announcerVolumeDb);
+                bool annRel = false;
+                if (uiHorizSlider({rx - 14.f, dy + 208.f, 224.f, 28.f}, annU, dragAnnVol, annRel, texSlider)) {
+                    draftCfg.announcerVolumeDb = ra2::RA2Config::slider01ToDb(annU);
+                    applyAudioConfig(draftCfg);
+                }
+                if (annRel && !draftCfg.announcerMuted && audio.isEnabled()) {
+                    audio.playAnnouncer(pickAudioVariant(ra2::audio::readyLines()), 0.90f);
+                }
+
+                drawTextOutlined("Arena Introductions", static_cast<int>(cx), static_cast<int>(dy + 260.f), 16, WHITE);
+                if (uiRadio({rx, dy + 256.f, 70.f, 26.f}, "Off", !draftCfg.arenaIntros, texRadioOn, texRadioOff, 16))
+                    draftCfg.arenaIntros = false;
+                if (uiRadio({rx + 96.f, dy + 256.f, 70.f, 26.f}, "On", draftCfg.arenaIntros, texRadioOn, texRadioOff, 16))
+                    draftCfg.arenaIntros = true;
+            }
+
+            const bool prevBtnBlock = gUiInputBlocked;
+            gUiInputBlocked = (optionsTab == 0 && (optScreenDrop || optCamDrop));
+            if (uiRa2Button({dx + dw - 214.f, dy + dh - 44.f, 96.f, 28.f}, "OK", false, true, 16)) {
+                commitOptions();
+            }
+            if (uiRa2Button({dx + dw - 108.f, dy + dh - 44.f, 96.f, 28.f}, "Cancel", false, true, 16)) {
+                cancelOptions();
+            }
+            gUiInputBlocked = prevBtnBlock;
+
+            if (optionsTab == 0 && optScreenDrop) {
+                const Rectangle listRec{screenDropRec.x, screenDropRec.y + screenDropRec.height, screenDropRec.width, 52.f};
+                DrawRectangleRec(listRec, Color{10, 12, 16, 252});
+                DrawRectangleLinesEx(listRec, 1.f, Color{180, 185, 195, 255});
+                static constexpr const char* kScrOpts[2] = {"Windowed", "Borderless"};
+                for (int oi = 0; oi < 2; ++oi) {
+                    const Rectangle itemRec{listRec.x + 1.f, listRec.y + oi * 25.f + 1.f, listRec.width - 2.f, 24.f};
+                    const bool hov = CheckCollisionPointRec(mouse, itemRec);
+                    const bool sel = (draftCfg.borderless == (oi == 1));
+                    if (hov || sel) DrawRectangleRec(itemRec, hov ? Color{85, 72, 155, 245} : Color{42, 46, 70, 240});
+                    DrawText(kScrOpts[oi], static_cast<int>(itemRec.x) + 8, static_cast<int>(itemRec.y) + 4, 15, WHITE);
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        draftCfg.borderless = (oi == 1);
+                        optScreenDrop = false;
+                        playUiClick();
+                    }
+                }
+            } else if (optionsTab == 0 && optCamDrop) {
+                const Rectangle listRec{camDropRec.x, camDropRec.y + camDropRec.height, camDropRec.width, 77.f};
+                DrawRectangleRec(listRec, Color{10, 12, 16, 252});
+                DrawRectangleLinesEx(listRec, 1.f, Color{180, 185, 195, 255});
+                static constexpr const char* kCamOpts[3] = {"orbit", "static", "watch"};
+                for (int ci = 0; ci < 3; ++ci) {
+                    const Rectangle itemRec{listRec.x + 1.f, listRec.y + ci * 25.f + 1.f, listRec.width - 2.f, 24.f};
+                    const bool hov = CheckCollisionPointRec(mouse, itemRec);
+                    const bool sel = (draftCfg.defaultCamera == kCamOpts[ci]);
+                    if (hov || sel) DrawRectangleRec(itemRec, hov ? Color{85, 72, 155, 245} : Color{42, 46, 70, 240});
+                    DrawText(kCamOpts[ci], static_cast<int>(itemRec.x) + 8, static_cast<int>(itemRec.y) + 4, 15, WHITE);
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        draftCfg.defaultCamera = kCamOpts[ci];
+                        optCamDrop = false;
+                        playUiClick();
+                    }
+                }
+            }
         }
         EndDrawing();
 
@@ -6783,6 +8116,8 @@ int main(int argc, char** argv) {
             break;
         }
     }
+    gUiAudio = nullptr;
+    audio.shutdown();
     CloseWindow();
     return 0;
     } catch (const std::exception& e) {

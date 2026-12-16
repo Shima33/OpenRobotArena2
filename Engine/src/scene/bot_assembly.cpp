@@ -390,10 +390,15 @@ void ComponentCatalog::rebuildFromRawTxts() {
         }
 
         auto bit = merged.find("base");
-        if (bit == merged.end() || bit->second.empty()) continue;
+        auto nit = merged.find("name");
+        const bool isChassisDef = (nit != merged.end() && lower(nit->second) == "chassis");
+        if ((bit == merged.end() || bit->second.empty()) && !isChassisDef &&
+            merged.find("damagesounds") == merged.end()) {
+            continue;
+        }
 
         ComponentStats st;
-        st.base = bit->second;
+        st.base = (bit != merged.end() && !bit->second.empty()) ? bit->second : (isChassisDef ? std::string("Chassis") : std::string());
         initCombatDefaultsFromBase(st);
 
         // `type =` sets Ghidra-verified category and default hitpoints / fracture thresholds (FUN_004622f0).
@@ -482,6 +487,32 @@ void ComponentCatalog::rebuildFromRawTxts() {
                     st.decalSx = sx;
                     st.decalSy = sy;
                 }
+            }
+        }
+        if (auto ms = merged.find("motorsound"); ms != merged.end()) {
+            std::string v = ms->second;
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '"')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '"')) v.pop_back();
+            st.motorSound = std::move(v);
+        }
+        if (auto fs = merged.find("firesound"); fs != merged.end()) {
+            std::string v = fs->second;
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '"')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '"')) v.pop_back();
+            st.fireSound = std::move(v);
+        }
+        if (auto ds = merged.find("damagesounds"); ds != merged.end()) {
+            const std::string& raw = ds->second;
+            size_t start = 0;
+            while (start <= raw.size()) {
+                size_t comma = raw.find(',', start);
+                if (comma == std::string::npos) comma = raw.size();
+                std::string tok = raw.substr(start, comma - start);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t' || tok.front() == '"')) tok.erase(tok.begin());
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' || tok.back() == '"')) tok.pop_back();
+                if (!tok.empty()) st.damageSounds.push_back(std::move(tok));
+                if (comma == raw.size()) break;
+                start = comma + 1;
             }
         }
 

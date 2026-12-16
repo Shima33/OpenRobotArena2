@@ -7,11 +7,15 @@
 #include "chassis_decals.hpp"
 #include "chassis_deform.hpp"
 #include "particles.hpp"
+#include "audio/announcer.hpp"
+#include "audio/audio_dsp.hpp"
+#include "audio/crowd_director.hpp"
 #include "formats/bot.hpp"
 #include "formats/cfz.hpp"
 #include "formats/gmf.hpp"
 #include "game/ai_data.hpp"
 #include "game/combat.hpp"
+#include "game/ra2_config.hpp"
 #include "scene/bot_assembly.hpp"
 #include "sim/physics_world.hpp"
 #ifdef _WIN32
@@ -1850,6 +1854,422 @@ static bool runPyBindingsAndAiScriptsTest() {
     return ok;
 }
 
+static bool runAudioDspCompressorTest() {
+    using namespace ra2::audio;
+    MasterCompressor comp;
+    comp.sampleRate = 48000.f;
+
+    // 1. Sub-threshold signal stays transparent (~unity gain)
+    std::vector<float> buf(960 * 2);
+    for (int i = 0; i < 960; ++i) {
+        const float s = 0.20f * std::sin(2.0f * 3.14159265f * 440.f * i / 48000.f);
+        buf[2 * i] = s;
+        buf[2 * i + 1] = s;
+    }
+    comp.processInterleavedStereo(buf.data(), 960);
+    const float pk1 = comp.lastPeakOut.load();
+    const bool unityOk = std::fabs(pk1 - 0.20f) < 1e-3f && comp.lastGain.load() > 0.99f;
+
+    // 2. Moderate overload (2.0 peak) gets dynamically compressed below ceiling
+    for (int i = 0; i < 960; ++i) {
+        const float s = 2.0f * std::sin(2.0f * 3.14159265f * 440.f * i / 48000.f);
+        buf[2 * i] = s;
+        buf[2 * i + 1] = s;
+    }
+    comp.processInterleavedStereo(buf.data(), 960);
+    const bool compOk = comp.lastPeakOut.load() <= comp.ceiling + 1e-5f && comp.lastGain.load() < 0.6f;
+
+    // 3. Extreme Mega-Rumble overload (100.0 peak + NaN/Inf) stays finite and <= ceiling
+    for (int i = 0; i < 960; ++i) {
+        const float s = 100.0f * std::sin(2.0f * 3.14159265f * 220.f * i / 48000.f);
+        buf[2 * i] = s;
+        buf[2 * i + 1] = -s;
+    }
+    buf[10] = std::numeric_limits<float>::quiet_NaN();
+    buf[11] = std::numeric_limits<float>::infinity();
+    comp.processInterleavedStereo(buf.data(), 960);
+    bool rumbleOk = true;
+    for (float x : buf) {
+        if (!std::isfinite(x) || std::fabs(x) > comp.ceiling + 1e-5f) {
+            rumbleOk = false;
+            break;
+        }
+    }
+
+    // 4. Camera-relative spatialization & raylib pan polarity (0.5 center, <0.5 right, >0.5 left)
+    const SpatialParams spCenter = computeSpatial({0, 0, -6}, {0, 0, 0}, {1, 0, 0}, 1.0f);
+    const SpatialParams spRight  = computeSpatial({8, 0, -2}, {0, 0, 0}, {1, 0, 0}, 1.0f);
+    const SpatialParams spLeft   = computeSpatial({-8, 0, -2}, {0, 0, 0}, {1, 0, 0}, 1.0f);
+    const SpatialParams spFar    = computeSpatial({0, 0, -18}, {0, 0, 0}, {1, 0, 0}, 1.0f);
+    const SpatialParams spOut    = computeSpatial({0, 0, -80}, {0, 0, 0}, {1, 0, 0}, 1.0f);
+    const bool spatialOk = spCenter.audible && std::fabs(spCenter.pan - 0.5f) < 1e-3f &&
+                           spRight.audible && spRight.pan < 0.15f &&
+                           spLeft.audible && spLeft.pan > 0.85f &&
+                           spCenter.volume > spFar.volume &&
+                           !spOut.audible && spOut.volume == 0.0f;
+
+    // 5. Motor sound .txt parsing & style inheritance + CFZ stock catalog check
+    auto lowCmp = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    ra2::ComponentCatalog motorCat;
+    motorCat.loadTxtMemory("Components\\parent_motor.txt",
+                           "base = SpinMotor\ntype = mechanics\npower = 36 24\n"
+                           "motorsound = sounds\\bigmotor_loop.wav\nfiresound = sounds\\burst_trigger.wav\n"
+                           "damagesounds = sounds\\a.wav, sounds\\b.wav\n");
+    motorCat.loadTxtMemory("Components\\Styles\\child_motor.txt",
+                           "master = Components\\parent_motor.txt\npower = 36 48\n");
+    const auto* mParent = motorCat.statsFor("Components\\parent_motor.txt");
+    const auto* mChild = motorCat.statsFor("Components\\Styles\\child_motor.txt");
+    const bool memTxtOk = mParent && lowCmp(mParent->motorSound) == "sounds\\bigmotor_loop.wav" &&
+                          lowCmp(mParent->fireSound) == "sounds\\burst_trigger.wav" &&
+                          mParent->damageSounds.size() == 2 &&
+                          lowCmp(mParent->damageSounds[0]) == "sounds\\a.wav" &&
+                          lowCmp(mParent->damageSounds[1]) == "sounds\\b.wav" &&
+                          mChild && lowCmp(mChild->motorSound) == "sounds\\bigmotor_loop.wav" &&
+                          lowCmp(mChild->fireSound) == "sounds\\burst_trigger.wav" &&
+                          mChild->damageSounds.size() == 2;
+    bool stockTxtOk = true;
+    const std::string cfzPath = "V:/Github/ra2_decomp/Robot Arena 2 v1.4 2022 - Stock/Components.cfz";
+    if (std::filesystem::exists(cfzPath)) {
+        ra2::ComponentCatalog stockCat;
+        if (stockCat.loadCfz(cfzPath)) {
+            const auto* am = stockCat.statsFor("Components\\anglemotor1.txt");
+            const auto* rb = stockCat.statsFor("Components\\redbird1.txt");
+            const auto* zt = stockCat.statsFor("Components\\ztek1.txt");
+            const auto* z2 = stockCat.statsFor("Components\\Styles\\ztek2.txt");
+            const auto* cs = stockCat.statsFor("Components\\carsteering1.txt");
+            const auto* bm = stockCat.statsFor("Components\\burst motor.txt");
+            const auto* bp = stockCat.statsFor("Components\\burstpiston1.txt");
+            const auto* bs = stockCat.statsFor("Components\\burst_small1.txt");
+            const auto* hm = stockCat.statsFor("Components\\hammer.txt");
+            const auto* ca = stockCat.statsFor("Components\\chassis_alum.txt");
+            const auto* cSt = stockCat.statsFor("Components\\chassis_steel.txt");
+            const auto* ct = stockCat.statsFor("Components\\chassis_tit.txt");
+            const auto* cp = stockCat.statsFor("Components\\chassis_plast.txt");
+            const auto* mw = stockCat.statsFor("Components\\miniwheel.txt");
+            if (!am || lowCmp(am->motorSound) != "sounds\\motorloop2.wav" ||
+                !rb || lowCmp(rb->motorSound) != "sounds\\motorloop.wav" ||
+                !zt || lowCmp(zt->motorSound) != "sounds\\bigmotor_loop.wav" ||
+                !z2 || lowCmp(z2->motorSound) != "sounds\\bigmotor_loop.wav" ||
+                !cs || lowCmp(cs->motorSound) != "sounds\\motorloop.wav" ||
+                !bm || lowCmp(bm->fireSound) != "sounds\\burst_trigger.wav" ||
+                !bp || lowCmp(bp->fireSound) != "sounds\\air_trigger.wav" ||
+                !bs || lowCmp(bs->fireSound) != "sounds\\burstmotor_fire.wav" ||
+                !hm || hm->damageSounds.size() != 1 || lowCmp(hm->damageSounds[0]) != "sounds\\hammer_hit.wav" ||
+                !ca || ca->damageSounds.size() != 3 ||
+                !cSt || cSt->damageSounds.size() != 2 ||
+                !ct || ct->damageSounds.size() != 2 ||
+                !cp || cp->damageSounds.size() != 2 ||
+                !mw || mw->damageSounds.size() != 2) {
+                stockTxtOk = false;
+                std::printf("  [mtxt diag] am='%s' bm='%s' hm=%zu ca=%zu\n",
+                            am ? am->motorSound.c_str() : "<null>",
+                            bm ? bm->fireSound.c_str() : "<null>",
+                            hm ? hm->damageSounds.size() : 0,
+                            ca ? ca->damageSounds.size() : 0);
+            }
+        }
+    }
+    const bool motorTxtOk = memTxtOk && stockTxtOk;
+
+    // 6. computeMotorAudio speed-to-pitch curve, battery sag, and weapon coasting
+    const MotorAudioParams maStop = computeMotorAudio(0.0f, 1.0f, false);
+    const MotorAudioParams maAng  = computeMotorAudio(18.0f, 1.0f, true);
+    const MotorAudioParams maRed  = computeMotorAudio(26.0f, 1.0f, true);
+    const MotorAudioParams maZtek = computeMotorAudio(36.0f, 1.0f, true);
+    const MotorAudioParams maLow  = computeMotorAudio(9.0f, 0.25f, true);
+    const MotorAudioParams maWepCoast = computeMotorAudio(15.0f, 1.0f, false, true);
+    const MotorAudioParams maWhlCoast = computeMotorAudio(15.0f, 1.0f, false, false);
+    const bool motorCurveOk = (!maStop.active && maStop.volume == 0.0f) &&
+                              (maZtek.pitch > maRed.pitch && maRed.pitch > maAng.pitch) &&
+                              (maLow.pitch < maZtek.pitch && maLow.volume < maZtek.volume) &&
+                              (maWepCoast.active && maWepCoast.volume > maWhlCoast.volume);
+
+    // 7. computeDamageAudio: volume scales strongly with damage; heavy hits louder & slightly deeper
+    const DamageAudioParams daIdle  = computeDamageAudio(0.0f, 0.5f, false, false, 0.5f);
+    const DamageAudioParams daBump  = computeDamageAudio(0.0f, 4.0f, false, false, 0.5f);
+    const DamageAudioParams daMin   = computeDamageAudio(10.0f, 4.0f, false, false, 0.5f);
+    const DamageAudioParams da15    = computeDamageAudio(15.0f, 5.0f, false, false, 0.5f);
+    const DamageAudioParams da60    = computeDamageAudio(60.0f, 8.0f, false, false, 0.5f);
+    const DamageAudioParams da150   = computeDamageAudio(150.0f, 12.0f, false, false, 0.5f);
+    const DamageAudioParams da350   = computeDamageAudio(350.0f, 18.0f, false, false, 0.5f);
+    const bool dmgCurveOk = (!daIdle.audible && daIdle.volume == 0.0f) &&
+                            (daBump.audible && daBump.volume < daMin.volume) &&
+                            (da15.volume < da60.volume && da60.volume < da150.volume && da150.volume < da350.volume) &&
+                            (da350.volume > 2.5f * daMin.volume && da350.pitch < daMin.pitch);
+
+    const bool ok = unityOk && compOk && rumbleOk && spatialOk && motorTxtOk && motorCurveOk && dmgCurveOk;
+    std::printf("  audio dsp & spatial: unity=%s comp=%s rumble=%s spatial=%s mtxt=%s mcurve=%s dcurve=%s (%s)\n",
+                unityOk ? "ok" : "FAIL", compOk ? "ok" : "FAIL",
+                rumbleOk ? "ok" : "FAIL", spatialOk ? "ok" : "FAIL",
+                motorTxtOk ? "ok" : "FAIL", motorCurveOk ? "ok" : "FAIL",
+                dmgCurveOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static bool runRA2ConfigTest() {
+    const std::string stockSample =
+        "[Begin Graphics Config]\r\n"
+        "3DHardware=1\r\n"
+        "FullScreen=0\r\n"
+        "FSDisplayWidth=1600\r\n"
+        "[End Graphics Config]\r\n"
+        "[Begin RA2 Config]\r\n"
+        "EventNumBots=4\r\n"
+        "GraphicDetail=2\r\n"
+        "GraphicEffects=1\r\n"
+        "GraphicMessages=1\r\n"
+        "ArenaIntros=0\r\n"
+        "SoundVolume=-2578\r\n"
+        "MusicVolume=-4000\r\n"
+        "MusicMuted=1\r\n"
+        "SoundMuted=0\r\n"
+        "DefaultCamera=orbit\r\n"
+        "[End RA2 Config]\r\n"
+        "[Begin Input Config]\r\n"
+        "device0 = guid 1234; deadzone 500\r\n"
+        "[End Input Config]\r\n";
+
+    const ra2::RA2Config defCfg{};
+    const bool defOk = defCfg.soundVolumeDb == -2000 && defCfg.musicVolumeDb == -2000 &&
+                       defCfg.crowdVolumeDb == -2000 && defCfg.announcerVolumeDb == -2000 &&
+                       std::fabs(ra2::RA2Config::dbToSlider01(defCfg.soundVolumeDb) - 0.5f) < 1e-5f;
+
+    const ra2::RA2Config p1 = ra2::parseRA2Config(stockSample);
+    const bool parseOk = defOk && !p1.borderless && p1.graphicEffects && p1.statusMessages && !p1.arenaIntros &&
+                         p1.soundVolumeDb == -2578 && p1.musicVolumeDb == -4000 &&
+                         !p1.soundMuted && p1.musicMuted && p1.defaultCamera == "orbit";
+
+    const float uMin = ra2::RA2Config::dbToSlider01(-4000);
+    const float uMax = ra2::RA2Config::dbToSlider01(0);
+    const float uMid = ra2::RA2Config::dbToSlider01(-2578);
+    const int rtDb = ra2::RA2Config::slider01ToDb(uMid);
+    const bool sliderOk = std::fabs(uMin - 0.0f) < 1e-5f && std::fabs(uMax - 1.0f) < 1e-5f &&
+                          std::abs(rtDb - (-2578)) <= 1 &&
+                          ra2::RA2Config::slider01ToGain(0.0f) == 0.0f &&
+                          std::fabs(ra2::RA2Config::slider01ToGain(1.0f) - 1.0f) < 1e-5f;
+
+    ra2::RA2Config mod = p1;
+    mod.borderless = true;
+    mod.graphicEffects = false;
+    mod.statusMessages = false;
+    mod.arenaIntros = true;
+    mod.soundVolumeDb = -600;
+    mod.musicVolumeDb = -1200;
+    mod.crowdVolumeDb = -850;
+    mod.announcerVolumeDb = -400;
+    mod.musicMuted = false;
+    mod.soundMuted = true;
+    mod.crowdMuted = true;
+    mod.announcerMuted = true;
+    mod.defaultCamera = "watch";
+    const std::string updated = ra2::updateRA2ConfigText(stockSample, mod);
+    const ra2::RA2Config p2 = ra2::parseRA2Config(updated);
+    const bool roundTripOk = p2.borderless && !p2.graphicEffects && !p2.statusMessages && p2.arenaIntros &&
+                             p2.soundVolumeDb == -600 && p2.musicVolumeDb == -1200 &&
+                             p2.crowdVolumeDb == -850 && p2.announcerVolumeDb == -400 &&
+                             !p2.musicMuted && p2.soundMuted && p2.crowdMuted && p2.announcerMuted &&
+                             p2.defaultCamera == "watch";
+    const bool preserveOk = updated.find("FSDisplayWidth=1600") != std::string::npos &&
+                            updated.find("EventNumBots=4") != std::string::npos &&
+                            updated.find("device0 = guid 1234; deadzone 500") != std::string::npos;
+
+    const bool ok = parseOk && sliderOk && roundTripOk && preserveOk;
+    std::printf("  ra2.cfg config: parse=%s slider=%s roundtrip=%s preserve=%s (%s)\n",
+                parseOk ? "ok" : "FAIL", sliderOk ? "ok" : "FAIL",
+                roundTripOk ? "ok" : "FAIL", preserveOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static bool runCrowdAudioDirectorTest() {
+    using namespace ra2::audio;
+    CrowdAudioDirector dir;
+    dir.reset();
+    std::vector<OneShotCmd> cmds;
+
+    const auto initOut = dir.step(0.1f, false);
+    const bool initOk = (initOut.tier == CrowdTier::Normal &&
+                         std::string(initOut.bedClip) == "sounds\\crowd\\normal_loop.wav" &&
+                         initOut.chantLoopClip == nullptr && initOut.chantLoopVolume == 0.0f);
+
+    // Non-LoudCheer hits must NEVER emit chant.wav or stompstompclap.wav in oneShots
+    bool nonLoudCleanOk = true;
+    auto hasChantClip = [](const char* p) -> bool {
+        return p && (std::string(p) == "sounds\\crowd\\chant.wav" ||
+                     std::string(p) == "sounds\\crowd\\stompstompclap.wav");
+    };
+    dir.onDamageHit(55.f, false, false, cmds);
+    for (const auto& c : cmds) if (dir.tier() != CrowdTier::LoudCheer && hasChantClip(c.clip)) nonLoudCleanOk = false;
+    cmds.clear();
+    for (int i = 0; i < 18; ++i) dir.step(0.25f, false);  // clear burstCooldown (4.5s) before heavy escalation
+
+    // Escalate to LoudCheer with heavy hits + crit + KO
+    dir.onDamageHit(140.f, false, true, cmds);
+    dir.onDamageHit(320.f, true, false, cmds);
+    dir.onElimination(false, cmds);
+    const bool loudReachedOk = (dir.tier() == CrowdTier::LoudCheer && !cmds.empty());
+
+    // Sustain LoudCheer for > 5s so chant/stompstompclap loop engages
+    bool chantTriggeredInLoud = false;
+    for (int i = 0; i < 120; ++i) {
+        if (i % 15 == 0) dir.onDamageHit(80.f, false, false, cmds);  // keep lullTime low & LoudCheer sustained
+        const auto st = dir.step(0.05f, false);
+        if (st.chantLoopClip != nullptr) {
+            if (st.tier == CrowdTier::LoudCheer && hasChantClip(st.chantLoopClip) && st.chantLoopVolume > 0.1f) {
+                chantTriggeredInLoud = true;
+            } else {
+                nonLoudCleanOk = false;
+            }
+        }
+        for (const auto& c : st.oneShots) {
+            if (st.tier != CrowdTier::LoudCheer && hasChantClip(c.clip)) nonLoudCleanOk = false;
+        }
+    }
+
+    // Long quiet stretch: must drop out of LoudCheer cleanly, never play chant outside LoudCheer,
+    // reach Bored tier, and emit heckling.
+    bool leftLoudStoppedChant = false;
+    bool heckledOk = false;
+    CrowdTier finalTier = CrowdTier::LoudCheer;
+    for (int i = 0; i < 600; ++i) {
+        const auto st = dir.step(0.1f, false);
+        finalTier = st.tier;
+        if (st.tier != CrowdTier::LoudCheer) {
+            if (st.chantLoopClip == nullptr && st.chantLoopVolume == 0.0f) leftLoudStoppedChant = true;
+            else nonLoudCleanOk = false;
+            for (const auto& c : st.oneShots) {
+                if (hasChantClip(c.clip)) nonLoudCleanOk = false;
+                if (c.clip && (std::string(c.clip) == "sounds\\crowd\\boo.wav" ||
+                               std::string(c.clip) == "sounds\\crowd\\comeon.wav" ||
+                               std::string(c.clip) == "sounds\\crowd\\youmakemesick.wav")) {
+                    heckledOk = true;
+                }
+            }
+        }
+    }
+    const bool boredReachedOk = (finalTier == CrowdTier::Bored);
+
+    // Verify 8-bit -> 16-bit WAV streaming upgrade (fixes raylib 5.5 UpdateMusicStream garbage playback)
+    std::vector<unsigned char> wav8(44 + 3, 0);
+    auto wr16 = [&](size_t o, std::uint16_t v) { wav8[o] = v & 0xFF; wav8[o + 1] = (v >> 8) & 0xFF; };
+    auto wr32 = [&](size_t o, std::uint32_t v) {
+        wav8[o] = v & 0xFF; wav8[o + 1] = (v >> 8) & 0xFF;
+        wav8[o + 2] = (v >> 16) & 0xFF; wav8[o + 3] = (v >> 24) & 0xFF;
+    };
+    std::memcpy(wav8.data(), "RIFF", 4); wr32(4, 36 + 3);
+    std::memcpy(wav8.data() + 8, "WAVE", 4); std::memcpy(wav8.data() + 12, "fmt ", 4);
+    wr32(16, 16); wr16(20, 1); wr16(22, 1); wr32(24, 22050); wr32(28, 22050); wr16(32, 1); wr16(34, 8);
+    std::memcpy(wav8.data() + 36, "data", 4); wr32(40, 3);
+    wav8[44] = 0x00; wav8[45] = 0x80; wav8[46] = 0xFF;
+    const bool upg1 = upgradeWav8To16IfNeeded(wav8);
+    const bool upgIdemp = !upgradeWav8To16IfNeeded(wav8);
+    auto rd16s = [&](size_t o) -> std::int16_t {
+        return static_cast<std::int16_t>(wav8[o] | (static_cast<std::uint16_t>(wav8[o + 1]) << 8));
+    };
+    bool wavUpgOk = upg1 && upgIdemp && wav8.size() == 44 + 6 &&
+                    (wav8[34] | (wav8[35] << 8)) == 16 &&
+                    rd16s(44) == -32768 && rd16s(46) == 0 && rd16s(48) == 32512;
+    const std::string stockCrowdWav = "V:/Github/ra2_decomp/Robot Arena 2 v1.4 2022 - Stock/Sounds/crowd/normal_loop.wav";
+    if (std::filesystem::exists(stockCrowdWav)) {
+        std::ifstream f(stockCrowdWav, std::ios::binary);
+        std::vector<unsigned char> sb((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (!upgradeWav8To16IfNeeded(sb) || (sb[34] | (sb[35] << 8)) != 16) wavUpgOk = false;
+    }
+
+    const bool ok = initOk && loudReachedOk && chantTriggeredInLoud && leftLoudStoppedChant &&
+                    nonLoudCleanOk && boredReachedOk && heckledOk && wavUpgOk;
+    std::printf("  crowd director: init=%s loud=%s chantInLoud=%s exitStop=%s clean=%s bored=%s heckle=%s wav8to16=%s (%s)\n",
+                initOk ? "ok" : "FAIL", loudReachedOk ? "ok" : "FAIL",
+                chantTriggeredInLoud ? "ok" : "FAIL", leftLoudStoppedChant ? "ok" : "FAIL",
+                nonLoudCleanOk ? "ok" : "FAIL", boredReachedOk ? "ok" : "FAIL",
+                heckledOk ? "ok" : "FAIL", wavUpgOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static bool runAnnouncerQueueTest() {
+    using namespace ra2::audio;
+    AnnouncerQueue q;
+
+    // 1. Priority ordering + breath gap serialization + dedupe
+    q.enqueue("low.wav", AnnouncerPriority::Low, 0.8f, 6.0f, false);
+    q.enqueue("low.wav", AnnouncerPriority::Low, 0.8f, 6.0f, false);  // duplicate ignored
+    q.enqueue("high.wav", AnnouncerPriority::High, 0.9f, 6.0f, false);
+    const bool dedupeOk = (q.pendingCount() == 2);
+    const auto a1 = q.step(0.01f, false);
+    const bool prioOk = (!a1.stopCurrent && a1.playClip == "high.wav");
+    const auto aWait = q.step(0.05f, true);  // still playing -> waits
+    const auto aGap0 = q.step(0.05f, false); // breath gap starts (0.18s - 0.05s = 0.13s)
+    const auto aGap1 = q.step(0.15f, false); // breath gap elapsed -> plays low.wav
+    const bool gapOk = aWait.playClip.empty() && aGap0.playClip.empty() && (aGap1.playClip == "low.wav");
+
+    // 2. Critical interrupt replaces currently playing lower-priority clip immediately
+    q.enqueue("crit.wav", AnnouncerPriority::Critical, 0.95f, 5.0f, true);
+    const auto aInt = q.step(0.01f, true);
+    const bool intOk = (aInt.stopCurrent && aInt.playClip == "crit.wav");
+
+    // 3. Stale item expiry (drops when age > maxWaitSecs while busy)
+    q.enqueue("stale.wav", AnnouncerPriority::Normal, 0.9f, 0.5f, false);
+    (void)q.step(0.30f, true);
+    (void)q.step(0.30f, true);  // age=0.60 > 0.50 -> pruned
+    const auto aAfter = q.step(0.30f, false);
+    const bool expireOk = (aAfter.playClip.empty() && !q.isBusy());
+
+    // 4. Stock line catalog + on-disk asset verification
+    bool catalogOk = !readyLines().empty() && !beginLines().empty() && !endLines().empty() &&
+                     !introMusicTracks().empty() &&
+                     !arenaWelcomeLines("electric").empty() &&
+                     !arenaFlavorIntroLines("skull").empty();
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path stockRoot;
+    for (fs::path p = fs::current_path(ec); !p.empty(); p = p.parent_path()) {
+        if (fs::is_directory(p / "Robot Arena 2 v1.4 2022 - Stock" / "Sounds" / "announcers", ec)) {
+            stockRoot = p / "Robot Arena 2 v1.4 2022 - Stock";
+            break;
+        }
+        if (p == p.parent_path()) break;
+    }
+    int verifiedFiles = 0;
+    if (!stockRoot.empty()) {
+        auto checkList = [&](const std::vector<std::string>& list) {
+            for (const std::string& rel : list) {
+                std::string norm = rel;
+                std::replace(norm.begin(), norm.end(), '\\', '/');
+                if (!fs::is_regular_file(stockRoot / norm, ec)) {
+                    std::printf("    MISSING stock audio: %s\n", rel.c_str());
+                    catalogOk = false;
+                } else {
+                    ++verifiedFiles;
+                }
+            }
+        };
+        checkList(readyLines());
+        checkList(beginLines());
+        checkList(endLines());
+        checkList(introMusicTracks());
+        for (const char* ar : {"bridge", "clawtop", "combat", "compressor", "electric",
+                               "flextop", "half", "hilltop", "lumazone", "octagon",
+                               "parkinglot", "skull", "custom_fallback"}) {
+            checkList(arenaWelcomeLines(ar));
+            checkList(arenaFlavorIntroLines(ar));
+        }
+        if (!fs::is_regular_file(stockRoot / "Music" / "Main UI" / "Enter the Battlefield.mp3", ec)) {
+            catalogOk = false;
+        } else {
+            ++verifiedFiles;
+        }
+    }
+
+    const bool ok = dedupeOk && prioOk && gapOk && intOk && expireOk && catalogOk;
+    std::printf("  announcer queue: dedupe=%s prio=%s gap=%s int=%s expire=%s catalog=%s(%d files) (%s)\n",
+                dedupeOk ? "ok" : "FAIL", prioOk ? "ok" : "FAIL", gapOk ? "ok" : "FAIL",
+                intOk ? "ok" : "FAIL", expireOk ? "ok" : "FAIL",
+                catalogOk ? "ok" : "FAIL", verifiedFiles, ok ? "ok" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::printf("Jolt smoke test (fixed %d Hz)\n", PhysicsWorld::kStepHz);
     V3 a = runDrop(1.f / 60.f, 180);   // 3 s at 60 fps
@@ -1881,9 +2301,13 @@ int main() {
     const bool decalOk = runChassisDecalsTest();
     const bool motorAxisOk = runMotorAxisCanonicalizationTest();
     const bool pyAiOk = runPyBindingsAndAiScriptsTest();
+    const bool audioDspOk = runAudioDspCompressorTest();
+    const bool cfgOk = runRA2ConfigTest();
+    const bool crowdOk = runCrowdAudioDirectorTest();
+    const bool annOk = runAnnouncerQueueTest();
     bool ok = std::fabs(a.y - 0.5f) < 0.02f && std::fabs(b.y - 0.5f) < 0.02f && std::fabs(a.y - b.y) < 0.01f &&
               std::fabs(my - 0.5f) < 0.02f && burstOk && pulseOk && hazardOk && bridgeOk && navOk && rumbleOk && kothOk &&
-              flipOk && steerOk && seamOk && calOk && pwrOk && droopOk && massCalOk && spamOk && areaOk && cfzOk && combatOk && hpDegOk && detachOk && deadAvoidOk && partOk && dentOk && decalOk && motorAxisOk && pyAiOk;
+              flipOk && steerOk && seamOk && calOk && pwrOk && droopOk && massCalOk && spamOk && areaOk && cfzOk && combatOk && hpDegOk && detachOk && deadAvoidOk && partOk && dentOk && decalOk && motorAxisOk && pyAiOk && audioDspOk && cfgOk && crowdOk && annOk;
     std::printf("%s\n", ok ? "PASS: box rests on floor (centre y ~ 0.5), frame-rate independent, burst latch, pulse, hazards, bridge & 2.5D nav ok"
                            : "FAIL");
 #ifdef _WIN32
