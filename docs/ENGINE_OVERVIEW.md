@@ -56,11 +56,8 @@ All core combat formulas (impact damage, surface-area armor, internal spill dama
 6. **M5 – Playable arenas.** ✅ *Done.* Embedded PocketPy `ArenaScriptRuntime` (`stock=12/12`, `dsl=10/10`), all mechanical hazards + `HazardsOn` ON/OFF, Parking Lot reversed-hinge & cinderblock collision fixes, Ghidra-verified `compressor`/`clawtop`/`octagon` hinge motors, Compressor `Spike1_Zone..4` collision + static sub-materials, FlexTop `200 * strength` dashpot, Fire VFX & Electric Arena live lightning (multi-bot, alive-only, no-detach), all 16 hazard SFX, **Better Cameras** (`F2`–`F7`, `F10`), 512-bot Jolt & `64` debris/bot scaling, Green/Red damage popups, **7-Tier Weight Classes** + `ORA2_BOTCACHE_V5` cache, and install-selector count fix.
 7. **M6 – Bot Lab.** Build and save robots (including **Cheatbot2 components** `Cannon`/`Flamethrower`/`Hovercraft`/`Magnet` and typing `"cheatbot2"` in the Robot Name field to flash white and unlock `hidden = 2` components, plus `attachsound` hooks into M4); the original game should still open them.
 8. **M7 – Menus, campaign, settings, polish.** (Includes UI volume/audio settings sliders.)
-9. **M8 – Netcode & replays.** Online multiplayer synchronization and full match replay recording/playback (saved last for good reason).
-
-### DSL / Mod-Pack Compatibility (planned)
-* **Distant DSL component attachment points:** Unlike stock components (whose attachment points sit near or on the component), DSL components sometimes place attachment points far away from their actual meshes — a primary cause of broken DSL bot assembly and physics.
-* **DSL arena objects misplaced at `(0, 0)`:** Investigate why DSL arenas place a large number of objects at `(0, 0)` without respecting their authored transforms.
+9. **M8 – DSL & Mod-Pack Compatibility.** Dedicated pass for DSL 2.1 and community mod packs: distant DSL component attachment points (offset far from their actual meshes), DSL arena objects misplaced at `(0, 0)` without respecting their authored transforms, custom DSL components/weapons/mechanics/hazards (e.g. Hamster Ball of Doom, Lava Island, Obstacle Course, Drum of Death, Battlebox), and full DSL 2.1 bot/arena/AI verification.
+10. **M9 – Netcode & replays.** Online multiplayer synchronization and full match replay recording/playback (saved last for good reason).
 
 ## Key decisions (shout if you disagree!)
 | Decision | My suggestion | Why |

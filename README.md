@@ -4,7 +4,7 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 
 > **Disclaimer:** *OpenRobotArena2* is an unofficial community engine rewrite and is not affiliated with or endorsed by the original copyright or trademark holders. This repository contains **zero** copyrighted game assets, original artwork, sound files, or original binaries — you must supply your own installation of *Robot Arena 2*.
 
-> **Note on DSL (DSL 2.1):** DSL 2.1 arena scripts (`10/10`) and folder-alphabetical music playlists load via embedded PocketPy, while distant DSL component attachment points and `(0, 0)`-placed DSL arena objects are slated for a dedicated DSL compatibility pass. **Stock Robot Arena 2** and **Starcore** remain the primary tested packs.
+> **Note on DSL (DSL 2.1):** DSL 2.1 arena scripts (`10/10`) and folder-alphabetical music playlists load via embedded PocketPy, while distant DSL component attachment points and `(0, 0)`-placed DSL arena objects are slated for a dedicated **Milestone 8** DSL compatibility pass. **Stock Robot Arena 2** and **Starcore** remain the primary tested packs.
 
 ---
 
@@ -21,7 +21,8 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 | **M5 – Arena Play & Cameras** | **Done** | Embedded PocketPy `ArenaScriptRuntime` (`stock=12/12`, `dsl=10/10`), all mechanical/fire/electric hazards + `HazardsOn` ON/OFF, all 16 hazard SFX, playable Hammer/Flipper (`|gain| * 40`, `±13 rad/s` `Velocity` mode) & FlexTop (`1.4x` `strength * 280`, `0.38 rad` max tilt) tuning, Better Cameras (`F2`–`F7`, `F10` w/ multi-bot `deathY + 0.5f` & Rumble percentile framing), 512-bot Jolt & `64` debris/bot scaling, Green/Red `512`-cap damage popups, 7-Tier Weight Classes + persistent cache, install-selector count fix, popup upward chassis ballooning, axle retention & damage transfer, and prominent chassis hit audio |
 | **M6 – Bot Lab** | Planned | Robot editor, sculpt/paint, Cheatbot2 components (`hidden = 2`) & `.bot` writer |
 | **M7 – Front End** | Planned | Campaign/events, Team HQ, local 4-player multiplayer & settings polish |
-| **M8 – Netcode & Replays** | Planned | Authoritative/rollback multiplayer, full match replays & Highlight Reels |
+| **M8 – DSL & Mod-Pack Compatibility** | Planned | Dedicated pass for DSL 2.1: distant component attachment points, `(0, 0)`-placed arena objects, custom DSL components/hazards, and full DSL bot/arena verification |
+| **M9 – Netcode & Replays** | Planned | Authoritative/rollback multiplayer, full match replays & Highlight Reels |
 
 ---
 
