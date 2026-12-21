@@ -39,7 +39,6 @@ public:
     // Triangle soup (xyz triples + 3 indices per triangle) as an immovable body. Returns kInvalidBody if Jolt rejects it.
     BodyId addStaticMesh(const std::vector<float>& xyz, const std::vector<std::uint32_t>& indices);
     BodyId addDynamicBox(V3 halfExtents, V3 position, float massKg, float yawRadians = 0.f);
-
     // One rigid piece of a compound body: points are a convex point cloud in the body's local frame.
     struct HullPart {
         std::vector<float> xyz;  // 3 floats per point
@@ -47,6 +46,19 @@ public:
         float friction = 0;      // <= 0: default; a body uses the highest friction among its hulls
         int compIndex = -1;      // bot component index for per-sub-shape contact attribution
     };
+    // Dynamic arena rigid body (e.g. FlexTop's tilting floor, Hamster Ball, Battlebox saws) built from convex HullParts
+    // in body-local draw space. Total body mass is normalized to `totalMassKg` (if > 0) with inertia scaled.
+    struct ArenaBodyOptions {
+        float friction = 0.4f;
+        float restitution = 0.3f;
+        bool noCollision = false;    // GMF noCollision=true -> non-colliding animated layer
+        bool startInactive = false;  // added deactivated (sleeping)
+        bool allowSleeping = false;  // allow body to stay asleep until woken or bumped
+    };
+    BodyId addDynamicArenaBody(const std::vector<HullPart>& parts, V3 origin, float totalMassKg,
+                               const ArenaBodyOptions& opts);
+    BodyId addDynamicArenaBody(const std::vector<HullPart>& parts, V3 origin, float totalMassKg,
+                               float friction = 0.4f, float restitution = 0.3f);
     // A dynamic body made of convex hulls. Mass, centre of mass and inertia come from the parts' masses and volumes.
     // `origin` is where the body's local origin sits in the world; position() reports the centre of mass instead.
     // Bodies sharing a `group` (>= 0, one per bot; at most 32 sub-groups) never collide with each other.
@@ -64,11 +76,20 @@ public:
                              V3 linearVel, V3 angularVel, int ignoreGroup = -1, float ignoreSecs = 0.25f,
                              float ra2MassOverride = 0.f);
     using ConstraintId = int;
+    // Ball-and-socket constraint anchoring `b` (dynamic) to `a` (static or kInvalidBody = fixed world) at `worldPivot`.
+    ConstraintId addPointConstraint(BodyId a, BodyId b, V3 worldPivot);
+    // Angular restoring spring-damper pulling `body` toward level identity orientation (e.g., FlexTop Dashpots).
+    // `stiffness` is N*m/rad for pitch/roll; `dampingRatio` scales critical damping computed from body inertia;
+    // `maxTiltRad` applies progressive stiffening approaching the tilt limit so the platform never flips upside down.
+    void addAngularDashpot(BodyId body, float stiffness, float dampingRatio = 0.45f,
+                           float yawStiffness = 0.f, float maxTiltRad = 0.66f);
     // Hinge between two bodies; point/axis in world space. Returns -1 on failure.
     ConstraintId addHinge(BodyId a, BodyId b, V3 point, V3 axis, int botSlot = -1, float elecRate = 0.f);
     // Drives the hinge to `angularVelocity` (rad/s) with at most `maxTorque`.
     // `throttleFrac` >= 0 scales power demand in [0,1]; < 0 treats (|w| > 1e-3 && maxTorque > 0) as full demand.
     void setHingeMotor(ConstraintId c, float angularVelocity, float maxTorque, float throttleFrac = -1.f);
+    // Drives hinge as a velocity-controlled servo when |targetVel| > 1e-3, and locks/holds the latched angle stiffly when 0.
+    void setHingeServo(ConstraintId c, float targetVel, float activeTorque, float holdTorque, float throttleFrac = -1.f);
 
     using BurstId = int;
     enum class BurstState : int { Idle = 0, Firing = 1, Holding = 2, Retracting = 3 };
@@ -87,6 +108,8 @@ public:
                            int botSlot = -1, float airRate = 0.f);
     // Drives the slider to `velocity` (m/s) with at most `maxForce` (N).
     void setSliderMotor(ConstraintId c, float velocity, float maxForce, float throttleFrac = -1.f);
+    // Drives slider as a velocity-controlled servo when |targetVel| > 1e-3, and locks/holds the latched position stiffly when 0.
+    void setSliderServo(ConstraintId c, float targetVel, float activeForce, float holdForce, float throttleFrac = -1.f);
     float sliderPosition(ConstraintId c) const;
 
     using PistonId = int;
@@ -130,7 +153,7 @@ public:
     void setBurstPistonHpScale(PistonId id, float hpScale);
     using ZoneId = int;
     void disableConstraint(ConstraintId c);
-    void disableWheel(WheelId w);
+    void disableWheel(WheelId w, bool disableHinges = false);
     void disableBurstMotor(BurstId id);
     void disableBurstPiston(PistonId id);
     void disableZone(ZoneId zone);
@@ -149,7 +172,47 @@ public:
     bool isZoneOccupied(ZoneId zone) const;
     std::vector<int> zoneOccupants(ZoneId zone) const;
 
+    void disableBodyPairCollision(BodyId a, BodyId b);
+    void setBodyActive(BodyId id, bool active);
+    void setBodyPinned(BodyId id, bool pinned);
+    bool isBodyActive(BodyId id) const;
+
+    // Arena Hinge Controller (HingeController: 0x00480e20 / 0x004810e0 / 0x00481110).
+    // Supports a == kInvalidBody (fixed world), static a, or dynamic a (chained hinges e.g. Battlebox saws).
+    ConstraintId addArenaHinge(BodyId a, BodyId b, V3 worldPoint, V3 worldAxis,
+                               bool isLimited = false, float minLimitRad = 0.f, float maxLimitRad = 0.f,
+                               float friction = 0.f, bool negAxisB = false);
+    void setArenaHingePower(ConstraintId c, float maxVel, float gain);
+    void setArenaHingeDirection(ConstraintId c, int dir);
+    void setArenaHingeLock(ConstraintId c, bool lock);
+    void setArenaHingeAutoLocks(ConstraintId c, bool lockMin, bool lockMax);
+    void setArenaHingeLimits(ConstraintId c, float minRad, float maxRad);
+    void applyArenaHingeTorque(ConstraintId c, float torque);
+
+    // Arena Prismatic Controller (PrismaticController: 0x00404800 / 0x004b2af0 / 0x004b51b0 / 0x004b5240).
+    // If |maxLimit - minLimit| < 1e-5f, creates an unlimited slider. Non-zero initialOffset shifts body `b` along axis first.
+    ConstraintId addArenaPrismatic(BodyId a, BodyId b, V3 worldAxis,
+                                   float minLimit, float maxLimit, float initialOffset = 0.f);
+    void setArenaPrismaticPower(ConstraintId c, float maxVel, float gain);
+    void setArenaPrismaticDirection(ConstraintId c, int dir);
+    void setArenaPrismaticLock(ConstraintId c, bool lock);
+    void setArenaPrismaticAutoLock(ConstraintId c, bool autoLock);
+    void applyArenaPrismaticForce(ConstraintId c, float force);
+
+    // Wakes body and applies Havok-equivalent 60 Hz step impulse = worldForce * (1/60).
+    void applyBodyWorldForce(BodyId id, V3 worldForce);
+
+    struct ArenaSubMaterial {
+        bool hasOverride = false;
+        int materialKind = 0;      // matches ra2::MaterialKind (0=Arenium, 1=Metal, 2=Rubber, ...)
+        float damageScale = 0.5f;  // script scale (0.7 spikes, 0.8 saws/hammers, 0.9 smasher, 1.0 cinderblock, 8.0 DSL boulder)
+        int soundTag = -1;         // opaque audio tag for SetSubMaterialSound
+    };
+    void setArenaBodySubMaterial(BodyId id, const ArenaSubMaterial& mat);
+    ArenaSubMaterial arenaBodySubMaterial(BodyId id) const;
+
     void wake(BodyId id);
+    bool isSleeping(BodyId id) const;
     V3 origin(BodyId id) const;
     // Total mass and centre of mass (body-local) of a dynamic body.
     void massInfo(BodyId id, float& mass, V3& comLocal) const;
@@ -167,6 +230,9 @@ public:
         int botA = -1, compA = -1;
         int botB = -1, compB = -1;
         bool staticA = false, staticB = false;
+        int arenaMatKindA = -1, arenaMatKindB = -1;
+        float arenaDamageScaleA = -1.f, arenaDamageScaleB = -1.f;
+        int arenaSoundTagA = -1, arenaSoundTagB = -1;
         V3 point{}, normal{};      // world contact point; normal points from A to B
         float closingSpeed = 0.f;  // m/s at contact point (RA2 FUN_0045a510)
         float impulseJ = 0.f;      // calibrated RA2 impulse (FUN_0045a5a0)
@@ -174,6 +240,17 @@ public:
     };
     std::vector<ImpactEvent> drainImpacts();
     void setImpactCooldownSteps(int steps);  // default 4 substeps (= 60 Hz at 240 Hz physics)
+
+    struct BotRayHit {
+        int botSlot = -1;
+        int compIndex = -1;
+        BodyId body = kInvalidBody;
+        float fraction = 1.f;
+        V3 point{};
+        V3 normal{};
+    };
+    // Closest ray hit against static + moving bodies; returns botSlot >= 0 only if closest hit is an active bot body.
+    BotRayHit raycastBots(V3 from, V3 to, bool ignoreStatic = false) const;
 
     struct StaticHit {
         float fraction = 1.f;

@@ -14,7 +14,7 @@ splitting on newlines. Versions seen: 1.07, 1.08, 1.11, 1.12 (stock: 43 / 9 / 4 
 version                 "1.12"
 Name: <text>
 Class: <n>              weight class (0 = LW ...)
-[flag]                  1.12 only, int (meaning unknown, 0/1)
+[flag]                  1.12 only, int: isStandardBot (1 = all parts have standard=1, 0 = contains custom/non-standard parts)
 has_thumb               true/false
 [thumb TGA]             128x128, 32bpp, 18-byte header + 65536 bytes
 component_count         includes the chassis
@@ -54,7 +54,7 @@ has_mesh                  true/false
  n_faces  { group a b c }
  n_corners{ id n idx... }
  armor line               matID weight 0 strength 0   (strength = 2x Armor_Definitions value)
- armor_extra              5 floats (e.g. 0.2669 0.2669 0.19975 0.85 80) - unknown, likely shine
+ armor_extra              5 floats (e.g. 0.2669 0.2669 0.19975 0.85 80) - per-armor visual/color tint & shine params (unused by physics/combat)
  [nodes]                  1.11/1.12 only: count, then {x y z / k / k ints} armor nodes
  if has_mesh false (empty template chassis): one `0` line, then armor line only; no extra/nodes
 ```
@@ -91,10 +91,15 @@ flips polarity; `Fire` triggers weapons (BurstMotor/pistons/SmartZone).
 ## Mapping to community notes
 * "Line 3 weight class" = `Class:`. "Line 5/6 preview" = `has_thumb` + TGA (the "component count appended" is the count line right after it).
 * "Line 108 skin" = chassis skin TGA; must be 256-multiple dimensions.
-* "Line 153 shine" ~ `armor_extra` (unverified).
+* "Line 153 shine" = `armor_extra` (visual/shine params, Ghidra `FUN_0044dbe0`).
 * "Line 164 orientation", "line 165 wiring slots" = trailer orientation + `n_controls`.
 
+## Verified in Ghidra (M4.5)
+* **1.12 header `flag`** (`FUN_004dd8c0` → `FUN_004df560` → `comp+0x1e4`; read in `FUN_004dde50`): `isStandardBot` (`1` if every component has `standard = 1`, `0` otherwise; defaults `true` for `< 1.12` bots; ignored on load in `FUN_004de450`).
+* **Control `kind`** (`FUN_004de450` → `FUN_00508ae0` → `FUN_00445680`): component control-action index (`0, 1, 2...` into the component's `0x14`-byte control-binding table), paired with `(group, slot)` via `FUN_00464650`.
+* **`armor_extra`** (`FUN_0044dbe0`): visual/tint/shine parameters, unused by physics or combat mass.
+* **Regular-component `height`** (`FUN_0045c740` `+0x38`): per-component mount-point vertical offset/elevation consumed during Bot Lab mount placement (`FUN_0045e510`).
+
 ## Still unknown
-* Meaning of the 1.12 header `flag`, the `layout_flag`, `kind` fields of controls, `armor_extra`, the
-  regular-component `height` value, and exact 1.08 differences (only one sample).
+* Exact meaning of `layout_flag` and minor 1.08 differences (only one sample).
 * Exporter.exe (VB6 `.bot` editor) could not be run by the user, so no cross-check against it.

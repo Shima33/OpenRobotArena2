@@ -4,19 +4,24 @@
 #include <filesystem>
 
 #include "bot_ai.hpp"
+#include "arena_catalog.hpp"
 #include "chassis_decals.hpp"
 #include "chassis_deform.hpp"
 #include "particles.hpp"
 #include "audio/announcer.hpp"
 #include "audio/audio_dsp.hpp"
 #include "audio/crowd_director.hpp"
+#include "audio/music_playlist.hpp"
 #include "formats/bot.hpp"
 #include "formats/cfz.hpp"
 #include "formats/gmf.hpp"
 #include "game/ai_data.hpp"
+#include "game/arena_script.hpp"
+#include "game/camera_director.hpp"
 #include "game/combat.hpp"
 #include "game/ra2_config.hpp"
 #include "scene/bot_assembly.hpp"
+#include "sim/arena_hulls.hpp"
 #include "sim/physics_world.hpp"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -366,9 +371,34 @@ static bool runRumbleSpawnTest() {
             if (d < minSpacing - 1e-3f) spacingOk = false;
         }
     }
-    const bool ok = spacingOk && geomOk && hasUpperLayer;
-    std::printf("  rumble spawns: total=%zu upper=%d spacingOk=%d geomOk=%d (%s)\n", spawns.size(), hasUpperLayer ? 1 : 0,
-                spacingOk ? 1 : 0, geomOk ? 1 : 0, ok ? "ok" : "FAIL");
+    // Verify maxRadius cap keeps Rumble spawns within the requested arena radius even on a huge flat floor.
+    bool radCapOk = false;
+    {
+        PhysicsWorld bw;
+        bw.addStaticBox({100.f, 0.5f, 100.f}, {0.f, -0.5f, 0.f});
+        botai::NavGrid bg;
+        bg.build(-45.f, 45.f, -1.f, 2.f, -45.f, 45.f, -5.f,
+                 {{-5.f, 0.f, -5.f}, {5.f, 0.f, -5.f}, {5.f, 0.f, 5.f}, {-5.f, 0.f, 5.f}}, {}, {},
+                 [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+                     std::vector<botai::NavHit> out;
+                     for (const auto& hit : bw.raycastStaticAll({x0, y0, z0}, {x1, y1, z1}))
+                         out.push_back({hit.point.y, hit.normal.y, hit.normal.x, hit.normal.z});
+                     return out;
+                 },
+                 [&](float x0, float y0, float z0, float x1, float y1, float z1) { return bw.raycastStaticWall({x0, y0, z0}, {x1, y1, z1}, 0.55f); });
+        const auto capped = bg.computeRumbleSpawns(
+            {{-5.f, 0.f, -5.f}, {5.f, 0.f, -5.f}, {5.f, 0.f, 5.f}, {-5.f, 0.f, 5.f}},
+            2.50f, 1.50f,
+            [&](float x, float y, float z) { return !bw.hasStaticOverlapCylinder({x, y + 0.625f, z}, 1.50f, 0.425f); },
+            30.f);
+        radCapOk = capped.size() > 4;
+        for (const auto& sp : capped) {
+            if (std::hypot(sp.x, sp.z) > 30.01f) radCapOk = false;
+        }
+    }
+    const bool ok = spacingOk && geomOk && hasUpperLayer && radCapOk;
+    std::printf("  rumble spawns: total=%zu upper=%d spacingOk=%d geomOk=%d radCap=%d (%s)\n", spawns.size(),
+                hasUpperLayer ? 1 : 0, spacingOk ? 1 : 0, geomOk ? 1 : 0, radCapOk ? 1 : 0, ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -1015,6 +1045,9 @@ static bool runCombatDamagePipelineTest() {
     const int critAfter3 = bot.critHits;
     const bool destroyedAfter3 = bot.destroyed;
     const auto rHit4 = applyDamageToBot(bot, 0, 41.f, {0, 0, 0}, posFn);      // crit=3 -> destroyed!
+    const auto rPostChassis = applyDamageToBot(bot, 0, 60.f, {0, 0, 0}, posFn);  // post-destruction chassis hit: no extra crit/KO
+    bot.comps.push_back({false, 2, 50.f, 10.f, 20.f, true});                 // attached external comp (idx 4)
+    const auto rPostComp = applyDamageToBot(bot, 4, 100.f, {0, 0, 0}, posFn); // must still fracture & snap off!
     const bool spillCritOk = rLow.appliedDmg == 0.f &&
                              rHit1.appliedDmg == 60.f && critAfter1 == 0 &&
                              rHit2.critTriggered && critAfter2 == 1 &&
@@ -1024,7 +1057,9 @@ static bool runCombatDamagePipelineTest() {
                              std::fabs(bot.comps[3].curHp - 400.f) < 1e-3f &&
                              !rSoft.critTriggered && critAfterSoft == 1 &&
                              rHit3.critTriggered && critAfter3 == 2 && !destroyedAfter3 &&
-                             rHit4.critTriggered && rHit4.destroyedNow && bot.critHits == 3 && bot.destroyed;
+                             rHit4.critTriggered && rHit4.destroyedNow && bot.critHits == 3 && bot.destroyed &&
+                             !rPostChassis.critTriggered && !rPostChassis.destroyedNow && bot.critHits == 3 &&
+                             rPostComp.fracturedComp == 4;
 
     // 4. Live Jolt impact pipeline integration: Weapon block slamming into Chassis block
     PhysicsWorld w;
@@ -1281,11 +1316,53 @@ static bool runFractureDetachmentTest() {
                         std::isfinite(angleAfter) && std::fabs(angleAfter - angleBefore) > 0.1f &&
                         dPos.y > -0.2f && dPos.y < 0.6f;
 
-    const bool ok = gateOk && bfsOk && immuneOk && physOk;
-    std::printf("  fracture/detach: gate=%s bfs=%s immune=%s phys(maxV=%.2f,dy=%.2f,dAng=%.2f)=%s (%s)\n",
+    // 3. Wheel detachment must keep the motor's axle hinge attached & transfer axle hits into the motor.
+    bool axleOk = false;
+    {
+        PhysicsWorld w2;
+        w2.setGravity({0, -9.81f, 0});
+        w2.addStaticBox({10.f, 0.5f, 10.f}, {0.f, -0.5f, 0.f});
+        const auto hBase = mkHull(-0.4f, 0.4f, -0.2f, 0.2f, -0.4f, 0.4f, 30.f, 0);
+        const auto hAxle = mkHull(0.45f, 0.70f, -0.10f, 0.10f, -0.10f, 0.10f, 10.f, 1);
+        const auto hWheel = mkHull(0.70f, 0.90f, -0.25f, 0.25f, -0.25f, 0.25f, 8.f, 2);
+        const BodyId c2 = w2.addDynamicCompound({hBase}, {0.f, 1.0f, 0.f}, 100.f, 0, 0, 30.f);
+        const BodyId axle2 = w2.addDynamicCompound({hAxle, hWheel}, {0.f, 1.0f, 0.f}, 100.f, 0, 1, 18.f);
+        const auto hinge2 = w2.addHinge(c2, axle2, {0.45f, 1.0f, 0.f}, {1.f, 0.f, 0.f}, 0, 0.f);
+        const auto wheelId = w2.addMagicWheel(c2, axle2, {0.70f, 1.0f, 0.f}, {1.f, 0.f, 0.f}, hinge2,
+                                              1.f, true, 30.f, -1, 0.61f, 0.2f, 0, 0.f);
+        for (int i = 0; i < 12; ++i) w2.advance(PhysicsWorld::kStep);
+        const float angBefore = w2.hingeAngle(hinge2);
+
+        w2.disableWheel(wheelId, false);
+        const bool axleRebuilt = w2.rebuildDynamicCompound(axle2, {hAxle}, 100.f, 10.f);
+        w2.setHingeMotor(hinge2, 6.0f, 50.f);
+        for (int i = 0; i < 96; ++i) w2.advance(PhysicsWorld::kStep);
+
+        const float angAfter = w2.hingeAngle(hinge2);
+        const auto cp = w2.position(c2);
+        const auto ap = w2.position(axle2);
+        const float dx = ap.x - cp.x, dy = ap.y - cp.y, dz = ap.z - cp.z;
+        const float distCA = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+        const auto rh = w2.raycastBots({ap.x, ap.y + 1.0f, ap.z}, {ap.x, ap.y - 1.0f, ap.z}, true);
+        BotCombatState cb2;
+        cb2.comps.push_back({true,  0, 500.f, 500.f,  0.f, true});   // Chassis
+        cb2.comps.push_back({false, 1, 400.f, 400.f, 20.f, true});   // Internal motor (owns axle hull)
+        cb2.comps.push_back({false, 2, 400.f, 400.f, 20.f, true});   // Detached wheel
+        cb2.comps[2].detachState = 1;
+        const auto axleHit = applyDamageToBot(cb2, rh.compIndex, 250.f, {ap.x, ap.y, ap.z}, nullptr);
+
+        axleOk = axleRebuilt && distCA < 1.2f && std::fabs(angAfter - angBefore) > 0.2f &&
+                 rh.botSlot == 0 && rh.compIndex == 1 &&
+                 std::fabs(cb2.comps[1].curHp - 150.f) < 1e-3f && cb2.comps[1].smoking &&
+                 axleHit.fracturedComp == -1;
+    }
+
+    const bool ok = gateOk && bfsOk && immuneOk && physOk && axleOk;
+    std::printf("  fracture/detach: gate=%s bfs=%s immune=%s phys(maxV=%.2f,dy=%.2f,dAng=%.2f)=%s axle=%s (%s)\n",
                 gateOk ? "ok" : "FAIL", bfsOk ? "ok" : "FAIL", immuneOk ? "ok" : "FAIL",
                 maxSpeed, dPos.y, std::fabs(angleAfter - angleBefore), physOk ? "ok" : "FAIL",
-                ok ? "ok" : "FAIL");
+                axleOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -1393,7 +1470,7 @@ static bool runParticlePoolTest() {
     pool.emitCritBurst(0.f, 0.4f, 0.f, 2);
     pool.emitDetachBurst(0.f, 0.5f, 0.f);
     const size_t initialCount = pool.count();
-    for (int i = 0; i < 2200; ++i) {
+    for (size_t i = 0; i < ra2fx::ParticlePool::kMaxParticles + 200; ++i) {
         pool.emitSmokePuff(0.f, 0.2f, 0.f, 1.f, 0.f, -0.5f, (i & 1) != 0);
     }
     const bool capOk = initialCount > 30 && pool.count() == ra2fx::ParticlePool::kMaxParticles;
@@ -1425,8 +1502,8 @@ static bool runParticlePoolTest() {
     const float yBefore = popPool.popups[0].y;
     popPool.step(0.1f);
     const bool riseOk = (popPool.popups[0].y > yBefore);
-    for (int i = 0; i < 75; ++i) {
-        popPool.addHit(i + 10, static_cast<float>(i * 3), 0.2f, 0.f, 15.f, false, false);
+    for (size_t i = 0; i < ra2fx::DamagePopupPool::kMaxPopups + 16; ++i) {
+        popPool.addHit(static_cast<int>(i) + 10, static_cast<float>(i * 3), 0.2f, 0.f, 15.f, false, false);
     }
     const bool popCapOk = (popPool.count() == ra2fx::DamagePopupPool::kMaxPopups);
     for (int s = 0; s < 30; ++s) popPool.step(0.05f);
@@ -1555,10 +1632,99 @@ static bool runChassisDentingTest() {
         if (std::fabs(v[i] - baseVerts[i]) > 1e-6f || std::fabs(n[i] - baseNorms[i]) > 1e-6f) resetOk = false;
     }
 
-    const bool ok = armorOk && weldOk && baseplateOk && radiusOk && cumOk && resetOk;
-    std::printf("  chassis dent: armor(%.3f>%.3f>%.3f>%.3f)=%d weld=%d base=%d rad=%d cum(%.3f/%.3f)=%d rst=%d (%s)\n",
+    // Subdivision + popup underside ballooning test on coarse EMERGENCY-sized box (12 tris, h=0.85m).
+    bool popupOk = false;
+    {
+        constexpr float W = 1.1f, H = 0.85f;
+        std::vector<float> boxV, boxN, boxUv;
+        auto pushTri = [&](float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz,
+                           float nx, float ny, float nz,
+                           float ua, float va, float ub, float vb, float uc, float vc) {
+            boxV.insert(boxV.end(), {ax, ay, az, bx, by, bz, cx, cy, cz});
+            boxN.insert(boxN.end(), {nx, ny, nz, nx, ny, nz, nx, ny, nz});
+            boxUv.insert(boxUv.end(), {ua, va, ub, vb, uc, vc});
+        };
+        // Wound for {1, 1, -1} Z-reflection so e2 x e1 points outward.
+        pushTri(-W, H, -W,  W, H, -W,  W, H,  W,  0,  1,  0,  0, 0, 1, 0, 1, 1);
+        pushTri(-W, H, -W,  W, H,  W, -W, H,  W,  0,  1,  0,  0, 0, 1, 1, 0, 1);
+        pushTri(-W, 0, -W,  W, 0,  W,  W, 0, -W,  0, -1,  0,  0, 0, 1, 1, 1, 0);
+        pushTri(-W, 0, -W, -W, 0,  W,  W, 0,  W,  0, -1,  0,  0, 0, 0, 1, 1, 1);
+        pushTri(-W, 0,  W, -W, H,  W,  W, H,  W,  0,  0,  1,  0, 0, 0, 1, 1, 1);
+        pushTri(-W, 0,  W,  W, H,  W,  W, 0,  W,  0,  0,  1,  0, 0, 1, 1, 1, 0);
+        pushTri( W, 0, -W,  W, H, -W, -W, H, -W,  0,  0, -1,  0, 0, 0, 1, 1, 1);
+        pushTri( W, 0, -W, -W, H, -W, -W, 0, -W,  0,  0, -1,  0, 0, 1, 1, 1, 0);
+        pushTri( W, 0,  W,  W, H,  W,  W, H, -W,  1,  0,  0,  0, 0, 0, 1, 1, 1);
+        pushTri( W, 0,  W,  W, H, -W,  W, 0, -W,  1,  0,  0,  0, 0, 1, 1, 1, 0);
+        pushTri(-W, 0, -W, -W, H, -W, -W, H,  W, -1,  0,  0,  0, 0, 0, 1, 1, 1);
+        pushTri(-W, 0, -W, -W, H,  W, -W, 0,  W, -1,  0,  0,  0, 0, 1, 1, 1, 0);
+
+        std::vector<float> subV, subN, subUv;
+        ra2fx::subdivideChassisForDeform(boxV, boxN, boxUv, subV, subN, subUv);
+        const int subTris = static_cast<int>(subV.size() / 9);
+        const int subVertCount = static_cast<int>(subV.size() / 3);
+        bool hasInteriorTop = false, hasMidWall = false, uvsOk = true, subNormsOk = true;
+        for (int k = 0; k < subVertCount; ++k) {
+            const float x = subV[k * 3], y = subV[k * 3 + 1], z = subV[k * 3 + 2];
+            if (std::fabs(x) < 0.55f && std::fabs(z) < 0.55f && std::fabs(y - H) < 1e-3f) hasInteriorTop = true;
+            if (std::fabs(y - 0.5f * H) < 1e-3f) hasMidWall = true;
+            if (subUv[k * 2] < -1e-4f || subUv[k * 2] > 1.f + 1e-4f ||
+                subUv[k * 2 + 1] < -1e-4f || subUv[k * 2 + 1] > 1.f + 1e-4f) uvsOk = false;
+            if (!std::isfinite(subN[k * 3]) || !std::isfinite(subN[k * 3 + 1]) || !std::isfinite(subN[k * 3 + 2]))
+                subNormsOk = false;
+        }
+        const bool subOk = (subTris > 12 && subTris <= 384) && hasInteriorTop && hasMidWall && uvsOk && subNormsOk;
+
+        ChassisDeform popDf;
+        popDf.initFromTriangles(subV.data(), subN.data(), subVertCount, 100.f);
+        const bool hit1 = popDf.applyHit({0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 100.f);
+        float maxTopPuff1 = 0.f;
+        bool popBaseLocked = true;
+        for (size_t u = 0; u < popDf.curVerts.size(); ++u) {
+            if (popDf.restVerts[u].y <= 0.015f) {
+                const float dx = popDf.curVerts[u].x - popDf.restVerts[u].x;
+                const float dy = popDf.curVerts[u].y - popDf.restVerts[u].y;
+                const float dz = popDf.curVerts[u].z - popDf.restVerts[u].z;
+                if (dx * dx + dy * dy + dz * dz > 1e-12f) popBaseLocked = false;
+            } else if (popDf.restVerts[u].y > H - 0.05f) {
+                maxTopPuff1 = std::max(maxTopPuff1, popDf.curVerts[u].y - popDf.restVerts[u].y);
+            }
+        }
+        popDf.applyHit({0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 100.f);
+        popDf.applyHit({0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 100.f);
+        float maxTopPuff3 = 0.f;
+        for (size_t u = 0; u < popDf.curVerts.size(); ++u) {
+            if (popDf.restVerts[u].y > H - 0.05f) {
+                maxTopPuff3 = std::max(maxTopPuff3, popDf.curVerts[u].y - popDf.restVerts[u].y);
+            }
+        }
+        std::vector<float> pv = subV, pn = subN;
+        popDf.writeToMesh(pv.data(), pn.data(), subVertCount);
+        bool topNormsUp = true;
+        for (int k = 0; k < subVertCount; ++k) {
+            if (subN[k * 3 + 1] > 0.9f) {
+                if (!std::isfinite(pn[k * 3]) || !std::isfinite(pn[k * 3 + 1]) || !std::isfinite(pn[k * 3 + 2]) ||
+                    pn[k * 3 + 1] <= 0.f) topNormsUp = false;
+            }
+        }
+
+        // Verify downward axe hit still dents interior top panel downward.
+        ChassisDeform axeDf;
+        axeDf.initFromTriangles(subV.data(), subN.data(), subVertCount, 100.f);
+        axeDf.applyHit({0.f, H, 0.f}, {0.f, -1.f, 0.f}, 100.f);
+        float minTopDent = 0.f;
+        for (size_t u = 0; u < axeDf.curVerts.size(); ++u) {
+            if (axeDf.restVerts[u].y > H - 0.05f) {
+                minTopDent = std::min(minTopDent, axeDf.curVerts[u].y - axeDf.restVerts[u].y);
+            }
+        }
+        popupOk = subOk && hit1 && popBaseLocked && maxTopPuff1 > 0.05f &&
+                  maxTopPuff3 > maxTopPuff1 + 0.05f && topNormsUp && minTopDent < -0.05f;
+    }
+
+    const bool ok = armorOk && weldOk && baseplateOk && radiusOk && cumOk && resetOk && popupOk;
+    std::printf("  chassis dent: armor(%.3f>%.3f>%.3f>%.3f)=%d weld=%d base=%d rad=%d cum(%.3f/%.3f)=%d rst=%d popup=%d (%s)\n",
                 dPl, dAl, dTi, dSt, armorOk ? 1 : 0, weldOk ? 1 : 0, baseplateOk ? 1 : 0, radiusOk ? 1 : 0,
-                totalDisp, maxTotal, cumOk ? 1 : 0, resetOk ? 1 : 0, ok ? "ok" : "FAIL");
+                totalDisp, maxTotal, cumOk ? 1 : 0, resetOk ? 1 : 0, popupOk ? 1 : 0, ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -1998,6 +2164,7 @@ static bool runAudioDspCompressorTest() {
     const bool dmgCurveOk = (!daIdle.audible && daIdle.volume == 0.0f) &&
                             (daBump.audible && daBump.volume < daMin.volume) &&
                             (da15.volume < da60.volume && da60.volume < da150.volume && da150.volume < da350.volume) &&
+                            (da60.volume >= 0.70f) &&
                             (da350.volume > 2.5f * daMin.volume && da350.pitch < daMin.pitch);
 
     const bool ok = unityOk && compOk && rumbleOk && spatialOk && motorTxtOk && motorCurveOk && dmgCurveOk;
@@ -2075,11 +2242,15 @@ static bool runRA2ConfigTest() {
     const bool preserveOk = updated.find("FSDisplayWidth=1600") != std::string::npos &&
                             updated.find("EventNumBots=4") != std::string::npos &&
                             updated.find("device0 = guid 1234; deadzone 500") != std::string::npos;
+    const bool camNormOk = ra2::RA2Config::normalizeCameraName("driver") == "driver" &&
+                           ra2::RA2Config::normalizeCameraName("Cinematic") == "cinematic" &&
+                           ra2::RA2Config::normalizeCameraName("unknown") == "orbit";
 
-    const bool ok = parseOk && sliderOk && roundTripOk && preserveOk;
-    std::printf("  ra2.cfg config: parse=%s slider=%s roundtrip=%s preserve=%s (%s)\n",
+    const bool ok = parseOk && sliderOk && roundTripOk && preserveOk && camNormOk;
+    std::printf("  ra2.cfg config: parse=%s slider=%s roundtrip=%s preserve=%s cam=%s (%s)\n",
                 parseOk ? "ok" : "FAIL", sliderOk ? "ok" : "FAIL",
-                roundTripOk ? "ok" : "FAIL", preserveOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+                roundTripOk ? "ok" : "FAIL", preserveOk ? "ok" : "FAIL",
+                camNormOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -2270,7 +2441,1352 @@ static bool runAnnouncerQueueTest() {
     return ok;
 }
 
+static bool runCameraDirectorTest() {
+    using namespace ra2::cam;
+    auto isFinitePose = [](const CamPose& cp) {
+        return std::isfinite(cp.pos.x) && std::isfinite(cp.pos.y) && std::isfinite(cp.pos.z) &&
+               std::isfinite(cp.target.x) && std::isfinite(cp.target.y) && std::isfinite(cp.target.z) &&
+               std::isfinite(cp.up.x) && std::isfinite(cp.up.y) && std::isfinite(cp.up.z) &&
+               std::isfinite(cp.fovy);
+    };
+
+    // 1. Driver Camera: upright behind bot, flipped upside down (roll & pitch), vertical singularity, wall clearance.
+    DriverCameraState drv;
+    std::vector<BotKinematics> bots(3);
+    bots[0].slot = 0; bots[0].loaded = true; bots[0].pos = {0.f, 0.2f, 0.f}; bots[0].nfx = 0.f; bots[0].nfz = -1.f;
+    bots[1].slot = 1; bots[1].loaded = true; bots[1].pos = {2.f, 0.2f, 0.f}; bots[1].nfx = 0.f; bots[1].nfz = -1.f;
+    bots[2].slot = 2; bots[2].loaded = true; bots[2].pos = {12.f, 0.2f, 0.f}; bots[2].nfx = 0.f; bots[2].nfz = -1.f;
+
+    const CamPose drvUp = drv.update(bots, true, -1, 0.016f, true, 0.0f, nullptr);
+    const bool drvUprightOk = isFinitePose(drvUp) && drv.targetSlot == 0 &&
+                              drvUp.pos.z > bots[0].pos.z && drvUp.target.z < bots[0].pos.z &&
+                              std::fabs(drvUp.up.y - 1.f) < 1e-4f;
+
+    // 180-deg barrel roll onto roof: q = (0, 0, 1, 0) -> nose still horizontal -Z, camera stays behind & upright
+    bots[0].qz = 1.f; bots[0].qw = 0.f;
+    const CamPose drvRollFlip = drv.update(bots, true, -1, 0.016f, true, 0.0f, nullptr);
+    const bool drvRollOk = isFinitePose(drvRollFlip) &&
+                           drvRollFlip.pos.z > bots[0].pos.z && drvRollFlip.target.z < bots[0].pos.z &&
+                           std::fabs(drvRollFlip.up.y - 1.f) < 1e-4f;
+
+    // 90-deg nose-up vertical pitch singularity: q = (sin 45, 0, 0, cos 45) -> must hold heading cleanly without NaN
+    bots[0].qx = 0.7071068f; bots[0].qy = 0.f; bots[0].qz = 0.f; bots[0].qw = 0.7071068f;
+    const CamPose drvVert = drv.update(bots, true, -1, 0.016f, true, 0.0f, nullptr);
+    const bool drvVertOk = isFinitePose(drvVert) && drvVert.pos.z > bots[0].pos.z;
+
+    // Wall clearance pull-in
+    bots[0].qx = 0.f; bots[0].qw = 1.f;
+    auto wallAt19 = [](Vec3, Vec3, float) { return 1.9f; };
+    const CamPose drvWall = drv.update(bots, true, -1, 0.25f, true, 0.0f, wallAt19);
+    const float wallDist = std::hypot(drvWall.pos.x - bots[0].pos.x, drvWall.pos.z - bots[0].pos.z);
+    const bool drvWallOk = isFinitePose(drvWall) && wallDist <= 2.5f && drvWall.pos.y >= 0.28f;
+
+    // Mouse orbit around bot (180 deg) + F5 snap back to default position behind bot
+    drv.applyOrbitDrag(450.f, 0.f);
+    const CamPose drvOrbit = drv.update(bots, true, -1, 0.016f, true, 0.0f, nullptr);
+    drv.resetView();
+    const CamPose drvReset = drv.update(bots, true, -1, 0.016f, true, 0.0f, nullptr);
+    const bool drvOrbitResetOk = isFinitePose(drvOrbit) && isFinitePose(drvReset) &&
+                                 drvOrbit.pos.z < bots[0].pos.z &&
+                                 drvReset.pos.z > bots[0].pos.z &&
+                                 drv.userYawOffsetDeg == 0.f && drv.userPitchOffsetDeg == 0.f &&
+                                 drv.userZoomScale == 1.f;
+
+    // 2. Cinematic Director: ignore chip hits & non-destruction elims, focus big hits/crits, wall azimuth avoidance, quiet pair.
+    CinematicDirector cin;
+    cin.onHit(0.5f, bots[0].pos, 1, 0, 30.f, false, false);
+    cin.onElimination(0.6f, bots[0].pos, 0, false);
+    const bool cinFilterOk = cin.events.empty();
+    cin.onHit(1.0f, bots[1].pos, 0, 1, 110.f, false, false);
+    const CamPose cin1 = cin.update(bots, 1.0f, 0.016f, true, 0.0f, -5.0f, {}, nullptr);
+    const bool cinInitOk = cinFilterOk && isFinitePose(cin1) && cin.focusPrimary == 1 && cin1.pos.y <= 2.2f;
+
+    // Huge crit after only 1.0s (< 2.1s minHold) must NOT strobe yet
+    cin.onHit(2.0f, bots[2].pos, 1, 2, 240.f, true, false);
+    const CamPose cinHold = cin.update(bots, 2.0f, 1.0f, true, 0.0f, -5.0f, {}, nullptr);
+    const bool cinHoldOk = isFinitePose(cinHold) && cin.focusPrimary == 1;
+
+    // Advance past 2.1s minHold -> must smash-cut to bot 2
+    cin.onHit(3.3f, bots[2].pos, 1, 2, 240.f, true, false);
+    cin.update(bots, 2.7f, 0.7f, true, 0.0f, -5.0f, {}, nullptr);
+    const CamPose cinCut = cin.update(bots, 3.4f, 0.7f, true, 0.0f, -5.0f, {}, nullptr);
+    const float cutHoriz = std::hypot(cinCut.pos.x - bots[2].pos.x, cinCut.pos.z - bots[2].pos.z);
+    const bool cinCutOk = isFinitePose(cinCut) && cin.focusPrimary == 2 && cutHoriz <= 8.5f && cinCut.pos.y >= 0.28f;
+
+    // Azimuth wall avoidance: block +Z rays, force cut, ensure chosen camera direction avoids blocked +Z sector
+    auto blockPlusZ = [](Vec3, Vec3 dir, float maxDist) { return (dir.z > 0.4f) ? 0.5f : maxDist; };
+    cin.requestManualCut();
+    const CamPose cinWall = cin.update(bots, 2.3f, 0.1f, true, 0.0f, -5.0f, {}, blockPlusZ);
+    const bool cinWallOk = isFinitePose(cinWall) && (cinWall.pos.z - bots[cin.focusPrimary].pos.z) <= cin.shotDist * 0.45f;
+
+    // Quiet-period fallback frames closest active pair (bots 0 & 1 are 2m apart vs 12m to bot 2)
+    cin.reset();
+    bots[0].vel = {1.5f, 0.f, 0.f};
+    const CamPose cinQuiet = cin.update(bots, 0.5f, 0.016f, true, 0.0f, -5.0f, {}, nullptr);
+    const bool cinQuietOk = isFinitePose(cinQuiet) &&
+                            ((cin.focusPrimary == 0 && cin.focusSecondary == 1) ||
+                             (cin.focusPrimary == 1 && cin.focusSecondary == 0));
+
+    // 3. Free Camera: pose init round-trip, mouse look + wheel travel, unbounded negative-Y noclip.
+    FreeCameraState freeC;
+    freeC.initFromPose({10.f, 5.f, 10.f}, {0.f, 2.f, 0.f});
+    const CamPose f0 = freeC.pose();
+    const Vec3 expDir = normalize3({-10.f, -3.f, -10.f});
+    const Vec3 gotDir = normalize3({f0.target.x - f0.pos.x, f0.target.y - f0.pos.y, f0.target.z - f0.pos.z});
+    const float dotDir = expDir.x * gotDir.x + expDir.y * gotDir.y + expDir.z * gotDir.z;
+    freeC.applyInput(0.f, 0.f, 40.f, true);  // fly forward past target and below floor (unbounded noclip)
+    const CamPose fFly = freeC.pose();
+    const bool freeOk = isFinitePose(f0) && isFinitePose(fFly) && dotDir > 0.9995f && fFly.pos.y < -10.f;
+
+    // 4. F2 Orbit framing: tight midpoint for small/uneven groups, vertical multi-tier inclusion, bounded large Rumble zoom.
+    const auto orbUneven = computeOrbitFrame({{6.f, 0.f, 0.f}, {6.f, 0.f, 1.f}, {6.f, 0.f, -1.f}, {-6.f, 0.f, 0.f}}, 20.f);
+    const auto orbTier = computeOrbitFrame({{0.f, 0.f, -4.f}, {0.f, 4.f, 4.f}}, 20.f);
+    std::vector<Vec3> rumblePts;
+    for (int i = 0; i < 62; ++i) {
+        const float gx = -22.f + 44.f * static_cast<float>(i % 8) / 7.f;
+        const float gz = -22.f + 44.f * static_cast<float>(i / 8) / 7.f;
+        rumblePts.push_back({gx, 0.f, gz});
+    }
+    rumblePts.push_back({-40.f, 0.f, 0.f});
+    rumblePts.push_back({ 40.f, 0.f, 0.f});
+    const auto orbRumble = computeOrbitFrame(rumblePts, 24.f);
+    const bool orbitOk =
+        orbUneven.valid && std::fabs(orbUneven.target.x) < 0.1f && orbUneven.dist < 16.f &&
+        orbTier.valid && std::fabs(orbTier.target.y - 2.0f) < 0.1f && orbTier.dist >= 8.f && orbTier.dist <= 16.f &&
+        orbRumble.valid && orbRumble.dist >= 16.f && orbRumble.dist <= 28.f;
+
+    const bool ok = drvUprightOk && drvRollOk && drvVertOk && drvWallOk && drvOrbitResetOk &&
+                    cinInitOk && cinHoldOk && cinCutOk && cinWallOk && cinQuietOk && freeOk && orbitOk;
+    std::printf("  camera director: drv=(%s/%s/%s/%s/%s) cin=(%s/%s/%s/%s/%s) free=%s orbit=%s (%s)\n",
+                drvUprightOk ? "ok" : "FAIL", drvRollOk ? "ok" : "FAIL",
+                drvVertOk ? "ok" : "FAIL", drvWallOk ? "ok" : "FAIL", drvOrbitResetOk ? "ok" : "FAIL",
+                cinInitOk ? "ok" : "FAIL", cinHoldOk ? "ok" : "FAIL",
+                cinCutOk ? "ok" : "FAIL", cinWallOk ? "ok" : "FAIL",
+                cinQuietOk ? "ok" : "FAIL", freeOk ? "ok" : "FAIL", orbitOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static bool runServoStiffnessAndHalfAxisTest() {
+    // 1. Stiff Hinge Servo: holds 0 rad rigidly under heavy eccentric load (~2943 N*m external torque), moves when commanded, latches new angle
+    bool hingeHoldOk = false, hingeMoveLatchOk = false;
+    double restAngDbg = 0.0, movedAngDbg = 0.0, latchedAngDbg = 0.0;
+    {
+        PhysicsWorld w;
+        w.setGravity({9.81f, 0.f, 0.f});  // sideways gravity puts continuous torque on eccentric Z-offset turret around vertical Y hinge
+        const BodyId base = w.addStaticBox({0.5f, 0.5f, 0.5f}, {0.f, 2.f, 0.f});
+        PhysicsWorld::HullPart hp;
+        hp.mass = 100.f; hp.friction = 0.2f; hp.compIndex = 1;
+        hp.xyz = {-0.2f, -0.2f, 0.8f,  0.2f, -0.2f, 0.8f,  0.2f, 0.2f, 0.8f, -0.2f, 0.2f, 0.8f,
+                  -0.2f, -0.2f, 1.2f,  0.2f, -0.2f, 1.2f,  0.2f, 0.2f, 1.2f, -0.2f, 0.2f, 1.2f};
+        const BodyId arm = w.addDynamicCompound({hp}, {0.f, 2.f, 0.f}, 1.f, 0, 1, 100.f);
+        const auto h = w.addHinge(base, arm, {0.f, 2.f, 0.f}, {0.f, 1.f, 0.f}, -1, 0.f);
+        const float activeT = 26.f * 70.f * 4.5f;
+        const float holdT = 26.f * 70.f * 8.0f;
+        for (int i = 0; i < 240; ++i) {
+            w.setHingeServo(h, 0.f, activeT, holdT, 0.f);
+            w.advance(1.f / 240.f);
+        }
+        const float restAng = w.hingeAngle(h);
+        restAngDbg = restAng;
+        hingeHoldOk = (std::fabs(restAng) < 0.05f);
+
+        for (int i = 0; i < 84; ++i) {
+            w.setHingeServo(h, 3.0f, activeT, holdT, 1.f);
+            w.advance(1.f / 240.f);
+        }
+        const float movedAng = w.hingeAngle(h);
+        movedAngDbg = movedAng;
+        for (int i = 0; i < 120; ++i) {
+            w.setHingeServo(h, 0.f, activeT, holdT, 0.f);
+            w.advance(1.f / 240.f);
+        }
+        const float latchedAng = w.hingeAngle(h);
+        latchedAngDbg = latchedAng;
+        hingeMoveLatchOk = (std::fabs(movedAng) > 0.5f && std::fabs(latchedAng - movedAng) < 0.05f);
+    }
+
+    // 2. Stiff Slider Servo: lifts heavy vertical load against gravity and holds height when released
+    bool sliderOk = false;
+    {
+        PhysicsWorld w;
+        w.setGravity({0.f, -9.81f, 0.f});
+        const BodyId base = w.addStaticBox({0.5f, 0.5f, 0.5f}, {0.f, 1.f, 0.f});
+        const BodyId load = w.addDynamicBox({0.25f, 0.25f, 0.25f}, {0.f, 2.f, 0.f}, 40.f);
+        const auto s = w.addSlider(base, load, {0.f, 1.f, 0.f}, 0.f, 0.6f, 0.f, -1, 0.f);
+        const float activeF = 40.f * 50.f * 4.0f;
+        const float holdF = 40.f * 50.f * 6.0f;
+        for (int i = 0; i < 60; ++i) {
+            w.setSliderServo(s, 1.5f, activeF, holdF, 1.f);
+            w.advance(1.f / 240.f);
+        }
+        const float liftedPos = w.sliderPosition(s);
+        for (int i = 0; i < 120; ++i) {
+            w.setSliderServo(s, 0.f, activeF, holdF, 0.f);
+            w.advance(1.f / 240.f);
+        }
+        const float heldPos = w.sliderPosition(s);
+        sliderOk = (liftedPos > 0.2f && std::fabs(heldPos - liftedPos) < 0.03f);
+    }
+
+    // 3. Half-axis link rectification (matches Alien Queen Forward/LeftRight dual-half spinner wiring)
+    auto evalLinksRectified = [](const std::vector<ra2::BotLink>& links, int comp, const std::vector<float>& sig) {
+        float total = 0.f;
+        for (const auto& l : links) {
+            if (l.component != comp || l.control < 0) continue;
+            const int idx = (l.control << 4) | (l.axis & 0xF);
+            if (idx < 0 || idx >= static_cast<int>(sig.size())) continue;
+            const float sign = l.invert ? -1.f : 1.f;
+            const float halfMag = std::max(0.f, sig[idx] * sign);
+            if (l.function.find("Counter-clockwise") != std::string::npos ||
+                l.function.find("Retract") != std::string::npos) {
+                total -= halfMag;
+            } else if (l.function.find("Clockwise") != std::string::npos ||
+                       l.function.find("Extend") != std::string::npos) {
+                total += halfMag;
+            }
+        }
+        return std::clamp(total, -1.f, 1.f);
+    };
+
+    std::vector<ra2::BotLink> synth = {
+        {12, "Spin Clockwise",         0, 0, 0},
+        {12, "Spin Clockwise",         0, 0, 1},
+        {13, "Spin Clockwise",         0, 0, 0},
+        {13, "Spin Counter-clockwise", 0, 0, 1},
+    };
+    std::vector<float> sigPos(65, 0.f), sigNeg(65, 0.f), sigZero(65, 0.f);
+    sigPos[0] = 1.f; sigNeg[0] = -1.f;
+    bool halfSynthOk = std::fabs(evalLinksRectified(synth, 12, sigPos) - 1.f) < 1e-4f &&
+                       std::fabs(evalLinksRectified(synth, 12, sigNeg) - 1.f) < 1e-4f &&
+                       std::fabs(evalLinksRectified(synth, 12, sigZero)) < 1e-4f &&
+                       std::fabs(evalLinksRectified(synth, 13, sigPos) - 1.f) < 1e-4f &&
+                       std::fabs(evalLinksRectified(synth, 13, sigNeg) + 1.f) < 1e-4f;
+
+    bool alienQueenOk = true;
+    const std::filesystem::path aqPath = "V:/Github/ra2_decomp/Robot Arena 2 v1.4 - Starcore/AI/Team1/Bot2.bot";
+    if (std::filesystem::exists(aqPath)) {
+        try {
+            const ra2::Bot aq = ra2::loadBotFile(aqPath.string());
+            auto sigForCtrl = [&](const char* name, float val) {
+                std::vector<float> s(65, 0.f);
+                for (const auto& c : aq.controls) {
+                    if (c.name == name) {
+                        const int idx = (c.kind[0] << 4) | (c.kind[1] & 0xF);
+                        if (idx >= static_cast<int>(s.size())) s.resize(idx + 1, 0.f);
+                        s[idx] = val;
+                    }
+                }
+                return s;
+            };
+            const float fFwd12  = evalLinksRectified(aq.links, 12, sigForCtrl("Forward", 1.f));
+            const float fBack12 = evalLinksRectified(aq.links, 12, sigForCtrl("Forward", -1.f));
+            const float tPos13  = evalLinksRectified(aq.links, 13, sigForCtrl("LeftRight", 1.f));
+            const float tNeg13  = evalLinksRectified(aq.links, 13, sigForCtrl("LeftRight", -1.f));
+            const float sp12    = evalLinksRectified(aq.links, 12, sigForCtrl("Spin", 1.f));
+            const float sp13    = evalLinksRectified(aq.links, 13, sigForCtrl("Spin", 1.f));
+            alienQueenOk = (std::fabs(fFwd12) > 0.9f && std::fabs(fBack12) > 0.9f &&
+                            std::fabs(tPos13) > 0.9f && std::fabs(tNeg13) > 0.9f &&
+                            std::fabs(sp12) > 0.9f && std::fabs(sp13) > 0.9f);
+        } catch (...) {
+            alienQueenOk = false;
+        }
+    }
+
+    const bool ok = hingeHoldOk && hingeMoveLatchOk && sliderOk && halfSynthOk && alienQueenOk;
+    std::printf("  servo stiffness & half-axis: hinge=(%s/%s r=%.3f->m=%.3f->l=%.3f) slider=%s half=%s alienQueen=%s (%s)\n",
+                hingeHoldOk ? "ok" : "FAIL", hingeMoveLatchOk ? "ok" : "FAIL",
+                restAngDbg, movedAngDbg, latchedAngDbg,
+                sliderOk ? "ok" : "FAIL", halfSynthOk ? "ok" : "FAIL",
+                alienQueenOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static bool runFlexTopAndCustomArenaTest() {
+    auto ieq = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+        return true;
+    };
+    auto rotateY = [](Quat4 q) -> V3 {
+        // q * (0,1,0) * q^-1
+        return {
+            2.f * (q.x * q.y - q.w * q.z),
+            1.f - 2.f * (q.x * q.x + q.z * q.z),
+            2.f * (q.y * q.z + q.w * q.x)
+        };
+    };
+
+    const std::filesystem::path flexPath = "V:/Github/ra2_decomp/Robot Arena 2 Decompiled/Arenas/flextop/flextop.gmf";
+    bool parseOk = true;
+    bool massOk = true;
+    bool flatOk = true;
+    bool tiltOk = true;
+    bool holeOk = true;
+    bool restoreOk = true;
+    float tiltX = 0.f, holeY = 0.f, restUpY = 0.f;
+
+    if (std::filesystem::exists(flexPath)) {
+        ra2::GmfModel fm = ra2::loadGmfFile(flexPath.string());
+        const ra2::GmfBodyTm* floorBody = nullptr;
+        const ra2::GmfBodyTm* planeBody = nullptr;
+        for (const auto& b : fm.allBodies) {
+            if (ieq(b.name, "floor_collision")) floorBody = &b;
+            if (ieq(b.name, "Plane01")) planeBody = &b;
+        }
+        const ra2::GmfObject* floorObj = nullptr;
+        for (const auto& o : fm.objects) {
+            if ((o.type == 2 || o.type == 24) && ieq(o.name, "floor_collision")) { floorObj = &o; break; }
+        }
+        parseOk = floorBody && floorBody->mass > 300.f && !floorBody->noCollision &&
+                  ieq(floorBody->dispproxy, "floor_display") &&
+                  planeBody && planeBody->isInfinitePlane &&
+                  fm.pointConstraints.size() == 1 &&
+                  ieq(fm.pointConstraints[0].b1, "anchor03") &&
+                  ieq(fm.pointConstraints[0].b2, "floor_collision") &&
+                  fm.dashpots.size() == 2 && fm.dashpots[0].type == 49 &&
+                  std::fabs(fm.dashpots[0].strength - 1000.f) < 1.f &&
+                  floorObj != nullptr;
+
+        if (parseOk) {
+            PhysicsWorld w;
+            const V3 org0{floorBody->tm.m[3][0], floorBody->tm.m[3][1], -floorBody->tm.m[3][2]};
+            auto hulls = buildDynamicArenaHulls(*floorObj, floorBody->tm, org0, 0.4f);
+            const BodyId bid = w.addDynamicArenaBody(hulls, org0, floorBody->mass, 0.4f, 0.3f);
+            const ra2::Vec3 lp = fm.pointConstraints[0].pivot2;
+            const ra2::Vec3 wpRa2{
+                lp.x * floorBody->tm.m[0][0] + lp.y * floorBody->tm.m[1][0] + lp.z * floorBody->tm.m[2][0] + floorBody->tm.m[3][0],
+                lp.x * floorBody->tm.m[0][1] + lp.y * floorBody->tm.m[1][1] + lp.z * floorBody->tm.m[2][1] + floorBody->tm.m[3][1],
+                lp.x * floorBody->tm.m[0][2] + lp.y * floorBody->tm.m[1][2] + lp.z * floorBody->tm.m[2][2] + floorBody->tm.m[3][2],
+            };
+            const PhysicsWorld::ConstraintId pcId = w.addPointConstraint(kInvalidBody, bid, {wpRa2.x, wpRa2.y, -wpRa2.z});
+            const float strengthSum = fm.dashpots[0].strength + fm.dashpots[1].strength;
+            w.addAngularDashpot(bid, strengthSum * 18.0f, 0.45f, strengthSum * 36.0f, 0.66f);
+
+            float realMass = 0.f;
+            V3 comLoc{};
+            w.massInfo(bid, realMass, comLoc);
+            massOk = (bid != kInvalidBody && pcId >= 0 && hulls.size() >= 18 &&
+                      std::fabs(realMass - floorBody->mass) < 5.f);
+
+            // 1. Level equilibrium when empty (1.0 s)
+            for (int k = 0; k < 240; ++k) w.advance(1.f / 240.f);
+            const V3 u0 = rotateY(w.orientation(bid));
+            const V3 o0 = w.origin(bid);
+            flatOk = (u0.y > 0.998f && std::fabs(o0.y - org0.y) < 0.03f);
+
+            // 2. Off-center 150 kg box tilts FlexTop visibly toward +X without flipping
+            const BodyId weight = w.addDynamicBox({0.6f, 0.3f, 0.6f}, {7.5f, 2.0f, 0.f}, 150.f);
+            for (int k = 0; k < 480; ++k) w.advance(1.f / 240.f);
+            const V3 u1 = rotateY(w.orientation(bid));
+            const V3 o1 = w.origin(bid);
+            tiltX = u1.x;
+            tiltOk = (u1.x > 0.08f && u1.x < 0.65f && u1.y > 0.70f && std::hypot(o1.x - org0.x, o1.z - org0.z) < 0.3f);
+
+            // 3. Center pit hole remains open: box dropped at (0, 2.5, 0) falls cleanly below y = 0
+            const BodyId probe = w.addDynamicBox({0.3f, 0.3f, 0.3f}, {0.f, 2.5f, 0.f}, 20.f);
+            for (int k = 0; k < 360; ++k) w.advance(1.f / 240.f);
+            holeY = w.position(probe).y;
+            holeOk = (holeY < 0.0f);
+
+            // 4. Removing load returns platform toward level via restoring angular dashpot
+            w.removeBody(weight);
+            w.removeBody(probe);
+            for (int k = 0; k < 720; ++k) w.advance(1.f / 240.f);
+            const V3 u2 = rotateY(w.orientation(bid));
+            restUpY = u2.y;
+            restoreOk = (u2.y > 0.98f);
+        }
+    }
+
+    // 5. Custom / DSL arena parsing & collider coverage check
+    bool customOk = true;
+    const char* customArenas[] = {
+        "V:/Github/ra2_decomp/DSL 2.1/Arenas/lowlag/lowlag.gmf",
+        "V:/Github/ra2_decomp/DSL 2.1/Arenas/BATTLEBOX_2_0/arena.gmf",
+        "V:/Github/ra2_decomp/DSL 2.1/Arenas/infinity/infinity.gmf",
+        "V:/Github/ra2_decomp/DSL 2.1/Arenas/batman/batman_arena.gmf",
+        "V:/Github/ra2_decomp/DSL 2.1/Arenas/robotwarsseries2/robotwarsseries2.gmf",
+        "V:/Github/ra2_decomp/Robot Arena 2 v1.4 - Starcore/Arenas/lt_testarena/test.gmf",
+    };
+    int customChecked = 0;
+    for (const char* ap : customArenas) {
+        if (!std::filesystem::exists(ap)) continue;
+        ++customChecked;
+        const ra2::GmfModel m = ra2::loadGmfFile(ap);
+        bool hasCol = false;
+        for (const auto& b : m.allBodies) {
+            if (b.noCollision) continue;
+            if (b.isInfinitePlane || !b.geoproxy.empty()) { hasCol = true; break; }
+            for (const auto& o : m.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieq(o.name, b.name)) {
+                    hasCol = true;
+                    break;
+                }
+            }
+            if (hasCol) break;
+        }
+        if (!hasCol) {
+            for (const auto& o : m.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty()) { hasCol = true; break; }
+            }
+        }
+        if (!hasCol) {
+            std::printf("    custom arena '%s' yielded no colliders!\n", ap);
+            customOk = false;
+        }
+    }
+
+    // 6. Arena catalog regression check: capitalized Startpoint ("Type = Startpoint") + skipping backup .gmf files
+    bool catalogOk = true;
+    const std::string dslRoot = "V:/Github/ra2_decomp/DSL 2.1";
+    if (std::filesystem::exists(dslRoot + "/Arenas/DSLCaveArena/DSLCaveArena.gmf")) {
+        const auto dslArenas = ra2::scanArenaEntries("", dslRoot);
+        bool hasCaveNew = false, hasCaveOld = false;
+        for (const auto& ae : dslArenas) {
+            const std::string r = [&]() {
+                std::string s = ae.rel;
+                for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                return s;
+            }();
+            if (r == "dslcavearena/dslcavearena.gmf" && ae.stockSpawns == 4 && ae.name == "DSL Cave Arena")
+                hasCaveNew = true;
+            if (r == "dslcavearena/dslcavearenaold.gmf") hasCaveOld = true;
+        }
+        catalogOk = hasCaveNew && !hasCaveOld;
+    }
+
+    const bool ok = parseOk && massOk && flatOk && tiltOk && holeOk && restoreOk && customOk && catalogOk;
+    std::printf("  flextop & custom arenas: parse=%s mass=%s flat=%s tilt=%s(%.3f) hole=%s(%.2fm) restore=%s(%.4f) custom=%s(%d) (%s)\n",
+                parseOk ? "ok" : "FAIL", massOk ? "ok" : "FAIL", flatOk ? "ok" : "FAIL",
+                tiltOk ? "ok" : "FAIL", tiltX, holeOk ? "ok" : "FAIL", holeY,
+                restoreOk ? "ok" : "FAIL", restUpY, customOk ? "ok" : "FAIL", customChecked,
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static bool runArenaHingeParsingTest() {
+    const std::string stockRoot = "V:/Github/ra2_decomp/Robot Arena 2 Decompiled/Arenas/";
+    auto findHinge = [](const ra2::GmfModel& m, const std::string& name) -> const ra2::GmfHinge* {
+        for (const auto& h : m.hinges) {
+            if (h.name == name) return &h;
+        }
+        return nullptr;
+    };
+    auto approx = [](float v, float target, float tol = 0.01f) {
+        return std::fabs(v - target) < tol;
+    };
+
+    bool halfOk = false;
+    {
+        const auto m = ra2::loadGmfFile(stockRoot + "half/half.gmf");
+        const auto* h = findHinge(m, "Hinge01");
+        halfOk = (m.hinges.size() == 1 && h != nullptr &&
+                  h->b1 == "Collision Box" && h->b2 == "Hammer" &&
+                  h->isLimited && approx(h->loLimit(), 0.0f) && approx(h->hiLimit(), 1.632f));
+    }
+
+    bool compOk = false;
+    {
+        const auto m = ra2::loadGmfFile(stockRoot + "compressor/compressor.gmf");
+        compOk = (m.hinges.size() == 4);
+        for (const char* nm : {"Hinge01", "Hinge02", "Hinge03", "Hinge04"}) {
+            const auto* h = findHinge(m, nm);
+            if (!h || !h->isLimited || !approx(h->loLimit(), 0.0f) || !approx(h->hiLimit(), 0.271f)) {
+                compOk = false;
+            }
+        }
+    }
+
+    bool octOk = false;
+    {
+        const auto m = ra2::loadGmfFile(stockRoot + "octagon/octagon.gmf");
+        const auto* h1 = findHinge(m, "Hinge01");
+        const auto* h2 = findHinge(m, "Hinge02");
+        const auto* hm1 = findHinge(m, "hammerhinge1");
+        const auto* hm2 = findHinge(m, "hammerhinge2");
+        octOk = (m.hinges.size() == 4 && h1 && h2 && hm1 && hm2 &&
+                 h1->isLimited && approx(h1->loLimit(), 0.017f) && approx(h1->hiLimit(), 1.222f) &&
+                 h2->isLimited && approx(h2->loLimit(), 0.017f) && approx(h2->hiLimit(), 1.222f) &&
+                 hm1->isLimited && approx(hm1->loLimit(), 0.0f) && approx(hm1->hiLimit(), 1.920f) &&
+                 hm2->isLimited && approx(hm2->loLimit(), 0.0f) && approx(hm2->hiLimit(), 1.920f));
+    }
+
+    bool clawOk = false;
+    {
+        const auto m = ra2::loadGmfFile(stockRoot + "tabletop/clawtop.gmf");
+        const auto* h1 = findHinge(m, "Hinge01");
+        const auto* h2 = findHinge(m, "Hinge02");
+        clawOk = (m.hinges.size() == 2 && h1 && h2 && !h1->isLimited && !h2->isLimited);
+    }
+
+    bool parkOk = false;
+    {
+        const auto m = ra2::loadGmfFile(stockRoot + "parkinglot/parkinglot.gmf");
+        const auto* h1 = findHinge(m, "Hinge01");
+        const auto* h2 = findHinge(m, "Hinge02");
+        parkOk = (m.hinges.size() == 2 && h1 && h2 &&
+                  h1->isLimited && approx(h1->loLimit(), -1.571f) && approx(h1->hiLimit(), 1.571f) &&
+                  h2->isLimited && approx(h2->loLimit(), -1.571f) && approx(h2->hiLimit(), 1.571f));
+    }
+
+    bool bbOk = true;
+    bool bbChecked = false;
+    const std::string bbPath = "V:/Github/ra2_decomp/DSL 2.1/Arenas/BATTLEBOX_2_0/arena.gmf";
+    if (std::filesystem::exists(bbPath)) {
+        bbChecked = true;
+        const auto m = ra2::loadGmfFile(bbPath);
+        const auto* sh = findHinge(m, "saw_hinge");
+        const auto* ss = findHinge(m, "saws_spin");
+        const auto* sp = findHinge(m, "spinner");
+        const auto* hm1 = findHinge(m, "hammerhinge1");
+        bbOk = (m.hinges.size() == 20 && sh && ss && sp && hm1 &&
+                !sh->b2.empty() && sh->b2 == ss->b1 &&
+                sh->isLimited && sh->minLimit > sh->maxLimit &&
+                approx(sh->loLimit(), 0.0f) && approx(sh->hiLimit(), 0.70f) &&
+                !ss->isLimited);
+    }
+
+    const bool ok = halfOk && compOk && octOk && clawOk && parkOk && bbOk;
+    std::printf("  arena hinge parsing: half=%s comp=%s oct=%s claw=%s park=%s bb=%s(%s) (%s)\n",
+                halfOk ? "ok" : "FAIL", compOk ? "ok" : "FAIL", octOk ? "ok" : "FAIL",
+                clawOk ? "ok" : "FAIL", parkOk ? "ok" : "FAIL",
+                bbChecked ? (bbOk ? "ok" : "FAIL") : "skip", bbChecked ? "20" : "0",
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static bool runArenaHazardPhysicsPrimitivesTest() {
+    auto mkBoxHull = [](float x0, float x1, float y0, float y1, float z0, float z1, float m, int compIdx = -1) {
+        PhysicsWorld::HullPart h;
+        h.mass = m;
+        h.friction = 0.4f;
+        h.compIndex = compIdx;
+        h.xyz = {x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0,
+                 x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1};
+        return h;
+    };
+
+    // 1. Hollow dynamic shell (synthetic 12-sided rolling drum + optional Hamster Ball GMF)
+    bool hollowOk = false;
+    bool hamsterChecked = false;
+    float dbgDrumDx = 0.f, dbgDrumRot = 0.f, dbgBotDist = 0.f;
+    float dbgBallBpY = 0.f, dbgBallHpY = 0.f, dbgBallD = 0.f, dbgBallR = 0.f;
+    int dbgBallHulls = 0;
+    {
+        PhysicsWorld w;
+        w.addStaticBox({80.f, 0.5f, 80.f}, {0.f, -3.6f, 0.f});
+        ra2::GmfObject drumObj;
+        drumObj.type = 2;
+        drumObj.name = "hollow_drum";
+        const float R = 3.0f;
+        const int kSides = 12;
+        constexpr float kPi = 3.14159265359f;
+        // 0..11: back ring (z=-R), 12..23: front ring (z=+R), 24: back center, 25: front center
+        for (int i = 0; i < kSides; ++i) {
+            const float a = (2.f * kPi * i) / kSides;
+            drumObj.mesh.verts.push_back({R * std::cos(a), R * std::sin(a), -R});
+        }
+        for (int i = 0; i < kSides; ++i) {
+            const float a = (2.f * kPi * i) / kSides;
+            drumObj.mesh.verts.push_back({R * std::cos(a), R * std::sin(a),  R});
+        }
+        drumObj.mesh.verts.push_back({0.f, 0.f, -R});
+        drumObj.mesh.verts.push_back({0.f, 0.f,  R});
+        for (int i = 0; i < kSides; ++i) {
+            const int j = (i + 1) % kSides;
+            drumObj.mesh.faces.push_back({i, j, kSides + j, 0});
+            drumObj.mesh.faces.push_back({i, kSides + j, kSides + i, 0});
+            drumObj.mesh.faces.push_back({24, j, i, 0});
+            drumObj.mesh.faces.push_back({25, kSides + i, kSides + j, 0});
+        }
+        const ra2::Mat4 idTm;
+        const auto shellHulls = buildDynamicArenaHulls(drumObj, idTm, {0.f, 0.f, 0.f}, 0.8f, true);
+        const BodyId shell = w.addDynamicArenaBody(shellHulls, {0.f, 0.f, 0.f}, 400.f, 0.8f, 0.1f);
+        const BodyId insideBot = w.addDynamicCompound({mkBoxHull(-0.4f, 0.4f, -0.3f, 0.3f, -0.4f, 0.4f, 50.f, 0)},
+                                                      {0.f, 0.f, 0.f}, 100.f, 0, 0, 50.f);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        const V3 shell0 = w.position(shell);
+        const V3 bot0 = w.position(insideBot);
+        for (int i = 0; i < 240; ++i) {
+            if (i % 6 == 0) {
+                w.applyBodyWorldForce(shell, {12000.f, 0.f, 0.f});
+                w.applyBodyWorldForce(insideBot, {2500.f, 0.f, 0.f});
+            }
+            w.advance(PhysicsWorld::kStep);
+        }
+        const V3 shell1 = w.position(shell);
+        const V3 bot1 = w.position(insideBot);
+        const Quat4 q1 = w.orientation(shell);
+        const float rotAng = 2.f * std::acos(std::clamp(std::fabs(q1.w), 0.f, 1.f));
+        const float relDist = std::hypot(bot1.x - shell1.x, bot1.z - shell1.z);
+        dbgDrumDx = shell1.x - shell0.x;
+        dbgDrumRot = rotAng;
+        dbgBotDist = relDist;
+        const bool insideOk = shellHulls.size() >= 12 && bot0.y < -0.5f && relDist < R - 0.1f;
+        const bool rollOk = dbgDrumDx > 0.2f && rotAng > 0.15f;
+        hollowOk = insideOk && rollOk;
+
+        const std::string hamPath = "V:/Github/ra2_decomp/DSL 2.1/Arenas/Hamster/test2.gmf";
+        if (std::filesystem::exists(hamPath)) {
+            hamsterChecked = true;
+            const auto gm = ra2::loadGmfFile(hamPath);
+            const ra2::GmfObject* ballObj = nullptr;
+            const ra2::GmfBodyTm* ballBody = nullptr;
+            for (const auto& bt : gm.allBodies) {
+                if (bt.name == "ball") { ballBody = &bt; break; }
+            }
+            for (const auto& o : gm.objects) {
+                if (o.name == "ball") { ballObj = &o; break; }
+            }
+            bool gmOk = false;
+            if (ballObj && ballBody && !ballObj->mesh.verts.empty()) {
+                float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f, minZ = 1e9f, maxZ = -1e9f;
+                for (const auto& v : ballObj->mesh.verts) {
+                    const float wx = v.x * ballBody->tm.m[0][0] + v.y * ballBody->tm.m[1][0] + v.z * ballBody->tm.m[2][0] + ballBody->tm.m[3][0];
+                    const float wy = v.x * ballBody->tm.m[0][1] + v.y * ballBody->tm.m[1][1] + v.z * ballBody->tm.m[2][1] + ballBody->tm.m[3][1];
+                    const float wz = -(v.x * ballBody->tm.m[0][2] + v.y * ballBody->tm.m[1][2] + v.z * ballBody->tm.m[2][2] + ballBody->tm.m[3][2]);
+                    minX = std::min(minX, wx); maxX = std::max(maxX, wx);
+                    minY = std::min(minY, wy); maxY = std::max(maxY, wy);
+                    minZ = std::min(minZ, wz); maxZ = std::max(maxZ, wz);
+                }
+                const float cx = 0.5f * (minX + maxX);
+                const float cy = 0.5f * (minY + maxY);
+                const float cz = 0.5f * (minZ + maxZ);
+                dbgBallR = 0.5f * std::max({maxX - minX, maxY - minY, maxZ - minZ});
+
+                PhysicsWorld hw;
+                hw.addStaticBox({150.f, 0.5f, 150.f}, {cx, minY - 0.52f, cz});
+                const V3 orig{ballBody->tm.m[3][0], ballBody->tm.m[3][1], -ballBody->tm.m[3][2]};
+                const auto hHulls = buildDynamicArenaHulls(*ballObj, ballBody->tm, orig, 0.5f, true);
+                dbgBallHulls = static_cast<int>(hHulls.size());
+                const BodyId hb = hw.addDynamicArenaBody(hHulls, orig, ballBody->mass, 0.5f, 0.1f);
+                const BodyId hBot = hw.addDynamicCompound({mkBoxHull(-0.4f, 0.4f, -0.25f, 0.25f, -0.4f, 0.4f, 40.f, 0)},
+                                                          {cx, cy, cz}, 100.f, 0, 0, 40.f);
+                for (int i = 0; i < 240; ++i) hw.advance(PhysicsWorld::kStep);
+                const V3 bp = hw.position(hBot);
+                const V3 hp = hw.position(hb);
+                dbgBallBpY = bp.y;
+                dbgBallHpY = hp.y;
+                dbgBallD = std::sqrt((bp.x - hp.x) * (bp.x - hp.x) +
+                                     (bp.y - hp.y) * (bp.y - hp.y) +
+                                     (bp.z - hp.z) * (bp.z - hp.z));
+                gmOk = hb != kInvalidBody && dbgBallHulls >= 8 && bp.y < cy && dbgBallD < dbgBallR;
+            }
+            hollowOk = hollowOk && gmOk;
+        }
+    }
+
+    // 2. noCollision dynamic body + 3. disableBodyPairCollision
+    bool noColOk = false, pairOk = false;
+    float dbgDaY = 0.f, dbgDbY = 0.f;
+    {
+        PhysicsWorld w;
+        w.addStaticBox({20.f, 0.5f, 20.f}, {0.f, -0.5f, 0.f});
+        w.addStaticBox({1.f, 1.f, 1.f}, {0.f, 1.f, 0.f});  // overlapping static box
+        PhysicsWorld::ArenaBodyOptions ncOpts;
+        ncOpts.noCollision = true;
+        const BodyId ncBody = w.addDynamicArenaBody({mkBoxHull(-1.f, 1.f, -0.5f, 0.5f, -1.f, 1.f, 20.f)},
+                                                    {0.f, 1.f, 0.f}, 20.f, ncOpts);
+        const auto ncHinge = w.addArenaHinge(kInvalidBody, ncBody, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, false);
+        w.setArenaHingePower(ncHinge, 4.f, 100.f);
+        w.setArenaHingeDirection(ncHinge, 100);
+        const BodyId overlapDyn = w.addDynamicBox({0.4f, 0.4f, 0.4f}, {0.f, 1.f, 0.f}, 10.f);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        const auto ncImpacts = w.drainImpacts();
+        bool zeroNcImpacts = true;
+        for (const auto& ev : ncImpacts) {
+            if (ev.bodyA == ncBody || ev.bodyB == ncBody) zeroNcImpacts = false;
+        }
+        (void)overlapDyn;
+        noColOk = zeroNcImpacts && std::fabs(w.hingeAngle(ncHinge)) > 0.5f;
+
+        // Disabled pair collision
+        const BodyId da = w.addDynamicArenaBody({mkBoxHull(-0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, 20.f)},
+                                                {6.f, 3.0f, 0.f}, 20.f, 0.4f, 0.05f);
+        const BodyId db = w.addDynamicArenaBody({mkBoxHull(-0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, 20.f)},
+                                                {6.f, 1.5f, 0.f}, 20.f, 0.4f, 0.05f);
+        w.disableBodyPairCollision(da, db);
+        for (int i = 0; i < 480; ++i) w.advance(PhysicsWorld::kStep);
+        const auto pairImpacts = w.drainImpacts();
+        bool mutualImpact = false;
+        for (const auto& ev : pairImpacts) {
+            if ((ev.bodyA == da && ev.bodyB == db) || (ev.bodyA == db && ev.bodyB == da)) mutualImpact = true;
+        }
+        dbgDaY = w.position(da).y;
+        dbgDbY = w.position(db).y;
+        pairOk = !mutualImpact && std::fabs(dbgDaY - 0.5f) < 0.05f && std::fabs(dbgDbY - 0.5f) < 0.05f;
+    }
+
+    // 4. setBodyActive & setBodyPinned
+    bool actPinOk = false;
+    {
+        PhysicsWorld w;
+        w.addStaticBox({20.f, 0.5f, 20.f}, {0.f, -0.5f, 0.f});
+        PhysicsWorld::ArenaBodyOptions sOpts;
+        sOpts.startInactive = true;
+        const BodyId bid = w.addDynamicArenaBody({mkBoxHull(-0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, 20.f)},
+                                                 {0.f, 5.f, 0.f}, 20.f, sOpts);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        const float ySleep = w.position(bid).y;
+        const bool wasInactive = !w.isBodyActive(bid);
+        w.setBodyActive(bid, true);
+        for (int i = 0; i < 96; ++i) w.advance(PhysicsWorld::kStep);
+        const float yAwake = w.position(bid).y;
+        w.setBodyPinned(bid, true);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        const float yPinned = w.position(bid).y;
+        w.setBodyPinned(bid, false);
+        for (int i = 0; i < 96; ++i) w.advance(PhysicsWorld::kStep);
+        const float yUnpinned = w.position(bid).y;
+        actPinOk = wasInactive && std::fabs(ySleep - 5.f) < 1e-3f && yAwake < 4.5f &&
+                   std::fabs(yPinned - yAwake) < 1e-3f && yUnpinned < yPinned - 0.5f;
+    }
+
+    // 5. Arena Hinge + Chained Dynamic-to-Dynamic Hinge + Torque
+    bool hingeOk = false;
+    float dbgLockedAng = 0.f, dbgSwungAng = 0.f, dbgSawVel = 0.f, dbgTdAng = 0.f;
+    {
+        PhysicsWorld w;
+        w.setGravity({0.f, 0.f, 0.f});
+        const BodyId arm = w.addDynamicArenaBody({mkBoxHull(0.f, 2.f, -0.1f, 0.1f, -0.2f, 0.2f, 50.f)},
+                                                 {0.f, 2.f, 0.f}, 50.f);
+        const BodyId saw = w.addDynamicArenaBody({mkBoxHull(-0.4f, 0.4f, -0.05f, 0.05f, -0.4f, 0.4f, 15.f)},
+                                                 {2.f, 2.f, 0.f}, 15.f);
+        const auto hArm = w.addArenaHinge(kInvalidBody, arm, {0.f, 2.f, 0.f}, {0.f, 0.f, 1.f}, true, 0.70f, 0.f);
+        const auto hSaw = w.addArenaHinge(arm, saw, {2.f, 2.f, 0.f}, {1.f, 0.f, 0.f}, false);
+        w.setArenaHingeAutoLocks(hArm, false, true);
+        w.setArenaHingeLock(hArm, true);
+        w.setArenaHingePower(hArm, 10.f, 100.f);
+        w.setArenaHingeDirection(hArm, 100);
+        w.setArenaHingePower(hSaw, 20.f, 100.f);
+        w.setArenaHingeDirection(hSaw, -100);
+        for (int i = 0; i < 72; ++i) w.advance(PhysicsWorld::kStep);
+        dbgLockedAng = w.hingeAngle(hArm);
+        w.setArenaHingeLock(hArm, false);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        dbgSwungAng = w.hingeAngle(hArm);
+        dbgSawVel = std::fabs(w.angularVelocity(saw).x);
+
+        const BodyId td = w.addDynamicArenaBody({mkBoxHull(-1.f, 1.f, -0.1f, 0.1f, -1.f, 1.f, 100.f)},
+                                                {10.f, 2.f, 0.f}, 100.f);
+        const auto hTd = w.addArenaHinge(kInvalidBody, td, {10.f, 2.f, 0.f}, {0.f, 0.f, 1.f}, true, -1.57f, 1.57f);
+        w.applyArenaHingeTorque(hTd, 300.f);
+        for (int i = 0; i < 240; ++i) w.advance(PhysicsWorld::kStep);
+        dbgTdAng = w.hingeAngle(hTd);
+
+        // Striking hazard power check: HellRaiser flipper launches a 250 kg bot; heavy Hammer exceeds 10 rad/s.
+        bool powerOk = false;
+        {
+            PhysicsWorld wp;
+            wp.setGravity({0.f, -9.81f, 0.f});
+            const BodyId flip = wp.addDynamicArenaBody({mkBoxHull(0.f, 2.0f, -0.1f, 0.1f, -0.6f, 0.6f, 50.f)},
+                                                       {0.f, 0.f, 0.f}, 50.f);
+            const auto hFlip = wp.addArenaHinge(kInvalidBody, flip, {0.f, 0.f, 0.f}, {0.f, 0.f, 1.f}, true, 0.f, 0.9f);
+            const BodyId bot = wp.addDynamicBox({0.4f, 0.3f, 0.4f}, {1.2f, 0.42f, 0.f}, 250.f);
+            const float startBotY = wp.position(bot).y;
+            wp.setArenaHingePower(hFlip, 80.f, 1500.f);
+            wp.setArenaHingeDirection(hFlip, -100);
+            float maxBotY = startBotY;
+            for (int i = 0; i < 84; ++i) {
+                wp.advance(PhysicsWorld::kStep);
+                maxBotY = std::max(maxBotY, wp.position(bot).y);
+            }
+
+            const BodyId ham = wp.addDynamicArenaBody({mkBoxHull(0.f, 3.0f, -0.25f, 0.25f, -0.35f, 0.35f, 250.f)},
+                                                      {12.f, 0.f, 0.f}, 250.f);
+            const auto hHam = wp.addArenaHinge(kInvalidBody, ham, {12.f, 0.f, 0.f}, {0.f, 0.f, 1.f}, true, 0.f, 2.2f);
+            wp.setArenaHingePower(hHam, 95.f, 1200.f);
+            wp.setArenaHingeDirection(hHam, -100);
+            float peakHamVel = 0.f;
+            for (int i = 0; i < 60; ++i) {
+                wp.advance(PhysicsWorld::kStep);
+                peakHamVel = std::max(peakHamVel, std::fabs(wp.angularVelocity(ham).z));
+            }
+            powerOk = (maxBotY > startBotY + 0.8f) && (peakHamVel > 10.0f);
+        }
+
+        hingeOk = std::fabs(dbgLockedAng) < 0.05f && std::fabs(dbgSwungAng - 0.70f) < 0.06f &&
+                  dbgSawVel > 5.0f && std::fabs(dbgTdAng) > 0.1f && powerOk;
+    }
+
+    // 6. Arena Prismatic (Spikes, Saws, Lava Island 400t Faller, Unlimited + initialOffset)
+    bool prismOk = false;
+    float dbgMaxSp = 0.f, dbgRestSp = 0.f, dbgSawUp = 0.f, dbgSawDn = 0.f;
+    float dbgStepHold = 0.f, dbgStepDrop = 0.f, dbgYShifted = 0.f, dbgYFell = 0.f;
+    {
+        PhysicsWorld w;
+        const BodyId sp = w.addDynamicArenaBody({mkBoxHull(-0.5f, 0.5f, 0.f, 0.3f, -0.5f, 0.5f, 40.f)},
+                                                {0.f, 0.f, 0.f}, 40.f);
+        const auto cSp = w.addArenaPrismatic(kInvalidBody, sp, {0.f, 1.f, 0.f}, 0.f, 0.5f, 0.f);
+        w.applyArenaPrismaticForce(cSp, 40000.f);
+        for (int i = 0; i < 72; ++i) { w.advance(PhysicsWorld::kStep); dbgMaxSp = std::max(dbgMaxSp, w.sliderPosition(cSp)); }
+        for (int i = 0; i < 192; ++i) w.advance(PhysicsWorld::kStep);
+        dbgRestSp = w.sliderPosition(cSp);
+
+        const BodyId saw = w.addDynamicArenaBody({mkBoxHull(-0.5f, 0.5f, -0.2f, 0.f, -0.5f, 0.5f, 100.f)},
+                                                 {5.f, 0.f, 0.f}, 100.f);
+        const auto cSaw = w.addArenaPrismatic(kInvalidBody, saw, {0.f, 1.f, 0.f}, 0.f, 0.36f, 0.f);
+        w.setArenaPrismaticPower(cSaw, 2.0f, -2000.f);
+        w.setArenaPrismaticDirection(cSaw, 1);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        dbgSawUp = w.sliderPosition(cSaw);
+        w.setArenaPrismaticDirection(cSaw, -1);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        dbgSawDn = w.sliderPosition(cSaw);
+
+        const BodyId step = w.addDynamicArenaBody({mkBoxHull(-1.f, 1.f, -0.2f, 0.f, -1.f, 1.f, 400000.f)},
+                                                  {10.f, 10.f, 0.f}, 400000.f);
+        const auto cStep = w.addArenaPrismatic(kInvalidBody, step, {0.f, 1.f, 0.f}, 1.f, -30.f, 0.f);
+        w.setArenaPrismaticAutoLock(cStep, true);
+        w.setArenaPrismaticPower(cStep, 0.002f, 20.f);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        dbgStepHold = w.sliderPosition(cStep);
+        w.setArenaPrismaticLock(cStep, false);
+        w.setArenaPrismaticDirection(cStep, 1);
+        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        dbgStepDrop = w.sliderPosition(cStep);
+
+        const BodyId unlim = w.addDynamicArenaBody({mkBoxHull(-0.5f, 0.5f, -0.2f, 0.2f, -0.5f, 0.5f, 20.f)},
+                                                   {15.f, 5.f, 0.f}, 20.f);
+        const auto cUnlim = w.addArenaPrismatic(kInvalidBody, unlim, {0.f, 1.f, 0.f}, 0.f, 0.f, 1.0f);
+        dbgYShifted = w.origin(unlim).y;
+        for (int i = 0; i < 240; ++i) w.advance(PhysicsWorld::kStep);
+        dbgYFell = w.origin(unlim).y;
+        (void)cUnlim;
+        prismOk = dbgMaxSp >= 0.42f && dbgRestSp < 0.15f &&
+                  dbgSawUp >= 0.32f && dbgSawDn <= 0.06f &&
+                  std::fabs(dbgStepHold) < 0.02f && dbgStepDrop < -0.5f &&
+                  std::fabs(dbgYShifted - 6.0f) < 0.02f && dbgYFell < 3.0f;
+    }
+
+    // 7. applyBodyWorldForce + 8. raycastBots + 9. setArenaBodySubMaterial
+    bool forceOk = false, rayOk = false, subMatOk = false;
+    {
+        PhysicsWorld w;
+        w.addStaticBox({30.f, 0.5f, 30.f}, {0.f, -0.5f, 0.f});
+        const BodyId b = w.addDynamicBox({0.5f, 0.5f, 0.5f}, {0.f, 0.5f, 0.f}, 100.f);
+        for (int t = 0; t < 3; ++t) {
+            w.applyBodyWorldForce(b, {0.f, 240.f * 100.f, 0.f});
+            for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);
+        }
+        forceOk = w.position(b).y > 1.0f;
+
+        const BodyId bot = w.addDynamicCompound({mkBoxHull(-0.5f, 0.5f, 0.f, 0.8f, -0.5f, 0.5f, 30.f, 5)},
+                                                {0.f, 0.5f, 8.f}, 100.f, 2, 0, 30.f);
+        (void)bot;
+        const auto hit1 = w.raycastBots({0.f, 0.9f, 4.f}, {0.f, 0.9f, 12.f});
+        w.addStaticBox({2.f, 2.f, 0.2f}, {0.f, 1.f, 6.f});
+        const auto hit2 = w.raycastBots({0.f, 0.9f, 4.f}, {0.f, 0.9f, 12.f});
+        rayOk = (hit1.botSlot == 2 && hit1.compIndex == 5) && (hit2.botSlot == -1);
+
+        const BodyId haz = w.addDynamicArenaBody({mkBoxHull(-0.5f, 0.5f, 0.f, 1.f, -0.5f, 0.5f, 100.f)},
+                                                 {10.f, 0.f, 0.f}, 100.f);
+        w.setBodyPinned(haz, true);
+        w.setArenaBodySubMaterial(haz, {true, 1, 0.8f, 42});
+        const BodyId striker = w.addDynamicCompound({mkBoxHull(-0.4f, 0.4f, 0.f, 0.6f, -0.4f, 0.4f, 40.f, 0)},
+                                                    {6.f, 0.f, 0.f}, 100.f, 0, 0, 40.f);
+        w.setLinearVelocity(striker, {8.f, 0.f, 0.f});
+        w.drainImpacts();
+        for (int i = 0; i < 144; ++i) w.advance(PhysicsWorld::kStep);
+        for (const auto& ev : w.drainImpacts()) {
+            const bool aHaz = (ev.bodyA == haz && ev.botB == 0);
+            const bool bHaz = (ev.bodyB == haz && ev.botA == 0);
+            if (aHaz || bHaz) {
+                const int mk = aHaz ? ev.arenaMatKindA : ev.arenaMatKindB;
+                const float sc = aHaz ? ev.arenaDamageScaleA : ev.arenaDamageScaleB;
+                const int st = aHaz ? ev.arenaSoundTagA : ev.arenaSoundTagB;
+                if (mk == 1 && std::fabs(sc - 0.8f) < 1e-4f && st == 42 && ev.impulseJ * sc > 0.5f) {
+                    subMatOk = true;
+                }
+            }
+        }
+    }
+
+    const bool ok = hollowOk && noColOk && pairOk && actPinOk && hingeOk && prismOk && forceOk && rayOk && subMatOk;
+    std::printf("  arena hazard primitives: hollow=%s(%s) nocol=%s pair=%s actpin=%s hinge=%s prism=%s force=%s ray=%s submat=%s (%s)\n",
+                hollowOk ? "ok" : "FAIL", hamsterChecked ? "ball" : "synth",
+                noColOk ? "ok" : "FAIL", pairOk ? "ok" : "FAIL", actPinOk ? "ok" : "FAIL",
+                hingeOk ? "ok" : "FAIL", prismOk ? "ok" : "FAIL", forceOk ? "ok" : "FAIL",
+                rayOk ? "ok" : "FAIL", subMatOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    if (!ok) {
+        std::printf("    diag hollow: drumDx=%.3f drumRot=%.3f botDist=%.3f ballHulls=%d bpY=%.3f hpY=%.3f ballD=%.3f ballR=%.3f\n"
+                    "    diag pair: daY=%.3f dbY=%.3f | hinge: lock=%.3f swung=%.3f sawV=%.2f td=%.3f\n"
+                    "    diag prism: maxSp=%.3f restSp=%.3f sawUp=%.3f sawDn=%.3f stepH=%.3f stepD=%.3f ySh=%.3f yFell=%.3f\n",
+                    dbgDrumDx, dbgDrumRot, dbgBotDist, dbgBallHulls, dbgBallBpY, dbgBallHpY, dbgBallD, dbgBallR,
+                    dbgDaY, dbgDbY, dbgLockedAng, dbgSwungAng, dbgSawVel, dbgTdAng,
+                    dbgMaxSp, dbgRestSp, dbgSawUp, dbgSawDn, dbgStepHold, dbgStepDrop, dbgYShifted, dbgYFell);
+    }
+    return ok;
+}
+
+static bool runMusicPlaylistTest() {
+    namespace fs = std::filesystem;
+    const std::string stockRoot = "V:/Github/ra2_decomp/Robot Arena 2 Decompiled";
+    const auto stockMain = ra2::audio::scanMusicFolder(stockRoot, "Main UI");
+    const auto stockHq = ra2::audio::scanMusicFolder(stockRoot, "Team HQ");
+    const auto stockWork = ra2::audio::scanMusicFolder(stockRoot, "Workshop");
+    const bool stockOk =
+        stockMain.size() == 1 && stockMain[0] == "Music/Main UI/Enter the Battlefield.mp3" &&
+        stockHq.size() == 1 && stockHq[0] == "Music/Team HQ/Robot Tribal Dance.mp3" &&
+        stockWork.size() == 1 && stockWork[0] == "Music/Workshop/Deep inside the Bot Lab.mp3" &&
+        ra2::audio::scanMusicFolder(stockRoot, "DoesNotExist").empty();
+
+    bool dslOk = true;
+    bool dslChecked = false;
+    const std::string dslRoot = "V:/Github/ra2_decomp/DSL 2.1";
+    if (fs::exists(dslRoot + "/Music/Main UI")) {
+        dslChecked = true;
+        const auto dslMain = ra2::audio::scanMusicFolder(dslRoot, "Main UI");
+        const auto dslHq = ra2::audio::scanMusicFolder(dslRoot, "Team HQ");
+        const auto dslWork = ra2::audio::scanMusicFolder(dslRoot, "Workshop");
+        // Verify case-insensitive alphabetical order: ADSLTC -> dsl-DiE oXide -> Enter the Battlefield
+        const bool orderOk =
+            dslMain.size() == 3 &&
+            dslMain[0] == "Music/Main UI/ADSLTC.mp3" &&
+            dslMain[1] == "Music/Main UI/dsl-DiE oXide.mp3" &&
+            dslMain[2] == "Music/Main UI/Enter the Battlefield.mp3" &&
+            dslHq.size() == 2 &&
+            dslHq[0] == "Music/Team HQ/a DiE.oXide-NoNameRMX.mp3" &&
+            dslHq[1] == "Music/Team HQ/Robot Tribal Dance.mp3" &&
+            dslWork.size() == 2 &&
+            dslWork[0] == "Music/Workshop/a_DiE.oXide.mp3" &&
+            dslWork[1] == "Music/Workshop/Deep inside the Bot Lab.mp3";
+
+        ra2::audio::MusicPlaylist pl;
+        const bool startOk = pl.startFolder(dslRoot, "main ui", 0.42f) &&
+                             pl.isFolderActive("Main UI") &&
+                             !pl.isSingleTrackLooping() &&
+                             pl.currentTrack() == "Music/Main UI/ADSLTC.mp3";
+        const std::string t1 = pl.advance();
+        const std::string t2 = pl.advance();
+        const std::string t3 = pl.advance();
+        const bool cycleOk = (t1 == "Music/Main UI/dsl-DiE oXide.mp3") &&
+                             (t2 == "Music/Main UI/Enter the Battlefield.mp3") &&
+                             (t3 == "Music/Main UI/ADSLTC.mp3");
+        // Re-invoking startFolder on the active folder preserves the current track index
+        const bool preserveOk = pl.startFolder(dslRoot, "Main UI", 0.50f) &&
+                                pl.currentTrack() == "Music/Main UI/ADSLTC.mp3";
+        // Single-track stock folder loops in-stream
+        ra2::audio::MusicPlaylist spl;
+        const bool singleOk = spl.startFolder(stockRoot, "Main UI", 0.42f) && spl.isSingleTrackLooping();
+        dslOk = orderOk && startOk && cycleOk && preserveOk && singleOk;
+    }
+
+    // Also verify synthetic mixed-case sort & non-audio filtering on a temporary folder
+    bool synthOk = false;
+    {
+        std::error_code ec;
+        const fs::path tmpRoot = fs::temp_directory_path(ec) / "ra2_music_playlist_test";
+        fs::remove_all(tmpRoot, ec);
+        fs::create_directories(tmpRoot / "Music" / "Main UI", ec);
+        auto touch = [&](const char* name) {
+            std::FILE* f = std::fopen((tmpRoot / "Music" / "Main UI" / name).string().c_str(), "wb");
+            if (f) std::fclose(f);
+        };
+        touch("Zeta.mp3");
+        touch("alpha.mp3");
+        touch("Beta.MP3");
+        touch("vssver.scc");
+        touch("Thumbs.db");
+        const auto res = ra2::audio::scanMusicFolder(tmpRoot.string(), "Main UI");
+        synthOk = res.size() == 3 &&
+                  res[0] == "Music/Main UI/alpha.mp3" &&
+                  res[1] == "Music/Main UI/Beta.MP3" &&
+                  res[2] == "Music/Main UI/Zeta.mp3";
+        fs::remove_all(tmpRoot, ec);
+    }
+
+    const bool ok = stockOk && dslOk && synthOk;
+    std::printf("  music playlist: stock=%s dsl=%s(%s) synth=%s (%s)\n",
+                stockOk ? "ok" : "FAIL",
+                dslChecked ? (dslOk ? "ok" : "FAIL") : "skip", dslChecked ? "3/2/2" : "0",
+                synthOk ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static bool runArenaScriptRuntimeTest() {
+    namespace fs = std::filesystem;
+    using namespace ra2::sim;
+    using namespace ra2::script;
+
+    const std::string stockRoot = "V:/Github/ra2_decomp/Robot Arena 2 Decompiled";
+    const std::string dslRoot = "V:/Github/ra2_decomp/DSL 2.1";
+    const bool hasDsl = fs::exists(dslRoot + "/Arenas");
+
+    struct TestScriptHost : ArenaScriptHost {
+        PhysicsWorld world;
+        std::vector<std::string> roots;
+        std::unordered_map<std::string, BodyId> bodies;
+        std::unordered_map<std::string, PhysicsWorld::ConstraintId> hinges;
+        std::unordered_map<std::string, PhysicsWorld::ConstraintId> prims;
+        std::unordered_map<std::string, int> zoneCb;
+        std::unordered_map<std::string, std::vector<int>> zoneOcc;
+        std::vector<PhysicsWorld::ConstraintId> createdHinges;
+        std::vector<PhysicsWorld::ConstraintId> createdPrisms;
+        std::string gameType = "DEATHMATCH";
+        float elapsed = 0.f;
+        int dmgCalls = 0, forceCalls = 0, zapCalls = 0, ptsCalls = 0, lastPts = 0, elimCalls = 0;
+        float lastDmg = 0.f;
+        int botInZones = -1;
+        V3 botPos[2] = {{0.f, 0.5f, 0.f}, {5.f, 0.5f, 0.f}};
+
+        static std::string lowStr(std::string s) {
+            for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        }
+        std::string resolveAssetPath(const std::string& relPath) const override {
+            std::string n = relPath;
+            for (char& c : n) if (c == '\\') c = '/';
+            for (const std::string& r : roots) {
+                fs::path p1 = fs::path(r) / n;
+                if (fs::is_regular_file(p1)) return p1.string();
+                fs::path p2 = fs::path(r) / "Arenas" / n;
+                if (fs::is_regular_file(p2)) return p2.string();
+            }
+            return {};
+        }
+        std::vector<std::string> moduleSearchRoots() const override { return roots; }
+        BodyId findArenaBody(const std::string& name) const override {
+            auto it = bodies.find(lowStr(name));
+            return it == bodies.end() ? kInvalidBody : it->second;
+        }
+        void setBodyPinned(BodyId body, bool pinned) override { world.setBodyPinned(body, pinned); }
+        void setBodyActive(BodyId body, bool active) override { world.setBodyActive(body, active); }
+        void setBodySubMaterial(BodyId body, const PhysicsWorld::ArenaSubMaterial& mat) override {
+            world.setArenaBodySubMaterial(body, mat);
+        }
+        int registerSoundTag(const std::string& rel) override {
+            return rel.empty() ? -1 : 1;
+        }
+        PhysicsWorld::ConstraintId getOrCreateArenaHinge(const std::string& name) override {
+            const std::string lk = lowStr(name);
+            auto it = hinges.find(lk);
+            if (it != hinges.end()) return it->second;
+            // Create fallback dummy dynamic body + hinge so any script GetHinge works even without GMF
+            auto hull = [](float x0, float x1) {
+                PhysicsWorld::HullPart p;
+                p.mass = 20.f; p.friction = 0.5f;
+                p.xyz = {x0,-0.1f,-0.1f, x1,-0.1f,-0.1f, x1,0.1f,-0.1f, x0,0.1f,-0.1f,
+                         x0,-0.1f,0.1f, x1,-0.1f,0.1f, x1,0.1f,0.1f, x0,0.1f,0.1f};
+                return p;
+            };
+            const BodyId b = world.addDynamicArenaBody({hull(-0.5f, 0.5f)}, {0.f, 3.f, 0.f}, 20.f);
+            const auto cid = world.addArenaHinge(kInvalidBody, b, {0.f, 3.f, 0.f}, {0.f, 0.f, 1.f}, true, -1.5f, 1.5f);
+            hinges[lk] = cid;
+            createdHinges.push_back(cid);
+            return cid;
+        }
+        PhysicsWorld::ConstraintId createArenaPrismatic(
+            const std::string& b1, const std::string& b2,
+            V3 physAxis, float loLimit, float hiLimit, float initOffset) override {
+            const BodyId ba = findArenaBody(b1);
+            BodyId bb = findArenaBody(b2);
+            if (bb == kInvalidBody) {
+                PhysicsWorld::HullPart p;
+                p.mass = 30.f; p.friction = 0.5f;
+                p.xyz = {-0.3f,-0.1f,-0.3f, 0.3f,-0.1f,-0.3f, 0.3f,0.1f,-0.3f, -0.3f,0.1f,-0.3f,
+                         -0.3f,-0.1f,0.3f, 0.3f,-0.1f,0.3f, 0.3f,0.1f,0.3f, -0.3f,0.1f,0.3f};
+                const float ox = static_cast<float>(bodies.size()) * 3.0f;
+                bb = world.addDynamicArenaBody({p}, {ox, 0.f, 0.f}, 30.f);
+                bodies[lowStr(b2)] = bb;
+            }
+            const auto cid = world.addArenaPrismatic(ba, bb, physAxis, loLimit, hiLimit, initOffset);
+            prims[lowStr(b2)] = cid;
+            createdPrisms.push_back(cid);
+            return cid;
+        }
+        void setHingePower(PhysicsWorld::ConstraintId c, float v, float g) override { world.setArenaHingePower(c, v, g); }
+        void setHingeDirection(PhysicsWorld::ConstraintId c, int d) override { world.setArenaHingeDirection(c, d); }
+        void setHingeLock(PhysicsWorld::ConstraintId c, bool l) override { world.setArenaHingeLock(c, l); }
+        void setHingeAutoLocks(PhysicsWorld::ConstraintId c, bool mn, bool mx) override { world.setArenaHingeAutoLocks(c, mn, mx); }
+        void setHingeLimits(PhysicsWorld::ConstraintId c, float lo, float hi) override { world.setArenaHingeLimits(c, lo, hi); }
+        void applyHingeTorque(PhysicsWorld::ConstraintId c, float t) override { world.applyArenaHingeTorque(c, t); }
+        void setPrismaticPower(PhysicsWorld::ConstraintId c, float v, float g) override { world.setArenaPrismaticPower(c, v, g); }
+        void setPrismaticDirection(PhysicsWorld::ConstraintId c, int d) override { world.setArenaPrismaticDirection(c, d); }
+        void setPrismaticLock(PhysicsWorld::ConstraintId c, bool l) override { world.setArenaPrismaticLock(c, l); }
+        void setPrismaticAutoLock(PhysicsWorld::ConstraintId c, bool a) override { world.setArenaPrismaticAutoLock(c, a); }
+        void applyPrismaticForce(PhysicsWorld::ConstraintId c, float f) override { world.applyArenaPrismaticForce(c, f); }
+        void registerZoneCallback(const std::string& z, int cb) override { zoneCb[lowStr(z)] = cb; }
+        std::vector<int> getRobotsInZone(const std::string& z) const override {
+            auto it = zoneOcc.find(lowStr(z));
+            return it == zoneOcc.end() ? std::vector<int>{} : it->second;
+        }
+        std::vector<int> getActivePlayers() const override { return {0, 1}; }
+        bool isMatchOver() const override { return false; }
+        bool isMatchPaused() const override { return false; }
+        bool isEliminated(int) const override { return false; }
+        bool isDefeated(int) const override { return false; }
+        void eliminatePlayer(int) override { ++elimCalls; }
+        void addPoints(int, int pts) override { ++ptsCalls; lastPts += pts; }
+        V3 getBotLocationPhys(int idx) const override { return (idx == 0 || idx == 1) ? botPos[idx] : V3{}; }
+        float getBotHeadingRad(int) const override { return 0.f; }
+        float getBotWeightKg(int) const override { return 100.f; }
+        float getBotCompHealthRatio(int, int) const override { return 1.f; }
+        std::string getGameTypeName() const override { return gameType; }
+        float getTimeElapsedSec() const override { return elapsed; }
+        void applyBotDamage(int, int, float amt, V3) override { ++dmgCalls; lastDmg += amt; }
+        void applyBotForce(int, V3) override { ++forceCalls; }
+        void applyBotZap(int, int, float) override { ++zapCalls; }
+        bool raycastBots(V3 from, V3 to, int& ob, int& oc, V3& op) const override {
+            (void)from; (void)to; (void)ob; (void)oc; (void)op;
+            return false;
+        }
+        int createSound(const std::string&, bool, V3) override { return 1; }
+        void playSound(int) override {}
+        void loopSound(int) override {}
+        void stopSound(int) override {}
+        void removeSound(int) override {}
+        void fadeInSound(int, int, int) override {}
+        void fadeOutSound(int, int) override {}
+        void setSoundVolume(int, int, int) override {}
+    };
+
+    // 1. Verify GMF -> script discovery + PocketPy loading & ticking across ALL 12 stock arenas.
+    int stockOkCnt = 0, stockTotal = 0;
+    const char* stockMods[] = {
+        "box", "Bridge", "clawtop", "compressor", "electric", "flextop",
+        "half", "hilltop", "king", "octagon", "parkinglot", "Skull"
+    };
+    for (const char* mod : stockMods) {
+        ++stockTotal;
+        TestScriptHost h;
+        h.roots = {stockRoot};
+        ArenaScriptRuntime rt;
+        if (!rt.loadModule(&h, mod, true)) {
+            std::printf("    FAIL stock script '%s': %s\n", mod, rt.lastError().c_str());
+            continue;
+        }
+        rt.activate(true);
+        for (int t = 0; t < 4; ++t) {
+            if (!rt.tickNow()) {
+                std::printf("    FAIL stock tick '%s': %s\n", mod, rt.lastError().c_str());
+                break;
+            }
+        }
+        if (rt.lastError().empty()) ++stockOkCnt;
+    }
+
+    // 2. Verify highlight DSL arenas + GMF script discovery.
+    int dslOkCnt = 0, dslTotal = 0;
+    bool dslFindOk = true;
+    if (hasDsl) {
+        dslFindOk =
+            findArenaScriptModule(dslRoot + "/Arenas/AON2/aon2.gmf", {dslRoot, stockRoot}) == "AON2" &&
+            findArenaScriptModule(dslRoot + "/Arenas/BATTLEBOX_2_0/arena.gmf", {dslRoot, stockRoot}) == "BATTLEBOX_2_0" &&
+            findArenaScriptModule(dslRoot + "/Arenas/DSLDrumArena/DSLDrum.gmf", {dslRoot, stockRoot}) == "DSLDrumArena";
+
+        const char* dslMods[] = {
+            "AON2", "BATTLEBOX_2_0", "DSLCaveArena", "DSLDrumArena",
+            "DSLLavaArena", "DSLobsarena", "bbeans", "bbeans2", "DSLspinner", "small"
+        };
+        for (const char* mod : dslMods) {
+            ++dslTotal;
+            TestScriptHost h;
+            h.roots = {dslRoot, stockRoot};
+            ArenaScriptRuntime rt;
+            if (!rt.loadModule(&h, mod, true)) {
+                std::printf("    FAIL dsl script '%s': %s\n", mod, rt.lastError().c_str());
+                continue;
+            }
+            rt.activate(true);
+            for (int t = 0; t < 4; ++t) {
+                if (!rt.tickNow()) {
+                    std::printf("    FAIL dsl tick '%s': %s\n", mod, rt.lastError().c_str());
+                    break;
+                }
+            }
+            if (rt.lastError().empty()) ++dslOkCnt;
+        }
+    }
+
+    // 3. End-to-end live physics driven by box.py (spikes + saw prismatic + submaterial).
+    bool liveBoxOk = false;
+    {
+        TestScriptHost h;
+        h.roots = {stockRoot};
+        ArenaScriptRuntime rt;
+        if (rt.loadModule(&h, "box", true)) {
+            rt.activate(true);
+            const auto cSp1 = h.prims["spikes1"];
+            const auto cSaw = h.prims["floorsaw"];
+            const int sawZone = h.zoneCb["saw_zone"];
+            const int spkZone = h.zoneCb["spike_zone1"];
+            const float ySp0 = h.world.sliderPosition(cSp1);
+            const float ySaw0 = h.world.sliderPosition(cSaw);
+            rt.sendZoneEvent(1, spkZone, 1, true);
+            rt.sendZoneEvent(1, sawZone, 1, true);
+            float maxSp = 0.f, maxSaw = 0.f;
+            for (int step = 0; step < 180; ++step) {
+                h.world.advance(PhysicsWorld::kStep);
+                rt.step(PhysicsWorld::kStep);
+                maxSp = std::max(maxSp, h.world.sliderPosition(cSp1));
+                maxSaw = std::max(maxSaw, h.world.sliderPosition(cSaw));
+            }
+            const auto spMat = h.world.arenaBodySubMaterial(h.bodies["spikes1"]);
+            liveBoxOk = (ySp0 < 0.05f) && (maxSp > 0.35f) && (maxSaw - ySaw0 > 0.20f) &&
+                        spMat.hasOverride && std::fabs(spMat.damageScale - 0.7f) < 0.05f;
+            if (!liveBoxOk) {
+                std::printf("    DBG liveBox: ySp0=%.3f maxSp=%.3f ySaw0=%.3f maxSaw=%.3f ov=%d sc=%.2f\n",
+                            ySp0, maxSp, ySaw0, maxSaw, spMat.hasOverride ? 1 : 0, spMat.damageScale);
+            }
+        }
+    }
+
+    // 4. End-to-end electric.py (center grate zaps + deals damage + applies upward force).
+    bool liveElecOk = false;
+    {
+        TestScriptHost h;
+        h.roots = {stockRoot};
+        ArenaScriptRuntime rt;
+        if (rt.loadModule(&h, "electric", true)) {
+            rt.activate(true);
+            const int cb = h.zoneCb["center zone"];
+            const int cbBtn = h.zoneCb["button zone 1"];
+            rt.sendZoneEvent(1, cb, 1, true);
+            rt.sendZoneEvent(1, cbBtn, 1, true);
+            for (int t = 0; t < 25; ++t) rt.tickNow();
+            liveElecOk = (h.zapCalls >= 1) && (h.dmgCalls >= 1) && (h.lastDmg >= 24.f) && (h.forceCalls >= 1);
+            if (!liveElecOk) {
+                std::printf("    DBG elec: cb=%d cbBtn=%d zap=%d dmg=%d lastDmg=%.1f frc=%d\n",
+                            cb, cbBtn, h.zapCalls, h.dmgCalls, h.lastDmg, h.forceCalls);
+            }
+        }
+    }
+
+    // 5. End-to-end king.py KOTH scoring via GetRobotsInPhantom.
+    bool liveKingOk = false;
+    {
+        TestScriptHost h;
+        h.roots = {stockRoot};
+        h.gameType = "KING OF THE HILL";
+        h.zoneOcc["kingzone"] = {1};
+        ArenaScriptRuntime rt;
+        if (rt.loadModule(&h, "king", true)) {
+            rt.activate(true);
+            for (int t = 0; t < 10; ++t) rt.tickNow();
+            liveKingOk = (h.ptsCalls >= 1 && h.lastPts >= 10);
+        }
+    }
+
+    // 6. Real octagon.gmf GMF-backed check: HellRaiser flips UP (never into floor) & PitSlider slides smoothly.
+    bool liveOctOk = false;
+    {
+        const auto m = ra2::loadGmfFile(stockRoot + "/Arenas/octagon/octagon.gmf");
+        struct OctHost final : TestScriptHost {
+            const ra2::GmfModel& gm;
+            BodyId staticArena = kInvalidBody;
+            std::unordered_map<std::string, ra2::GmfHinge> hingeDefs;
+            explicit OctHost(const ra2::GmfModel& mod) : gm(mod) {
+                for (const auto& hg : gm.hinges) hingeDefs[lowStr(hg.name)] = hg;
+            }
+            PhysicsWorld::ConstraintId getOrCreateArenaHinge(const std::string& name) override {
+                const std::string lk = lowStr(name);
+                if (auto it = hinges.find(lk); it != hinges.end()) return it->second;
+                auto dit = hingeDefs.find(lk);
+                if (dit == hingeDefs.end()) return -1;
+                const auto& hg = dit->second;
+                const BodyId ba = findArenaBody(hg.b1);
+                const BodyId bb = findArenaBody(hg.b2);
+                if (bb == kInvalidBody) return -1;
+                const auto cid = world.addArenaHinge(
+                    ba, bb,
+                    ra2PointToPhys({hg.point.x, hg.point.y, hg.point.z}),
+                    ra2AxisToPhys({hg.axis.x, hg.axis.y, hg.axis.z}),
+                    hg.isLimited, hg.loLimit(), hg.hiLimit(), hg.friction);
+                if (cid >= 0 && ba == kInvalidBody && !hg.b1.empty() && staticArena != kInvalidBody) {
+                    world.disableBodyPairCollision(staticArena, bb);
+                }
+                hinges[lk] = cid;
+                return cid;
+            }
+            PhysicsWorld::ConstraintId createArenaPrismatic(
+                const std::string& b1, const std::string& b2,
+                V3 physAxis, float loLimit, float hiLimit, float initOffset) override {
+                const BodyId ba = findArenaBody(b1);
+                const BodyId bb = findArenaBody(b2);
+                if (bb == kInvalidBody) return -1;
+                const auto cid = world.addArenaPrismatic(ba, bb, physAxis, loLimit, hiLimit, initOffset);
+                if (cid >= 0 && ba == kInvalidBody && !b1.empty() && staticArena != kInvalidBody) {
+                    world.disableBodyPairCollision(staticArena, bb);
+                }
+                prims[lowStr(b2)] = cid;
+                return cid;
+            }
+        } h(m);
+        h.roots = {stockRoot};
+
+        // Build static main_collision mesh & dynamic startblock1/hellraiser1 bodies.
+        std::vector<float> sVerts;
+        std::vector<std::uint32_t> sIdx;
+        for (const auto& o : m.objects) {
+            if (o.name == "main_collision" && !o.mesh.faces.empty()) {
+                for (const auto& v : o.mesh.verts) {
+                    const float wx = v.x * o.tm.m[0][0] + v.y * o.tm.m[1][0] + v.z * o.tm.m[2][0] + o.tm.m[3][0];
+                    const float wy = v.x * o.tm.m[0][1] + v.y * o.tm.m[1][1] + v.z * o.tm.m[2][1] + o.tm.m[3][1];
+                    const float wz = v.x * o.tm.m[0][2] + v.y * o.tm.m[1][2] + v.z * o.tm.m[2][2] + o.tm.m[3][2];
+                    sVerts.push_back(wx); sVerts.push_back(wy); sVerts.push_back(-wz);
+                }
+                for (const auto& f : o.mesh.faces) {
+                    sIdx.push_back(f[0]); sIdx.push_back(f[2]); sIdx.push_back(f[1]);
+                }
+            }
+        }
+        h.staticArena = h.world.addStaticMesh(sVerts, sIdx);
+        for (const auto& b : m.allBodies) {
+            if (b.name != "hellraiser1" && b.name != "startblock1") continue;
+            const ra2::GmfObject* col = nullptr;
+            for (const auto& o : m.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() &&
+                    (o.name == b.geoproxy || o.name == b.name)) { col = &o; break; }
+            }
+            if (!col) continue;
+            const V3 org{b.tm.m[3][0], b.tm.m[3][1], -b.tm.m[3][2]};
+            auto hulls = buildDynamicArenaHulls(*col, b.tm, org, b.friction > 0.f ? b.friction : 0.3f, false);
+            PhysicsWorld::ArenaBodyOptions opts;
+            opts.friction = b.friction;
+            h.bodies[OctHost::lowStr(b.name)] = h.world.addDynamicArenaBody(hulls, org, b.mass, opts);
+        }
+
+        ArenaScriptRuntime rt;
+        if (rt.loadModule(&h, "octagon", true)) {
+            rt.activate(true);
+            const BodyId hell1 = h.bodies["hellraiser1"];
+            const float hellY0 = h.world.position(hell1).y;
+            const auto cPit1 = h.prims["startblock1"];
+            rt.sendZoneEvent(1, h.zoneCb["hellzone1"], 1, true);
+            float hellMaxY = hellY0, hellMinY = hellY0;
+            // Run ~27s so HellRaiser flips/retracts AND Pit1 opens past delay=45 (22.5s).
+            const int totalSteps = 27 * 240;
+            for (int step = 0; step < totalSteps; ++step) {
+                h.world.advance(PhysicsWorld::kStep);
+                rt.step(PhysicsWorld::kStep);
+                const float hy = h.world.position(hell1).y;
+                hellMaxY = std::max(hellMaxY, hy);
+                hellMinY = std::min(hellMinY, hy);
+            }
+            const float pitPos = h.world.sliderPosition(cPit1);
+            liveOctOk = (hellMaxY > hellY0 + 0.12f) && (hellMinY >= hellY0 - 0.06f) && (pitPos < -0.50f);
+            if (!liveOctOk) {
+                std::printf("    DBG liveOct: hellY0=%.3f maxY=%.3f minY=%.3f pitPos=%.3f\n",
+                            hellY0, hellMaxY, hellMinY, pitPos);
+            }
+        }
+    }
+
+    const bool ok = (stockOkCnt == stockTotal) && dslFindOk &&
+                    (!hasDsl || dslOkCnt == dslTotal) && liveBoxOk && liveElecOk && liveKingOk && liveOctOk;
+    std::printf("  arena script runtime: stock=%d/%d dsl=%s(%d/%d) liveBox=%s elec=%s king=%s oct=%s (%s)\n",
+                stockOkCnt, stockTotal,
+                hasDsl ? (dslFindOk ? "ok" : "FAIL") : "skip", dslOkCnt, dslTotal,
+                liveBoxOk ? "ok" : "FAIL", liveElecOk ? "ok" : "FAIL", liveKingOk ? "ok" : "FAIL",
+                liveOctOk ? "ok" : "FAIL",
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("Jolt smoke test (fixed %d Hz)\n", PhysicsWorld::kStepHz);
     V3 a = runDrop(1.f / 60.f, 180);   // 3 s at 60 fps
     V3 b = runDrop(1.f / 144.f, 432);  // 3 s at 144 fps
@@ -2305,9 +3821,16 @@ int main() {
     const bool cfgOk = runRA2ConfigTest();
     const bool crowdOk = runCrowdAudioDirectorTest();
     const bool annOk = runAnnouncerQueueTest();
+    const bool camOk = runCameraDirectorTest();
+    const bool servoHalfOk = runServoStiffnessAndHalfAxisTest();
+    const bool flexTopCustomOk = runFlexTopAndCustomArenaTest();
+    const bool arenaHingeOk = runArenaHingeParsingTest();
+    const bool arenaPrimOk = runArenaHazardPhysicsPrimitivesTest();
+    const bool musicPlOk = runMusicPlaylistTest();
+    const bool scriptOk = runArenaScriptRuntimeTest();
     bool ok = std::fabs(a.y - 0.5f) < 0.02f && std::fabs(b.y - 0.5f) < 0.02f && std::fabs(a.y - b.y) < 0.01f &&
               std::fabs(my - 0.5f) < 0.02f && burstOk && pulseOk && hazardOk && bridgeOk && navOk && rumbleOk && kothOk &&
-              flipOk && steerOk && seamOk && calOk && pwrOk && droopOk && massCalOk && spamOk && areaOk && cfzOk && combatOk && hpDegOk && detachOk && deadAvoidOk && partOk && dentOk && decalOk && motorAxisOk && pyAiOk && audioDspOk && cfgOk && crowdOk && annOk;
+              flipOk && steerOk && seamOk && calOk && pwrOk && droopOk && massCalOk && spamOk && areaOk && cfzOk && combatOk && hpDegOk && detachOk && deadAvoidOk && partOk && dentOk && decalOk && motorAxisOk && pyAiOk && audioDspOk && cfgOk && crowdOk && annOk && camOk && servoHalfOk && flexTopCustomOk && arenaHingeOk && arenaPrimOk && musicPlOk && scriptOk;
     std::printf("%s\n", ok ? "PASS: box rests on floor (centre y ~ 0.5), frame-rate independent, burst latch, pulse, hazards, bridge & 2.5D nav ok"
                            : "FAIL");
 #ifdef _WIN32

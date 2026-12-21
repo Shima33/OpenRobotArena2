@@ -58,11 +58,13 @@ public:
     void stopAllLoops();
     void destroyAllLoops();
 
-    // Streaming music tracks (Music/*.mp3, Sounds/intro_music/*.wav).
+    // Streaming music tracks (Music/*.mp3, Sounds/intro_music/*.wav) & alphabetical Music/<folder> playlists.
     bool playMusic(const std::string& relPath, float volume = 0.45f, bool looping = true);
+    bool playMusicFolder(const std::string& folderName, float volume = 0.42f);
     void stopMusic();
     void setMusicVolume(float volume);
     bool isMusicPlaying() const;
+    bool isMusicFolderActive(const std::string& folderName) const;
     const std::string& currentMusicKey() const;
 
     // Dedicated single-voice announcer channel (obeys Announcer gain/mute).
@@ -91,6 +93,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    bool startMusicTrack(const std::string& relPath, float volume, bool looping);
     MasterCompressor comp_;
     std::string assetsRoot_;
     Vec3 camPos_{0, 0, 0};

@@ -6,12 +6,14 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,6 +24,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <typeinfo>
 #include <vector>
@@ -29,14 +32,19 @@
 #include "raylib.h"
 #include "rlgl.h"
 #include "formats/bot.hpp"
+#include "formats/cfz.hpp"
 #include "audio/audio_engine.hpp"
 #include "audio/crowd_director.hpp"
 #include "audio/announcer.hpp"
 #include "game/ai_data.hpp"
+#include "game/arena_script.hpp"
 #include "game/combat.hpp"
+#include "game/camera_director.hpp"
 #include "game/ra2_config.hpp"
+#include "game/weight_class.hpp"
 #include "scene/bot_assembly.hpp"
 #include "sim/physics_world.hpp"
+#include "sim/arena_hulls.hpp"
 #include "bot_ai.hpp"
 #include "chassis_decals.hpp"
 #include "chassis_deform.hpp"
@@ -116,6 +124,7 @@ struct GpuPart {
     int steerHub = -1;     // CarSteering hub index (0/1) when component is a Steering unit
     std::string name;
     int zoneIdx = -1;
+    int arenaDynBodyIdx = -1;
 };
 
 // A convex collision hull of a bot, tagged with what it belongs to so it can be assigned to a physics body.
@@ -133,6 +142,7 @@ struct AxleDef {
     float speed = 0, gain = 0, grip = 1, resistance = 0.2f;
     bool isWheel = false;
     bool freewheel = false;  // a released spin motor coasts instead of holding position (servos hold)
+    bool isServo = false;
     bool isBurst = false;
     float burstSweep = 0.f;  // signed Jolt target angle (rad) from rest pose 0
     float burstForce = 0.f, burstSpeed = 0.f, burstGain = 0.f;
@@ -233,9 +243,19 @@ static bool underBody(const GmfModel& model, const GmfObject& o, const std::stri
 static int debugKind(const GmfModel& model, const GmfObject& o, const std::string& lname, bool arena = false,
                      const std::string& contactMesh = {}) {
     // Arenas also mark Havok hull meshes with an "h_" prefix, even when no rigid body references them.
-    if (lname.find("collision") != std::string::npos || (arena && lname.rfind("h_", 0) == 0) ||
-        std::find(model.collisionProxies.begin(), model.collisionProxies.end(), o.name) != model.collisionProxies.end()) return 3;
+    bool isProxy = false;
+    for (const std::string& p : model.collisionProxies) {
+        if (ieqName(p, o.name)) { isProxy = true; break; }
+    }
+    if (o.type == 24 || lname.find("collision") != std::string::npos ||
+        (arena && lname.rfind("h_", 0) == 0) || isProxy) return 3;
     if (lname.find("traction") != std::string::npos || (!contactMesh.empty() && lname == contactMesh)) return 2;
+    if (arena && lname.find("zone") != std::string::npos) {
+        for (const GmfBodyTm& b : model.allBodies) {
+            if (!b.noCollision && (ieqName(b.name, o.name) || (!b.geoproxy.empty() && ieqName(b.geoproxy, o.name))))
+                return 3;
+        }
+    }
     if (lname.find("zone") != std::string::npos || lname.find("_sim") != std::string::npos) return 1;
     return 0;
 }
@@ -331,9 +351,11 @@ struct BotEntry {
     std::string path;
     std::string label;
     std::string name;
-    int cls = -1;   // weight class: 0 light, 1 middle, 2 heavy
-    int team = -1;  // stock AI team index, -1 if outside the stock layout
+    int cls = -1;     // stock weight class: 0 light, 1 middle, 2 heavy
+    int team = -1;    // stock AI team index, -1 if outside the stock layout
     int bot = -1;
+    float massKg = 0.f;
+    int tier7 = -1;   // 7-tier mass classification (0..7)
 };
 
 static AiData gAi;
@@ -368,9 +390,69 @@ static int classOf(const std::string& path) {
     return cache[path] = readBotClass(path);
 }
 
-static const char* className(int c) { return c == 0 ? "Lightweight" : c == 1 ? "Middleweight" : c == 2 ? "Heavyweight" : "?"; }
+static const char* className(int c) { return stockWeightName(c); }
 static Color classColor(int c) {
     return c == 0 ? Color{120, 220, 140, 255} : c == 1 ? Color{240, 200, 90, 255} : c == 2 ? Color{240, 110, 100, 255} : GRAY;
+}
+static Color tier7Color(int t) {
+    switch (t) {
+        case 0: return Color{170, 225, 255, 255};  // Antweight
+        case 1: return Color{110, 230, 205, 255};  // Beetleweight
+        case 2: return Color{120, 220, 140, 255};  // Lightweight
+        case 3: return Color{240, 200, 90, 255};   // Middleweight
+        case 4: return Color{245, 140, 85, 255};   // Heavyweight
+        case 5: return Color{240, 95, 95, 255};    // Superheavyweight
+        case 6: return Color{215, 115, 245, 255};  // Gigaheavyweight
+        case 7: return Color{255, 190, 220, 255};  // Unlimited
+        default: return GRAY;
+    }
+}
+static int entryClassKey(const BotEntry& b, bool useWeight7) {
+    if (useWeight7) return b.tier7 >= 0 ? b.tier7 : b.cls;
+    return b.cls;
+}
+static float gmfBodyMassCached(const std::string& fullGmfPath,
+                               std::map<std::string, float>& gmfMassCache) {
+    auto it = gmfMassCache.find(fullGmfPath);
+    if (it != gmfMassCache.end()) return it->second;
+    float total = 0.f;
+    try {
+        const GmfModel m = loadGmfFile(fullGmfPath);
+        for (const GmfBodyTm& b : m.allBodies) {
+            // Ghidra-verified: stock Component::GetWeight (FUN_004a6df0) sums every GMF rigid body
+            // sub-shape, including axles, wheel traction bodies, and SmartZones.
+            if (b.mass > 0.f) total += b.mass;
+        }
+        if (total <= 0.f) {
+            for (const GmfBody& b : m.bodies) {
+                if (b.mass > 0.f) total += b.mass;
+            }
+        }
+    } catch (...) {
+        total = 0.f;
+    }
+    gmfMassCache[fullGmfPath] = total;
+    return total;
+}
+static float computeBotMassKg(const fs::path& botPath, const ComponentCatalog& catalog, const std::string& assets,
+                              std::map<std::string, float>& gmfMassCache) {
+    try {
+        const Bot b = loadBotFile(botPath.string());
+        float total = 0.f;
+        for (const BotComponent& comp : b.components) {
+            if (comp.type == "Chassis") {
+                total += (comp.armorWeight > 0.f && comp.surfaceArea > 0.f) ? (comp.armorWeight * comp.surfaceArea) : 30.f;
+                continue;
+            }
+            const std::string relGmf = catalog.modelFor(comp.file);
+            if (!relGmf.empty()) {
+                total += gmfBodyMassCached((fs::path(assets) / "Components" / relGmf).string(), gmfMassCache);
+            }
+        }
+        return total;
+    } catch (...) {
+        return 0.f;
+    }
 }
 
 static std::string readBotName(const fs::path& p) {
@@ -385,8 +467,12 @@ static std::string readBotName(const fs::path& p) {
     return b == std::string::npos ? std::string() : v.substr(b);
 }
 
-static std::vector<BotEntry> scanAiBots(const std::string& assets, const char* sub = "AI") {
+static std::vector<BotEntry> scanAiBots(const std::string& assets, const char* sub = "AI",
+                                        const ComponentCatalog* catalog = nullptr,
+                                        std::unordered_map<std::string, BotMetaCacheEntry>* metaCache = nullptr,
+                                        bool* cacheDirty = nullptr) {
     std::vector<BotEntry> out;
+    std::map<std::string, float> gmfMassCache;
     std::error_code ec;
     fs::path aiDir = fs::path(assets) / sub;
     if (!fs::exists(aiDir, ec)) return out;
@@ -396,10 +482,44 @@ static std::vector<BotEntry> scanAiBots(const std::string& assets, const char* s
             std::string ext = entry.path().extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
             if (ext != ".bot") continue;
+            const std::string fullPath = entry.path().string();
             std::string rel = fs::relative(entry.path(), aiDir, ec).generic_string();
-            std::string name = readBotName(entry.path());
+            const std::uint64_t fsize = static_cast<std::uint64_t>(entry.file_size(ec));
+            const auto ftime = entry.last_write_time(ec);
+            const std::int64_t mtimeSec = ec ? 0 : static_cast<std::int64_t>(ftime.time_since_epoch().count() / 10000000);
+            const std::string key = normalizeBotCacheKey(fullPath);
+
+            std::string name;
+            int stockCls = -1;
+            float massKg = 0.f;
+            int tier7 = -1;
+            bool cacheHit = false;
+            if (metaCache) {
+                auto it = metaCache->find(key);
+                if (it != metaCache->end() && it->second.fileSize == fsize && it->second.mtimeSec == mtimeSec &&
+                    it->second.tier7 >= 0) {
+                    name = it->second.name;
+                    stockCls = it->second.stockClass;
+                    massKg = it->second.massKg;
+                    tier7 = it->second.tier7;
+                    cacheHit = true;
+                }
+            }
+            if (!cacheHit) {
+                name = readBotName(entry.path());
+                stockCls = readBotClass(entry.path());
+                if (catalog) {
+                    massKg = computeBotMassKg(entry.path(), *catalog, assets, gmfMassCache);
+                    if (massKg > 0.f) tier7 = classifyMass7(massKg);
+                }
+                if (tier7 < 0) tier7 = (stockCls == 0) ? 2 : (stockCls == 1) ? 3 : (stockCls == 2) ? 4 : -1;
+                if (metaCache) {
+                    (*metaCache)[key] = {fsize, mtimeSec, name, stockCls, massKg, tier7};
+                    if (cacheDirty) *cacheDirty = true;
+                }
+            }
             std::string label = name.empty() ? rel : (rel + "  (" + name + ")");
-            BotEntry e{entry.path().string(), label, name, readBotClass(entry.path())};
+            BotEntry e{fullPath, label, name, stockCls, -1, -1, massKg, tier7};
             AiData::parseBotPath(e.path, e.team, e.bot);
             out.push_back(std::move(e));
         } catch (const std::exception&) {
@@ -441,7 +561,7 @@ static std::vector<BotEntry> scanArenas(const std::string& arenaPath, const std:
             GmfModel m = loadGmfFile(fullPath);
             int starts = 0;
             for (const GmfObject& o : m.objects)
-                if (o.type == 21 && o.attachType == "startpoint") ++starts;
+                if (o.type == 21 && ieqName(o.attachType, "startpoint")) ++starts;
             if (starts < 2) continue;
             std::string rel = fs::relative(entry.path(), root, ec).generic_string();
             out.push_back({std::move(fullPath), std::move(rel)});
@@ -518,7 +638,7 @@ static bool raycastFloorDown(const GmfModel& model, float x, float startY, float
     bool hit = false;
     float bestY = -1e9f;
     for (const GmfObject& o : model.objects) {
-        if (o.type != 2 || o.mesh.faces.empty()) continue;
+        if ((o.type != 2 && o.type != 24) || o.mesh.faces.empty()) continue;
         std::string lname = o.name;
         std::transform(lname.begin(), lname.end(), lname.begin(), [](unsigned char c) { return std::tolower(c); });
         if (lname.find("collision") != std::string::npos || lname.find("zone") != std::string::npos ||
@@ -550,6 +670,110 @@ static bool raycastFloorDown(const GmfModel& model, float x, float startY, float
 struct CamTri { Vec3 a, b, c; bool twoSided = false; };
 struct CamMesh { Vec3 lo, hi; size_t first = 0, count = 0; std::string name; };
 
+static void appendArenaColMesh(const GmfObject& o, const Mat4& w, const std::vector<Mat4>* arenaSpawns,
+                               std::vector<float>& colVerts, std::vector<std::uint32_t>& colIdx,
+                               std::vector<float>* staticOnlyVerts = nullptr, std::vector<std::uint32_t>* staticOnlyIdx = nullptr,
+                               bool emitToStaticOnly = true) {
+    if (o.mesh.verts.empty() || o.mesh.faces.empty()) return;
+    const std::uint32_t base = static_cast<std::uint32_t>(colVerts.size() / 3);
+    std::vector<Vec3> pv;
+    pv.reserve(o.mesh.verts.size());
+    Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+    for (const Vec3& v : o.mesh.verts) {
+        Vec3 p = transformPt(w, v);
+        p.z = -p.z;
+        pv.push_back(p);
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+        colVerts.insert(colVerts.end(), {p.x, p.y, p.z});
+    }
+    const Vec3 ctr{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    std::vector<std::array<std::uint32_t, 3>> proxyTris;
+    proxyTris.reserve(o.mesh.faces.size());
+    for (size_t fi = 0; fi < o.mesh.faces.size(); ++fi) {
+        const auto& f = o.mesh.faces[fi];
+        std::uint32_t i0 = static_cast<std::uint32_t>(f[0]);
+        std::uint32_t i1 = static_cast<std::uint32_t>(f[1]);
+        std::uint32_t i2 = static_cast<std::uint32_t>(f[2]);
+        if (i0 >= pv.size() || i1 >= pv.size() || i2 >= pv.size()) continue;
+        const Vec3 &a = pv[i0], &b = pv[i1], &c = pv[i2];
+        const float cx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+        const float cy = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+        const float cz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if (cx * cx + cy * cy + cz * cz < 1e-12f) continue;  // degenerate
+        if (fi < o.mesh.normals.size()) {
+            const Vec3& fn0 = o.mesh.normals[fi][0];
+            const Vec3 fn{
+                fn0.x * w.m[0][0] + fn0.y * w.m[1][0] + fn0.z * w.m[2][0],
+                fn0.x * w.m[0][1] + fn0.y * w.m[1][1] + fn0.z * w.m[2][1],
+                -(fn0.x * w.m[0][2] + fn0.y * w.m[1][2] + fn0.z * w.m[2][2]),
+            };
+            if (fn.x * fn.x + fn.y * fn.y + fn.z * fn.z > 1e-12f && (cx * fn.x + cy * fn.y + cz * fn.z) < 0.f)
+                std::swap(i1, i2);
+        }
+        proxyTris.push_back({i0, i1, i2});
+    }
+    double vol6 = 0.0;
+    for (const auto& t : proxyTris) {
+        const Vec3 &pa = pv[t[0]], &pb = pv[t[1]], &pc = pv[t[2]];
+        const double ax = pa.x - ctr.x, ay = pa.y - ctr.y, az = pa.z - ctr.z;
+        const double bx = pb.x - ctr.x, by = pb.y - ctr.y, bz = pb.z - ctr.z;
+        const double cx = pc.x - ctr.x, cy = pc.y - ctr.y, cz = pc.z - ctr.z;
+        vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+    }
+    // Outward-wound enclosing room shells have vol > 0 and contain every bot spawn; flip inward.
+    bool flipInward = arenaSpawns && !arenaSpawns->empty() && vol6 > 0.0;
+    if (flipInward) {
+        for (const Mat4& sp : *arenaSpawns) {
+            const float sx = sp.m[3][0], sy = sp.m[3][1], sz = -sp.m[3][2];
+            if (sx < lo.x || sx > hi.x || sy < lo.y || sy > hi.y || sz < lo.z || sz > hi.z) {
+                flipInward = false;
+                break;
+            }
+        }
+    }
+    std::map<std::pair<std::uint32_t, std::uint32_t>, int> edgeCnt;
+    for (const auto& t : proxyTris) {
+        for (int e = 0; e < 3; ++e) {
+            std::uint32_t u = t[e], v = t[(e + 1) % 3];
+            if (u > v) std::swap(u, v);
+            ++edgeCnt[{u, v}];
+        }
+    }
+    int openEdges = 0;
+    for (const auto& kv : edgeCnt) if (kv.second == 1) ++openEdges;
+    // Only genuinely thin 0-thickness open sheets (fences/barriers) need two-sided vertical walls;
+    // closed/volumetric meshes keep single-sided winding so wall-floor seams never snag thin forks/wedges.
+    const bool thinOpenSheet = (openEdges > 0) && !flipInward && (std::fabs(vol6) < 1e-2);
+    if (std::getenv("RA2_DBGARENA"))
+        std::fprintf(stderr, "  colproxy '%s' vol %.1f openE=%d%s%s%s\n", o.name.c_str(), vol6 / 6.0, openEdges,
+                     flipInward ? " [flipped inward]" : "", thinOpenSheet ? " [double-sided walls]" : "",
+                     emitToStaticOnly ? "" : " [dynamic]");
+    const std::uint32_t sBase = (emitToStaticOnly && staticOnlyVerts && staticOnlyIdx)
+                                ? static_cast<std::uint32_t>(staticOnlyVerts->size() / 3) : 0u;
+    if (emitToStaticOnly && staticOnlyVerts && staticOnlyIdx) {
+        for (const Vec3& p : pv) staticOnlyVerts->insert(staticOnlyVerts->end(), {p.x, p.y, p.z});
+    }
+    for (auto& t : proxyTris) {
+        if (flipInward) std::swap(t[1], t[2]);
+        colIdx.insert(colIdx.end(), {base + t[0], base + t[1], base + t[2]});
+        if (emitToStaticOnly && staticOnlyIdx)
+            staticOnlyIdx->insert(staticOnlyIdx->end(), {sBase + t[0], sBase + t[1], sBase + t[2]});
+        if (thinOpenSheet) {
+            const Vec3 &pa = pv[t[0]], &pb = pv[t[1]], &pc = pv[t[2]];
+            const float cx = (pb.y - pa.y) * (pc.z - pa.z) - (pb.z - pa.z) * (pc.y - pa.y);
+            const float cy = (pb.z - pa.z) * (pc.x - pa.x) - (pb.x - pa.x) * (pc.z - pa.z);
+            const float cz = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x);
+            const float lenSq = cx * cx + cy * cy + cz * cz;
+            if (lenSq > 1e-12f && (cy * cy) <= 0.25f * lenSq) {
+                colIdx.insert(colIdx.end(), {base + t[0], base + t[2], base + t[1]});
+                if (emitToStaticOnly && staticOnlyIdx)
+                    staticOnlyIdx->insert(staticOnlyIdx->end(), {sBase + t[0], sBase + t[2], sBase + t[1]});
+            }
+        }
+    }
+}
+
 static void uploadGmfModel(const GmfModel& model, const std::string& modelDir, const std::string& assets,
                            Shader shader, const Mat4& worldTm, std::vector<GpuPart>& gpu,
                            float* minY = nullptr, const PlacedPart* part = nullptr,
@@ -559,7 +783,10 @@ static void uploadGmfModel(const GmfModel& model, const std::string& modelDir, c
                            const std::string& extraMovingBody = {},
                            const std::vector<Mat4>* arenaSpawns = nullptr,
                            const std::string& attachingMesh = {},
-                           const std::string& contactMesh = {}) {
+                           const std::string& contactMesh = {},
+                           std::vector<float>* staticOnlyColVerts = nullptr,
+                           std::vector<std::uint32_t>* staticOnlyColIdx = nullptr,
+                           const std::set<std::string>* dynBodyNamesLower = nullptr) {
     const std::string axleBody = (part && !model.hinges.empty()) ? model.hinges[0].b2
                                : (part && !extraMovingBody.empty()) ? extraMovingBody
                                : (part ? attachingMesh : std::string());
@@ -571,7 +798,7 @@ static void uploadGmfModel(const GmfModel& model, const std::string& modelDir, c
         if (!o.mesh.faces.empty() && debugKind(model, o, ln, !part, contactMesh) == 3) hasProxy = true;
     }
     for (const GmfObject& o : model.objects) {
-        if (o.type != 2 || o.mesh.faces.empty()) continue;
+        if ((o.type != 2 && o.type != 24) || o.mesh.faces.empty()) continue;
         std::string lname = o.name;
         std::transform(lname.begin(), lname.end(), lname.begin(), [](unsigned char c) { return std::tolower(c); });
         const int kind = debugKind(model, o, lname, !part, contactMesh);
@@ -652,106 +879,59 @@ static void uploadGmfModel(const GmfModel& model, const std::string& modelDir, c
         if (kind == 3 && !part) {
             // A rigid body places its collision proxy with the body's own transform.
             for (const GmfBody& b : model.bodies)
-                if (b.geoproxy == o.name) worlds.push_back(b.tm * worldTm);
+                if (ieqName(b.geoproxy, o.name)) worlds.push_back(b.tm * worldTm);
+            if (worlds.empty()) {
+                for (const GmfBodyTm& b : model.allBodies)
+                    if (!b.noCollision && b.geoproxy.empty() && ieqName(b.name, o.name))
+                        worlds.push_back(b.tm * worldTm);
+            }
         }
         if (worlds.empty()) worlds.push_back(part ? part->objectWorld(o) : o.tm * worldTm);
         const Mat4 objWorld0 = worlds[0];
-        if (kind == 3 && !part && colVerts && colIdx) {
-            if (std::getenv("RA2_DBGARENA")) {
-                float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
-                for (const Vec3& v : o.mesh.verts) {
-                    const Vec3 p = transformPt(worlds[0], v);
-                    lo[0] = std::min(lo[0], p.x); lo[1] = std::min(lo[1], p.y); lo[2] = std::min(lo[2], p.z);
-                    hi[0] = std::max(hi[0], p.x); hi[1] = std::max(hi[1], p.y); hi[2] = std::max(hi[2], p.z);
+        if (!part && colVerts && colIdx && kind != 1 && kind != 2) {
+            struct ColInstance {
+                Mat4 tm;
+                bool isDyn = false;
+            };
+            std::vector<ColInstance> colInstances;
+            auto isNameDyn = [&](const std::string& nm) {
+                if (!dynBodyNamesLower || dynBodyNamesLower->empty()) return false;
+                std::string ln = nm;
+                std::transform(ln.begin(), ln.end(), ln.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                return dynBodyNamesLower->count(ln) > 0;
+            };
+            if (kind == 3) {
+                for (const GmfBody& b : model.bodies) {
+                    if (ieqName(b.geoproxy, o.name)) colInstances.push_back({b.tm * worldTm, isNameDyn(b.name) || isNameDyn(o.name)});
                 }
-                std::fprintf(stderr, "  col '%s' instances %zu bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n", o.name.c_str(), worlds.size(), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+                if (colInstances.empty()) {
+                    for (const GmfBodyTm& b : model.allBodies) {
+                        if (!b.noCollision && b.geoproxy.empty() && ieqName(b.name, o.name))
+                            colInstances.push_back({b.tm * worldTm, isNameDyn(b.name) || isNameDyn(o.name)});
+                    }
+                }
+                if (colInstances.empty()) colInstances.push_back({objWorld0, isNameDyn(o.name)});
+            } else if (kind == 0) {
+                // Self-colliding visual mesh (custom / DSL / Starcore arenas where body.geoproxy is empty or <none>).
+                for (const GmfBodyTm& b : model.allBodies) {
+                    if (!b.noCollision && b.geoproxy.empty() && ieqName(b.name, o.name))
+                        colInstances.push_back({b.tm * worldTm, isNameDyn(b.name) || isNameDyn(o.name)});
+                }
             }
-            // Physics-space (the same right-handed space the viewer draws in: z negated) triangle soup.
-            for (const Mat4& w : worlds) {
-                const std::uint32_t base = static_cast<std::uint32_t>(colVerts->size() / 3);
-                std::vector<Vec3> pv;
-                pv.reserve(o.mesh.verts.size());
-                Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
-                for (const Vec3& v : o.mesh.verts) {
-                    Vec3 p = transformPt(w, v);
-                    p.z = -p.z;
-                    pv.push_back(p);
-                    lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
-                    hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-                    colVerts->insert(colVerts->end(), {p.x, p.y, p.z});
-                }
-                const Vec3 ctr{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
-                std::vector<std::array<std::uint32_t, 3>> proxyTris;
-                proxyTris.reserve(o.mesh.faces.size());
-                for (size_t fi = 0; fi < o.mesh.faces.size(); ++fi) {
-                    const auto& f = o.mesh.faces[fi];
-                    std::uint32_t i0 = static_cast<std::uint32_t>(f[0]);
-                    std::uint32_t i1 = static_cast<std::uint32_t>(f[1]);
-                    std::uint32_t i2 = static_cast<std::uint32_t>(f[2]);
-                    const Vec3 &a = pv[i0], &b = pv[i1], &c = pv[i2];
-                    const float cx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
-                    const float cy = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
-                    const float cz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-                    if (cx * cx + cy * cy + cz * cz < 1e-12f) continue;  // degenerate
-                    if (fi < o.mesh.normals.size()) {
-                        const Vec3& fn0 = o.mesh.normals[fi][0];
-                        const Vec3 fn{
-                            fn0.x * w.m[0][0] + fn0.y * w.m[1][0] + fn0.z * w.m[2][0],
-                            fn0.x * w.m[0][1] + fn0.y * w.m[1][1] + fn0.z * w.m[2][1],
-                            -(fn0.x * w.m[0][2] + fn0.y * w.m[1][2] + fn0.z * w.m[2][2]),
-                        };
-                        if (fn.x * fn.x + fn.y * fn.y + fn.z * fn.z > 1e-12f && (cx * fn.x + cy * fn.y + cz * fn.z) < 0.f)
-                            std::swap(i1, i2);
+            if (!colInstances.empty()) {
+                if (std::getenv("RA2_DBGARENA")) {
+                    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+                    for (const Vec3& v : o.mesh.verts) {
+                        const Vec3 p = transformPt(colInstances[0].tm, v);
+                        lo[0] = std::min(lo[0], p.x); lo[1] = std::min(lo[1], p.y); lo[2] = std::min(lo[2], p.z);
+                        hi[0] = std::max(hi[0], p.x); hi[1] = std::max(hi[1], p.y); hi[2] = std::max(hi[2], p.z);
                     }
-                    proxyTris.push_back({i0, i1, i2});
+                    std::fprintf(stderr, "  col '%s' (kind %d) instances %zu bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
+                                 o.name.c_str(), kind, colInstances.size(), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
                 }
-                double vol6 = 0.0;
-                for (const auto& t : proxyTris) {
-                    const Vec3 &pa = pv[t[0]], &pb = pv[t[1]], &pc = pv[t[2]];
-                    const double ax = pa.x - ctr.x, ay = pa.y - ctr.y, az = pa.z - ctr.z;
-                    const double bx = pb.x - ctr.x, by = pb.y - ctr.y, bz = pb.z - ctr.z;
-                    const double cx = pc.x - ctr.x, cy = pc.y - ctr.y, cz = pc.z - ctr.z;
-                    vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
-                }
-                // Outward-wound enclosing room shells have vol > 0 and contain every bot spawn; flip inward.
-                bool flipInward = arenaSpawns && !arenaSpawns->empty() && vol6 > 0.0;
-                if (flipInward) {
-                    for (const Mat4& sp : *arenaSpawns) {
-                        const float sx = sp.m[3][0], sy = sp.m[3][1], sz = -sp.m[3][2];
-                        if (sx < lo.x || sx > hi.x || sy < lo.y || sy > hi.y || sz < lo.z || sz > hi.z) {
-                            flipInward = false;
-                            break;
-                        }
-                    }
-                }
-                std::map<std::pair<std::uint32_t, std::uint32_t>, int> edgeCnt;
-                for (const auto& t : proxyTris) {
-                    for (int e = 0; e < 3; ++e) {
-                        std::uint32_t u = t[e], v = t[(e + 1) % 3];
-                        if (u > v) std::swap(u, v);
-                        ++edgeCnt[{u, v}];
-                    }
-                }
-                int openEdges = 0;
-                for (const auto& kv : edgeCnt) if (kv.second == 1) ++openEdges;
-                // Only genuinely thin 0-thickness open sheets (fences/barriers) need two-sided vertical walls;
-                // closed/volumetric meshes keep single-sided winding so wall-floor seams never snag thin forks/wedges.
-                const bool thinOpenSheet = (openEdges > 0) && !flipInward && (std::fabs(vol6) < 1e-2);
-                if (std::getenv("RA2_DBGARENA"))
-                    std::fprintf(stderr, "  colproxy '%s' vol %.1f openE=%d%s%s\n", o.name.c_str(), vol6 / 6.0, openEdges,
-                                 flipInward ? " [flipped inward]" : "", thinOpenSheet ? " [double-sided walls]" : "");
-                for (auto& t : proxyTris) {
-                    if (flipInward) std::swap(t[1], t[2]);
-                    colIdx->insert(colIdx->end(), {base + t[0], base + t[1], base + t[2]});
-                    if (thinOpenSheet) {
-                        const Vec3 &pa = pv[t[0]], &pb = pv[t[1]], &pc = pv[t[2]];
-                        const float cx = (pb.y - pa.y) * (pc.z - pa.z) - (pb.z - pa.z) * (pc.y - pa.y);
-                        const float cy = (pb.z - pa.z) * (pc.x - pa.x) - (pb.x - pa.x) * (pc.z - pa.z);
-                        const float cz = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x);
-                        const float lenSq = cx * cx + cy * cy + cz * cz;
-                        if (lenSq > 1e-12f && (cy * cy) <= 0.25f * lenSq)
-                            colIdx->insert(colIdx->end(), {base + t[0], base + t[2], base + t[1]});
-                    }
+                for (const ColInstance& ci : colInstances) {
+                    appendArenaColMesh(o, ci.tm, arenaSpawns, *colVerts, *colIdx,
+                                       staticOnlyColVerts, staticOnlyColIdx, !ci.isDyn);
                 }
             }
         }
@@ -939,6 +1119,29 @@ struct ArenaScene {
         float dNear = 2.f, dFar = 30.f;
         float fovNearDeg = 60.f, fovFarDeg = 30.f;
     };
+    struct ArenaDynBodyDef {
+        std::string name;
+        std::string dispproxy;
+        Mat4 gmfTm{};
+        ra2::sim::V3 origin0{};
+        float mass = 400.f;
+        float friction = 0.4f;
+        float restitution = 0.3f;
+        bool noCollision = false;
+        bool inactive = false;
+        bool allowSleeping = false;
+        bool hasPivot = false;
+        ra2::sim::V3 worldPivot{};
+        float dashpotStiffness = 0.f;
+        float dashpotDampingRatio = 0.45f;
+        std::vector<ra2::sim::PhysicsWorld::HullPart> hulls;
+    };
+    struct ArenaStaticSubBodyDef {
+        std::string name;
+        std::vector<float> verts;
+        std::vector<std::uint32_t> idx;
+    };
+    std::string sourcePath;
     std::vector<GpuPart> gpu;
     std::vector<Mat4> startPoints;
     std::vector<float> startFloorY;
@@ -948,6 +1151,13 @@ struct ArenaScene {
     std::vector<bool> stockStartHasFloor;
     std::vector<float> colVerts;           // collision proxies as a triangle soup, in draw space
     std::vector<std::uint32_t> colIdx;
+    size_t finiteColVertCount = 0;         // prefix of colVerts excluding synthetic +-200m infinite plane quads
+    std::vector<float> staticOnlyColVerts; // static arena subset excluding dynamic arena platforms (e.g. FlexTop)
+    std::vector<std::uint32_t> staticOnlyColIdx;
+    std::vector<ArenaDynBodyDef> dynBodies;
+    std::vector<ArenaStaticSubBodyDef> staticSubBodies;
+    std::vector<GmfHinge> hinges;
+    std::vector<GmfDisabledPair> disabledPairs;
     std::vector<CamTri> camTris;           // opaque visual arena triangles for spring-arm camera raycasting
     std::vector<CamMesh> camMeshes;
     std::vector<ArenaZoneDef> zones;
@@ -957,10 +1167,13 @@ struct ArenaScene {
     float floorY = 0.f;
     bool hasFloorY = false;
     bool hasExplicitDeathY = false;
+    bool hasExplicitCamBlockers = false;
+    bool isEnclosedArena = false;
     std::vector<int> opaqueOrder;
 };
 
-static float raycastCamMeshes(const ArenaScene& arena, Vector3 origin, Vector3 dir, float maxDist) {
+static float raycastCamMeshes(const ArenaScene& arena, Vector3 origin, Vector3 dir, float maxDist,
+                              bool ignoreFlatSteps = false) {
     float best = maxDist;
     for (const CamMesh& cm : arena.camMeshes) {
         float tmin = 0.f, tmax = best;
@@ -984,10 +1197,17 @@ static float raycastCamMeshes(const ArenaScene& arena, Vector3 origin, Vector3 d
             const float hy = dir.z * e2x - dir.x * e2z;
             const float hz = dir.x * e2y - dir.y * e2x;
             const float det = e1x * hx + e1y * hy + e1z * hz;
-            if (!tri.twoSided) {
+            if (!tri.twoSided || ignoreFlatSteps) {
                 if (det < 1e-7f) continue;  // ignore back faces (matches RL_CULL_FACE_BACK)
             } else {
                 if (std::abs(det) < 1e-7f) continue;
+            }
+            if (ignoreFlatSteps) {
+                const float nx = e1y * e2z - e1z * e2y;
+                const float ny = e1z * e2x - e1x * e2z;
+                const float nz = e1x * e2y - e1y * e2x;
+                const float nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (nLen > 1e-6f && std::abs(ny) / nLen > 0.65f) continue;
             }
             const float invDet = 1.f / det;
             const float sx = origin.x - tri.a.x, sy = origin.y - tri.a.y, sz = origin.z - tri.a.z;
@@ -1093,13 +1313,23 @@ static bool loadArenaScene(const std::string& arenaPath, const std::string& asse
     out.stockStartHasFloor.clear();
     out.colVerts.clear();
     out.colIdx.clear();
+    out.finiteColVertCount = 0;
+    out.staticOnlyColVerts.clear();
+    out.staticOnlyColIdx.clear();
+    out.dynBodies.clear();
+    out.staticSubBodies.clear();
+    out.hinges.clear();
+    out.disabledPairs.clear();
     out.camTris.clear();
     out.camMeshes.clear();
     out.zones.clear();
     out.staticCams.clear();
     out.watchCams.clear();
+    out.hasExplicitCamBlockers = false;
+    out.isEnclosedArena = false;
     out.opaqueOrder.clear();
     out.hasExplicitDeathY = false;
+    out.sourcePath = arenaPath;
     if (arenaPath.empty() || arenaPath == "none") return true;
     GmfModel model;
     try {
@@ -1108,8 +1338,10 @@ static bool loadArenaScene(const std::string& arenaPath, const std::string& asse
         std::fprintf(stderr, "failed to load arena %s: %s\n", arenaPath.c_str(), e.what());
         return false;
     }
+    out.hinges = model.hinges;
+    out.disabledPairs = model.disabledPairs;
     for (const GmfObject& o : model.objects) {
-        if (o.type == 21 && o.attachType == "startpoint") {
+        if (o.type == 21 && ieqName(o.attachType, "startpoint")) {
             out.startPoints.push_back(o.tm);
             out.stockStartPoints.push_back(o.tm);
             float fy = o.tm.m[3][1];
@@ -1120,9 +1352,239 @@ static bool loadArenaScene(const std::string& arenaPath, const std::string& asse
             out.stockStartHasFloor.push_back(hasFloor);
         }
     }
+    auto lowArenaStr = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    std::set<std::string> dynBodyNamesLower;
+    for (const GmfBodyTm& b : model.allBodies) {
+        if (b.isInfinitePlane) continue;
+        bool hasDynConstraint = false;
+        for (const GmfPointConstraint& pc : model.pointConstraints) {
+            if (ieqName(pc.b1, b.name) || ieqName(pc.b2, b.name)) { hasDynConstraint = true; break; }
+        }
+        if (!hasDynConstraint) {
+            for (const GmfDashpot& dp : model.dashpots) {
+                if (ieqName(dp.b1, b.name) || ieqName(dp.b2, b.name)) { hasDynConstraint = true; break; }
+            }
+        }
+        bool isHingeChild = false;
+        bool isHingeParent = false;
+        for (const GmfHinge& hg : model.hinges) {
+            if (ieqName(hg.b2, b.name)) {
+                // Reversed GMF hinges (e.g. parkinglot.gmf trapdoor1 -> main_collision) put the dynamic body in b1
+                // and the static arena shell in b2. Keep b2 static when b1 is dynamic.
+                bool b1IsDyn = false;
+                for (const GmfBodyTm& ob : model.allBodies) {
+                    if (ieqName(ob.name, hg.b1) && ob.mass > 0.f) { b1IsDyn = true; break; }
+                }
+                if (b.mass > 0.f || !b1IsDyn) isHingeChild = true;
+                else isHingeParent = true;
+            }
+            if (ieqName(hg.b1, b.name)) isHingeParent = true;
+        }
+        const bool isMovable = (b.mass > 0.f) || b.inactive || hasDynConstraint || isHingeChild;
+        const bool wantDyn = isMovable && (!b.noCollision || hasDynConstraint || isHingeChild || (isHingeParent && b.mass > 0.f));
+        if (!wantDyn) continue;
+
+        const GmfObject* colObj = nullptr;
+        if (!b.geoproxy.empty()) {
+            for (const GmfObject& o : model.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieqName(o.name, b.geoproxy)) {
+                    colObj = &o;
+                    break;
+                }
+            }
+        }
+        if (!colObj) {
+            for (const GmfObject& o : model.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieqName(o.name, b.name)) {
+                    colObj = &o;
+                    break;
+                }
+            }
+        }
+
+        ArenaScene::ArenaDynBodyDef def;
+        def.name = b.name;
+        def.dispproxy = b.dispproxy;
+        def.gmfTm = b.tm;
+        def.origin0 = {b.tm.m[3][0], b.tm.m[3][1], -b.tm.m[3][2]};
+        def.mass = b.mass > 0.f ? b.mass : 50.f;
+        def.friction = b.friction > 0.f ? b.friction : 0.4f;
+        def.restitution = std::clamp(b.elasticity, 0.f, 0.9f);
+        def.noCollision = b.noCollision;
+        def.inactive = b.inactive;
+        def.allowSleeping = b.inactive;
+        if (colObj) {
+            const bool hollowShell = (b.shapeType == 5);
+            def.hulls = ra2::sim::buildDynamicArenaHulls(*colObj, b.tm, def.origin0, def.friction, hollowShell);
+        }
+        if (def.hulls.empty() && (b.noCollision || isHingeChild || isHingeParent)) {
+            // Invisible intermediate hinge hub (e.g. Battlebox spinner/arm anchor) needs a minimal inertial hull.
+            ra2::sim::PhysicsWorld::HullPart hp;
+            hp.mass = def.mass;
+            hp.friction = def.friction;
+            const float r = 0.08f;
+            hp.xyz = {-r,-r,-r, r,-r,-r, r,r,-r, -r,r,-r, -r,-r,r, r,-r,r, r,r,r, -r,r,r};
+            def.hulls.push_back(std::move(hp));
+            def.noCollision = true;
+        }
+        if (def.hulls.empty()) continue;
+
+        for (const GmfPointConstraint& pc : model.pointConstraints) {
+            if (ieqName(pc.b1, b.name) || ieqName(pc.b2, b.name)) {
+                const Vec3 localP = ieqName(pc.b2, b.name) ? pc.pivot2 : pc.pivot1;
+                const Vec3 wRa2 = transformPt(b.tm, localP);
+                def.worldPivot = {wRa2.x, wRa2.y, -wRa2.z};
+                def.hasPivot = true;
+                break;
+            }
+        }
+        float strengthSum = 0.f;
+        float dampingSum = 0.f;
+        for (const GmfDashpot& dp : model.dashpots) {
+            if (ieqName(dp.b1, b.name) || ieqName(dp.b2, b.name)) {
+                strengthSum += std::max(0.f, dp.strength);
+                dampingSum += std::max(0.f, dp.damping);
+            }
+        }
+        if (strengthSum > 0.f) {
+            // Tuned at 1.4x stock stiffness (strength * 280) as a playable midpoint between stock (200) and too-tight (400).
+            def.dashpotStiffness = strengthSum * 280.0f;
+            def.dashpotDampingRatio = std::clamp(dampingSum * 1.2f, 0.18f, 0.45f);
+        }
+        dynBodyNamesLower.insert(lowArenaStr(b.name));
+        out.dynBodies.push_back(std::move(def));
+    }
+
+    // Separate named non-shell static colliders (e.g. compressor Spike1_Zone..4) so SetSubMaterial[Sound]
+    // attaches per-body hazard damage & sound without turning the entire arena floor into spikes.
+    for (const GmfBodyTm& b : model.allBodies) {
+        if (b.isInfinitePlane || b.noCollision) continue;
+        const std::string sl = lowArenaStr(b.name);
+        if (dynBodyNamesLower.count(sl) > 0) continue;
+        if (sl == "main_collision" || sl == "collision box" || sl == "floor_collision") continue;
+        const GmfObject* colObj = nullptr;
+        if (!b.geoproxy.empty()) {
+            for (const GmfObject& o : model.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieqName(o.name, b.geoproxy)) {
+                    colObj = &o;
+                    break;
+                }
+            }
+        }
+        if (!colObj) {
+            for (const GmfObject& o : model.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieqName(o.name, b.name)) {
+                    colObj = &o;
+                    break;
+                }
+            }
+        }
+        if (!colObj) continue;
+        ArenaScene::ArenaStaticSubBodyDef sb;
+        sb.name = b.name;
+        appendArenaColMesh(*colObj, b.tm, &out.startPoints, sb.verts, sb.idx, nullptr, nullptr, false);
+        if (!sb.idx.empty()) {
+            dynBodyNamesLower.insert(sl);
+            out.staticSubBodies.push_back(std::move(sb));
+        }
+    }
+
     const std::string modelDir = fs::path(arenaPath).parent_path().string();
     uploadGmfModel(model, modelDir, assets, shader, Mat4{}, out.gpu, nullptr, nullptr, &out.colVerts, &out.colIdx,
-                   nullptr, false, &out.camTris, &out.camMeshes, {}, &out.startPoints);
+                   nullptr, false, &out.camTris, &out.camMeshes, {}, &out.startPoints, {}, {},
+                   &out.staticOnlyColVerts, &out.staticOnlyColIdx, &dynBodyNamesLower);
+    out.finiteColVertCount = out.colVerts.size();
+
+    // Infinite ground / ceiling planes (Plane01 in infinity/flextop, Plane06 in clawtop, topplane_collision in octagon).
+    float maxSpawnY = -1e9f;
+    for (const Mat4& sp : out.startPoints) maxSpawnY = std::max(maxSpawnY, sp.m[3][1]);
+    for (const GmfBodyTm& b : model.allBodies) {
+        if (b.noCollision || !b.isInfinitePlane || !b.geoproxy.empty()) continue;
+        bool hasMesh = false;
+        for (const GmfObject& o : model.objects) {
+            if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieqName(o.name, b.name)) {
+                hasMesh = true;
+                break;
+            }
+        }
+        if (hasMesh) continue;
+        const float px = b.tm.m[3][0], py = b.tm.m[3][1], pz = -b.tm.m[3][2];
+        const bool isCeiling = !out.startPoints.empty() && py > maxSpawnY + 2.0f;
+        const float H = 200.f;
+        const std::array<float, 12> qv = {
+            px - H, py, pz - H,
+            px + H, py, pz - H,
+            px + H, py, pz + H,
+            px - H, py, pz + H
+        };
+        auto emitQuad = [&](std::vector<float>& cv, std::vector<std::uint32_t>& ci) {
+            const std::uint32_t base = static_cast<std::uint32_t>(cv.size() / 3);
+            cv.insert(cv.end(), qv.begin(), qv.end());
+            if (!isCeiling) {
+                ci.insert(ci.end(), {base + 0, base + 3, base + 2, base + 0, base + 2, base + 1});
+            } else {
+                ci.insert(ci.end(), {base + 0, base + 2, base + 3, base + 0, base + 1, base + 2});
+            }
+        };
+        emitQuad(out.colVerts, out.colIdx);
+        emitQuad(out.staticOnlyColVerts, out.staticOnlyColIdx);
+        if (!isCeiling) {
+            for (size_t i = 0; i < out.startPoints.size(); ++i) {
+                if (py <= out.startPoints[i].m[3][1] + 0.5f && (!out.startHasFloor[i] || py > out.startFloorY[i])) {
+                    out.startFloorY[i] = py;
+                    out.startHasFloor[i] = true;
+                    out.stockStartFloorY[i] = py;
+                    out.stockStartHasFloor[i] = true;
+                }
+            }
+        }
+    }
+
+    // Zero-collider fallback: custom arenas with neither collision proxies nor colliding rigid bodies use visual geometry.
+    if (out.colIdx.empty()) {
+        for (const GmfObject& o : model.objects) {
+            if ((o.type != 2 && o.type != 24) || o.mesh.faces.empty()) continue;
+            if (debugKind(model, o, lowArenaStr(o.name), true) != 0) continue;
+            appendArenaColMesh(o, o.tm, &out.startPoints, out.colVerts, out.colIdx,
+                               &out.staticOnlyColVerts, &out.staticOnlyColIdx, true);
+        }
+        out.finiteColVertCount = out.colVerts.size();
+    }
+
+    // Tag arena visual & debug meshes that belong to dynamic arena rigid bodies (e.g. FlexTop floor_display children).
+    if (!out.dynBodies.empty()) {
+        auto isUnderObject = [&](const std::string& objName, const std::string& targetName) -> bool {
+            if (ieqName(objName, targetName)) return true;
+            const GmfObject* cur = nullptr;
+            for (const GmfObject& o : model.objects) {
+                if (ieqName(o.name, objName)) { cur = &o; break; }
+            }
+            for (int depth = 0; cur && depth < 16; ++depth) {
+                if (ieqName(cur->name, targetName)) return true;
+                if (cur->parent.empty()) break;
+                const GmfObject* next = nullptr;
+                for (const GmfObject& p : model.objects) {
+                    if (ieqName(p.name, cur->parent)) { next = &p; break; }
+                }
+                cur = next;
+            }
+            return false;
+        };
+        for (GpuPart& g : out.gpu) {
+            for (size_t di = 0; di < out.dynBodies.size(); ++di) {
+                const auto& d = out.dynBodies[di];
+                if (ieqName(g.name, d.name) ||
+                    (!d.dispproxy.empty() && isUnderObject(g.name, d.dispproxy)) ||
+                    isUnderObject(g.name, d.name)) {
+                    g.arenaDynBodyIdx = static_cast<int>(di);
+                    break;
+                }
+            }
+        }
+    }
     if (std::getenv("RA2_DBGARENA")) {
         float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
         for (size_t i = 0; i + 2 < out.colVerts.size(); i += 3)
@@ -1387,6 +1849,20 @@ static bool loadArenaScene(const std::string& arenaPath, const std::string& asse
         }
         out.zones.push_back(std::move(zd));
     }
+    out.hasExplicitCamBlockers = (clearedBlockers || !blockerNames.empty());
+    out.isEnclosedArena = false;
+    if (!out.camMeshes.empty() && !out.startPoints.empty()) {
+        float sx = 0.f, sy = 0.f, sz = 0.f;
+        for (const Mat4& sp : out.startPoints) {
+            sx += sp.m[3][0];
+            sy += sp.m[3][1];
+            sz += -sp.m[3][2];
+        }
+        const float invN = 1.f / static_cast<float>(out.startPoints.size());
+        const Vector3 probeOrg{sx * invN, sy * invN + 0.5f, sz * invN};
+        const float upHit = raycastCamMeshes(out, probeOrg, {0.f, 1.f, 0.f}, 30.f, false);
+        out.isEnclosedArena = (upHit < 29.5f);
+    }
     out.opaqueOrder.clear();
     for (int i = 0; i < static_cast<int>(out.gpu.size()); ++i) {
         if (!out.gpu[i].translucent && out.gpu[i].kind == 0) out.opaqueOrder.push_back(i);
@@ -1469,7 +1945,10 @@ static bool loadBotScene(const std::string& botPath, const ComponentCatalog& cat
             }
             chassisHeight = comp.height > 0 ? comp.height : chassisHeight;
             if (shader.id == 0) continue;
-            Mesh m = newMesh(static_cast<int>(bm.indices.size() / 3));
+            const int rawTriCount = static_cast<int>(bm.indices.size() / 3);
+            std::vector<float> rawVerts(static_cast<size_t>(rawTriCount) * 9u);
+            std::vector<float> rawNorms(static_cast<size_t>(rawTriCount) * 9u);
+            std::vector<float> rawUvs(static_cast<size_t>(rawTriCount) * 6u);
             for (size_t tri = 0; tri + 2 < bm.indices.size(); tri += 3) {
                 int idx[3] = {bm.indices[tri], bm.indices[tri + 1], bm.indices[tri + 2]};
                 const Vec3 &p0 = bm.points[idx[0]], &p1 = bm.points[idx[1]], &p2 = bm.points[idx[2]];
@@ -1482,11 +1961,17 @@ static bool loadBotScene(const std::string& botPath, const ComponentCatalog& cat
                 for (int c = 0; c < 3; ++c) {
                     const size_t k = tri + c;
                     const int v = idx[c];
-                    m.vertices[k * 3] = bm.points[v].x; m.vertices[k * 3 + 1] = bm.points[v].y; m.vertices[k * 3 + 2] = bm.points[v].z;
-                    m.normals[k * 3] = bm.normals[v].x; m.normals[k * 3 + 1] = bm.normals[v].y; m.normals[k * 3 + 2] = bm.normals[v].z;
-                    m.texcoords[k * 2] = bm.uvs[v * 2]; m.texcoords[k * 2 + 1] = bm.uvs[v * 2 + 1];
+                    rawVerts[k * 3] = bm.points[v].x; rawVerts[k * 3 + 1] = bm.points[v].y; rawVerts[k * 3 + 2] = bm.points[v].z;
+                    rawNorms[k * 3] = bm.normals[v].x; rawNorms[k * 3 + 1] = bm.normals[v].y; rawNorms[k * 3 + 2] = bm.normals[v].z;
+                    rawUvs[k * 2] = bm.uvs[v * 2]; rawUvs[k * 2 + 1] = bm.uvs[v * 2 + 1];
                 }
             }
+            std::vector<float> subVerts, subNorms, subUvs;
+            ra2fx::subdivideChassisForDeform(rawVerts, rawNorms, rawUvs, subVerts, subNorms, subUvs);
+            Mesh m = newMesh(static_cast<int>(subVerts.size() / 9));
+            std::copy(subVerts.begin(), subVerts.end(), m.vertices);
+            std::copy(subNorms.begin(), subNorms.end(), m.normals);
+            std::copy(subUvs.begin(), subUvs.end(), m.texcoords);
             UploadMesh(&m, true);
             GpuPart g;
             g.model = LoadModelFromMesh(m);
@@ -1504,8 +1989,9 @@ static bool loadBotScene(const std::string& botPath, const ComponentCatalog& cat
                 outChassisDeform->initFromTriangles(dm.vertices, dm.normals, dm.vertexCount, comp.armorStrength);
             }
             if (outChassisDecals && !comp.chassisTga.empty() && g.tex.id != 0) {
-                const Mesh& dm = g.model.meshes[0];
-                outChassisDecals->initFromMesh(dm.vertices, dm.texcoords, dm.vertexCount, g.tex.width, g.tex.height);
+                // Keep decal island construction on unsubdivided raw triangles (identical UV layout, avoids O(n^2) cost).
+                outChassisDecals->initFromMesh(rawVerts.data(), rawUvs.data(),
+                                               static_cast<int>(rawVerts.size() / 3), g.tex.width, g.tex.height);
             }
             gpu.push_back(g);
             partLocalWorlds.push_back(Mat4{});
@@ -1608,7 +2094,8 @@ static bool loadBotScene(const std::string& botPath, const ComponentCatalog& cat
                 a.axis = {ax.x, ax.y, ax.z};
                 a.speed = isCasterWheel ? 0.f : st->speed;
                 a.gain = isCasterWheel ? 0.f : st->gain;
-                a.freewheel = isCasterWheel || st->base == "SpinMotor";
+                a.isServo = (!isCasterWheel && st && st->base == "ServoMotor");
+                a.freewheel = isCasterWheel || (st && (st->base == "SpinMotor" || st->base == "AxleMount"));
                 a.isBurst = isBurstMotor;
                 // RA2 model space uses rotationAxisAngle(h.axis, +burstEnd) around the hinge axis;
                 // negating Z (improper reflection, det = -1) flips rotation sign in Jolt space -> -comp.burstEnd.
@@ -1859,6 +2346,8 @@ struct Slot {
     std::string path;
     std::string displayName;
     int displayCls = -1;
+    int displayTier7 = -1;
+    float displayMassKg = 0.f;
     int team = 0;
     bool isAi = true;
     int spawn = 0;
@@ -1948,7 +2437,7 @@ static int uiPickList(Rectangle r, const char* title, const std::vector<BotEntry
 
 // Bot picker grouped by team: logo, team name and catchphrase headers, then one row per robot.
 static int uiBotList(Rectangle r, const char* title, const std::vector<BotEntry>& items, float& scroll, const std::string& current,
-                     const std::string& assets, int anchorClass) {
+                     const std::string& assets, int anchorClass, bool useWeight7 = true) {
     const Vector2 mouse = GetMousePosition();
     DrawRectangleRec(r, Color{18, 22, 28, 240});
     DrawRectangleLinesEx(r, 1.f, Color{90, 105, 130, 255});
@@ -1983,11 +2472,16 @@ static int uiBotList(Rectangle r, const char* title, const std::vector<BotEntry>
             const bool mismatch = anchorClass >= 0 && e.cls != anchorClass;
             if (hov) DrawRectangleRec(row, Color{55, 75, 110, 220});
             else if (samePath(e.path, current)) DrawRectangleRec(row, Color{40, 58, 82, 180});
-            const char* cn = className(e.cls);
+            const int key = entryClassKey(e, useWeight7);
+            const char* cn = useWeight7
+                ? (e.massKg > 0.f ? TextFormat("%s (%.0fkg)", weightTier7Short(e.tier7), e.massKg) : weightTier7Name(e.tier7))
+                : className(e.cls);
+            const Color cc = useWeight7 ? tier7Color(e.tier7) : classColor(e.cls);
             const int cw = MeasureText(cn, 14);
             drawTextOutlined(fitText(e.name.empty() ? e.label : e.name, static_cast<int>(row.width) - cw - 28, 17).c_str(),
                              static_cast<int>(row.x) + 8, static_cast<int>(row.y) + 5, 17, mismatch ? GRAY : WHITE);
-            drawTextOutlined(cn, static_cast<int>(row.x + row.width) - cw - 8, static_cast<int>(row.y) + 7, 14, classColor(e.cls));
+            drawTextOutlined(cn, static_cast<int>(row.x + row.width) - cw - 8, static_cast<int>(row.y) + 7, 14, cc);
+            (void)key;
             if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) clicked = static_cast<int>(i);
         }
         y += rowH;
@@ -2039,10 +2533,10 @@ static Texture2D uiTex(const fs::path& exeDir, const std::string& assets, const 
     return p.empty() ? Texture2D{} : loadTex(p).tex;
 }
 
-static std::vector<BotEntry> filteredBots(const std::vector<BotEntry>& src, int weightFilter) {
+static std::vector<BotEntry> filteredBots(const std::vector<BotEntry>& src, int weightFilter, bool useWeight7 = true) {
     if (weightFilter < 0) return src;
     std::vector<BotEntry> out;
-    for (const BotEntry& b : src) if (b.cls == weightFilter) out.push_back(b);
+    for (const BotEntry& b : src) if (entryClassKey(b, useWeight7) == weightFilter) out.push_back(b);
     return out;
 }
 
@@ -2337,22 +2831,69 @@ static void saveInstalls(const fs::path& exeDir, const std::vector<Install>& all
         if (std::find(autoFound.begin(), autoFound.end(), i.path) == autoFound.end()) out << i.path << "\n";
 }
 
-// Teams = highest TeamN folder under Teams (0-based, so N+1); components = sub-folders of Components.
+// Teams = AI/Teams.txt entry count (falling back to unique AI/TeamN or Teams/TeamN folders).
+// Components = unique .txt definitions across Components.cfz and loose Components/**/*.txt (falling back to subfolders).
 static Install describeInstall(const fs::path& root) {
     Install in;
     in.path = root.string();
     std::error_code ec;
-    int maxTeam = -1;
-    for (const auto& e : fs::directory_iterator(root / "Teams", ec)) {
-        if (!e.is_directory(ec)) continue;
-        std::string n = e.path().filename().string();
-        if (n.size() > 4 && (n.compare(0, 4, "Team") == 0 || n.compare(0, 4, "team") == 0) &&
-            std::all_of(n.begin() + 4, n.end(), [](unsigned char c) { return std::isdigit(c); }))
-            maxTeam = std::max(maxTeam, std::atoi(n.c_str() + 4));
+
+    // 1. Teams
+    AiData tmpAi;
+    const fs::path aiTeamsTxt = root / "AI" / "Teams.txt";
+    if (fs::exists(aiTeamsTxt, ec) && tmpAi.loadTeamsTxt(aiTeamsTxt.string()) && !tmpAi.teams().empty()) {
+        in.teams = static_cast<int>(tmpAi.teams().size());
+    } else {
+        auto countTeamDirs = [&](const fs::path& dir) {
+            std::set<int> ids;
+            for (const auto& e : fs::directory_iterator(dir, ec)) {
+                if (!e.is_directory(ec)) continue;
+                std::string n = e.path().filename().string();
+                if (n.size() > 4 && (n.compare(0, 4, "Team") == 0 || n.compare(0, 4, "team") == 0) &&
+                    std::all_of(n.begin() + 4, n.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                    ids.insert(std::atoi(n.c_str() + 4));
+                }
+            }
+            return static_cast<int>(ids.size());
+        };
+        in.teams = countTeamDirs(root / "AI");
+        if (in.teams == 0) in.teams = countTeamDirs(root / "Teams");
     }
-    in.teams = maxTeam + 1;
-    for (const auto& e : fs::directory_iterator(root / "Components", ec))
-        if (e.is_directory(ec)) ++in.components;
+
+    // 2. Components (unique normalized .txt paths across Components.cfz and loose Components/**/*.txt)
+    std::set<std::string> compKeys;
+    auto addCompKey = [&](std::string k) {
+        for (char& c : k) {
+            if (c == '/') c = '\\';
+            else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (k.size() >= 4 && k.compare(k.size() - 4, 4, ".txt") == 0) compKeys.insert(std::move(k));
+    };
+    const fs::path cfzPath = root / "Components.cfz";
+    if (fs::exists(cfzPath, ec)) {
+        try {
+            for (const CfzEntry& ce : loadCfzFile(cfzPath.string())) addCompKey(ce.name);
+        } catch (...) {
+        }
+    }
+    const fs::path compDir = root / "Components";
+    if (fs::exists(compDir, ec)) {
+        for (const auto& e : fs::recursive_directory_iterator(compDir, fs::directory_options::skip_permission_denied, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            const std::string rel = fs::relative(e.path(), compDir, ec).generic_string();
+            if (!ec) addCompKey(rel);
+        }
+    }
+    if (!compKeys.empty()) {
+        in.components = static_cast<int>(compKeys.size());
+    } else if (fs::exists(compDir, ec)) {
+        for (const auto& e : fs::directory_iterator(compDir, ec)) {
+            if (!e.is_directory(ec)) continue;
+            std::string fn = e.path().filename().string();
+            std::transform(fn.begin(), fn.end(), fn.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (fn != "styles") ++in.components;
+        }
+    }
     return in;
 }
 
@@ -2567,43 +3108,43 @@ int main(int argc, char** argv) {
     setCrashFile(assets.c_str());
     if (data.empty()) data = findDataDir(exeDir);
     if (assets.empty() || !looksLikeGameRoot(assets)) {
-        showFatal("Couldn't find the Robot Arena 2 folder.",
-                  "Put this program inside your Robot Arena 2 folder (or a sub-folder of it), or run it with --assets \"<folder>\".");
+        const char* msg1 = "Couldn't find the Robot Arena 2 folder.";
+        const char* msg2 = "Put this program inside your Robot Arena 2 folder (or a sub-folder of it), or run it with --assets \"<folder>\".";
+        if (headless) std::fprintf(stderr, "%s\n%s\n", msg1, msg2);
+        else showFatal(msg1, msg2);
         return 1;
     }
     if (data.empty()) {
-        showFatal("Couldn't find the ra2_simtest_data folder.", "Keep the ra2_simtest_data folder next to ra2_simtest.exe.");
+        const char* msg1 = "Couldn't find the ra2_simtest_data folder.";
+        const char* msg2 = "Keep the ra2_simtest_data folder next to ra2_simtest.exe.";
+        if (headless) std::fprintf(stderr, "%s\n%s\n", msg1, msg2);
+        else showFatal(msg1, msg2);
         return 1;
     }
 
-    ComponentCatalog catalog;
-    setCrashStage("catalog.loadTsv");
-    setCrashFile((data + "/component_models.tsv").c_str());
-    catalog.loadTsv(data + "/component_models.tsv");
-    setCrashStage("catalog.loadStatsTsv");
-    setCrashFile((data + "/component_stats.tsv").c_str());
-    catalog.loadStatsTsv(data + "/component_stats.tsv");
-    setCrashStage("catalog.loadCfz");
-    setCrashFile((assets + "/Components.cfz").c_str());
-    catalog.loadCfz(assets + "/Components.cfz");
-    setCrashStage("catalog.loadStatsDir");
-    setCrashFile((assets + "/Components").c_str());
-    catalog.loadStatsDir(assets + "/Components");
-    try {
-        if (!gAi.loadTeamsTxt(assets + "/AI/Teams.txt"))
-            gAi.loadTeams(data + "/teams.tsv");
-        gAi.loadBindings(data + "/bot_bindings.tsv");
-        gAi.loadBindingsPy(assets + "/AI/Bindings.py");
-        gAi.loadAiScripts(assets + "/AI");
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "warning: %s\n", e.what());
+    const bool direct = (explicitBot || !shot.empty() || headless || benchSecs > 0.f) && !menuShot;
+    const std::string cfgPath = (exeDir / "openra2.cfg").string();
+    ra2::RA2Config ra2Cfg = ra2::loadRA2ConfigFile(cfgPath);
+    if (!headless) {
+        std::error_code cfgEc;
+        if (!fs::exists(cfgPath, cfgEc)) ra2::saveRA2ConfigFile(cfgPath, ra2Cfg);
     }
+    auto applyScreenMode = [&](bool borderless) {
+        if (headless) return;
+        if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) != borderless) {
+            ToggleBorderlessWindowed();
+        }
+    };
+
     Shader shader{};
     int envLoc = -1, lmLoc = -1, vcLoc = -1, alphaCutLoc = -1;
+    Texture2D texSplash{};
+    bool splashActive = !headless;
     if (!headless) {
         SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
         InitWindow(1280, 720, "RA2 simtest (physics)");
         SetTargetFPS(1000);
+        applyScreenMode(ra2Cfg.borderless);
         shader = LoadShaderFromMemory(kVs, kFs);
         shader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(shader, "matModel");
         shader.locs[SHADER_LOC_MATRIX_VIEW] = GetShaderLocation(shader, "matView");
@@ -2615,10 +3156,103 @@ int main(int argc, char** argv) {
         vcLoc = GetShaderLocation(shader, "useVertexColor");
         alphaCutLoc = GetShaderLocation(shader, "alphaCutoff");
         SetExitKey(KEY_NULL);
+        texSplash = uiTex(exeDir, assets, "splash.bmp");
+        if (!texSplash.id) {
+            std::error_code spEc;
+            const fs::path rootSplash = fs::path(assets) / "splash.bmp";
+            if (fs::exists(rootSplash, spEc)) texSplash = loadTex(rootSplash.string()).tex;
+        }
+        if (texSplash.id) {
+            SetTextureFilter(texSplash, TEXTURE_FILTER_BILINEAR);
+            SetTextureWrap(texSplash, TEXTURE_WRAP_CLAMP);
+        }
     }
+
     ra2::audio::AudioEngine audio;
+    auto lastSplashSwap = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+    auto drawSplashFrame = [&](bool force) {
+        if (!splashActive) return;
+        if (audio.isEnabled()) audio.update(0.016f);
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && (now - lastSplashSwap) < std::chrono::milliseconds(16)) return;
+        lastSplashSwap = now;
+        const float sw = static_cast<float>(GetScreenWidth());
+        const float sh = static_cast<float>(GetScreenHeight());
+        BeginDrawing();
+        ClearBackground(BLACK);
+        if (texSplash.id) {
+            const float tw = static_cast<float>(texSplash.width);
+            const float th = static_cast<float>(texSplash.height);
+            const float scale = std::min((sw * 0.92f) / std::max(1.f, tw), (sh * 0.92f) / std::max(1.f, th));
+            const float dw = std::round(tw * scale);
+            const float dh = std::round(th * scale);
+            DrawTexturePro(texSplash, {0.f, 0.f, tw, th},
+                           {std::floor((sw - dw) * 0.5f), std::floor((sh - dh) * 0.5f), dw, dh},
+                           {0.f, 0.f}, 0.f, WHITE);
+        }
+        EndDrawing();
+    };
+    drawSplashFrame(true);
+
     audio.init(assets, headless);
     gUiAudio = &audio;
+    auto applyAudioConfig = [&](const ra2::RA2Config& c) {
+        audio.setSfxGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.soundVolumeDb)));
+        audio.setSfxMuted(c.soundMuted);
+        audio.setMusicGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.musicVolumeDb)));
+        audio.setMusicMuted(c.musicMuted);
+        audio.setCrowdGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.crowdVolumeDb)));
+        audio.setCrowdMuted(c.crowdMuted);
+        audio.setAnnouncerGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.announcerVolumeDb)));
+        audio.setAnnouncerMuted(c.announcerMuted);
+    };
+    applyAudioConfig(ra2Cfg);
+    if (!headless && audio.isEnabled() && !direct && !ra2Cfg.musicMuted) {
+        audio.playMusicFolder("Main UI", 0.42f);
+    }
+    drawSplashFrame(true);
+
+    auto runWithSplash = [&](auto&& fn) {
+        if (!splashActive) {
+            fn();
+            return;
+        }
+        std::atomic<bool> done{false};
+        std::exception_ptr eptr;
+        std::thread worker([&]() {
+            try {
+                fn();
+            } catch (...) {
+                eptr = std::current_exception();
+            }
+            done.store(true, std::memory_order_release);
+        });
+        while (!done.load(std::memory_order_acquire)) {
+            drawSplashFrame(false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+        worker.join();
+        if (eptr) std::rethrow_exception(eptr);
+    };
+
+    ComponentCatalog catalog;
+    setCrashStage("boot_catalog_and_ai");
+    setCrashFile(assets.c_str());
+    runWithSplash([&]() {
+        catalog.loadTsv(data + "/component_models.tsv");
+        catalog.loadStatsTsv(data + "/component_stats.tsv");
+        catalog.loadCfz(assets + "/Components.cfz");
+        catalog.loadStatsDir(assets + "/Components");
+        try {
+            if (!gAi.loadTeamsTxt(assets + "/AI/Teams.txt"))
+                gAi.loadTeams(data + "/teams.tsv");
+            gAi.loadBindings(data + "/bot_bindings.tsv");
+            gAi.loadBindingsPy(assets + "/AI/Bindings.py");
+            gAi.loadAiScripts(assets + "/AI");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "warning: %s\n", e.what());
+        }
+    });
     if (audio.isEnabled()) {
         static constexpr const char* kPreloadCombatSfx[] = {
             "sounds\\burst_trigger.wav", "sounds\\burstmotor_fire.wav", "sounds\\air_trigger.wav",
@@ -2638,47 +3272,34 @@ int main(int argc, char** argv) {
             "sounds\\match_countdown.wav", "sounds\\match_countdown_high.wav",
             "sounds\\immobile_countdown.wav", "sounds\\start_scoring.wav"
         };
-        for (const char* sfx : kPreloadCombatSfx) audio.preload(sfx, 8);
-    }
-    const std::string cfgPath = (exeDir / "openra2.cfg").string();
-    ra2::RA2Config ra2Cfg = ra2::loadRA2ConfigFile(cfgPath);
-    if (!headless) {
-        std::error_code cfgEc;
-        if (!fs::exists(cfgPath, cfgEc)) ra2::saveRA2ConfigFile(cfgPath, ra2Cfg);
-    }
-    auto applyAudioConfig = [&](const ra2::RA2Config& c) {
-        audio.setSfxGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.soundVolumeDb)));
-        audio.setSfxMuted(c.soundMuted);
-        audio.setMusicGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.musicVolumeDb)));
-        audio.setMusicMuted(c.musicMuted);
-        audio.setCrowdGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.crowdVolumeDb)));
-        audio.setCrowdMuted(c.crowdMuted);
-        audio.setAnnouncerGain(ra2::RA2Config::slider01ToGain(ra2::RA2Config::dbToSlider01(c.announcerVolumeDb)));
-        audio.setAnnouncerMuted(c.announcerMuted);
-    };
-    auto applyScreenMode = [&](bool borderless) {
-        if (headless) return;
-        if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) != borderless) {
-            ToggleBorderlessWindowed();
+        for (const char* sfx : kPreloadCombatSfx) {
+            audio.preload(sfx, 8);
+            drawSplashFrame(false);
         }
-    };
-    applyAudioConfig(ra2Cfg);
-    applyScreenMode(ra2Cfg.borderless);
+    }
     ArenaScene arena;
-    setCrashStage("scanAiBots");
+    setCrashStage("scan_bots_and_arenas");
     setCrashFile(assets.c_str());
-    std::vector<BotEntry> aiBots = scanAiBots(assets);
-    setCrashStage("scanArenas");
-    std::vector<ArenaEntry> arenaEntries = scanArenaEntries(arenaPath, assets);
-    setCrashStage("scanCustomBots");
-    std::vector<BotEntry> customBots = scanAiBots(assets, "Robot Designs");
-    for (BotEntry& b : customBots) b.team = -1;
+    std::vector<BotEntry> aiBots;
+    std::vector<ArenaEntry> arenaEntries;
+    std::vector<BotEntry> customBots;
+    runWithSplash([&]() {
+        const fs::path botCachePath = exeDir / "openra2_botcache.tsv";
+        auto metaCache = loadBotMetaCache(botCachePath);
+        bool cacheDirty = false;
+        aiBots = scanAiBots(assets, "AI", &catalog, &metaCache, &cacheDirty);
+        arenaEntries = scanArenaEntries(arenaPath, assets);
+        customBots = scanAiBots(assets, "Robot Designs", &catalog, &metaCache, &cacheDirty);
+        for (BotEntry& b : customBots) b.team = -1;
+        if (cacheDirty) saveBotMetaCache(botCachePath, metaCache);
+    });
 
     enum class MatchType { Deathmatch, BattleRoyal, TeamMatch, Tabletop, KingOfTheHill, Rumble };
     enum class SetupTab { GameSettings, Arena, Robots };
     MatchType matchType = MatchType::Deathmatch;
     SetupTab setupTab = SetupTab::GameSettings;
     int weightFilter = -1;
+    bool useWeight7 = true;
     bool hazardsEnabled = true;
     int rumbleCount = 8;
     int maxRumbleSpawns = 8;
@@ -2747,7 +3368,9 @@ int main(int argc, char** argv) {
         };
         arenaPath = resolveArenaPath(arenaPath);
     }
+    drawSplashFrame(false);
     loadArenaScene(arenaPath, assets, shader, arena);
+    drawSplashFrame(false);
 
     botai::NavGrid arenaNavGrid;
     std::unique_ptr<ra2::sim::PhysicsWorld> arenaStaticWorld;
@@ -2763,14 +3386,26 @@ int main(int argc, char** argv) {
         arena.startHasFloor = arena.stockStartHasFloor;
         if (!arena.colVerts.empty() && arenaStaticWorld) {
             const float clearanceR = rumbleClearanceRadius;
-            const auto extraSpawns = arenaNavGrid.computeRumbleSpawns(
-                arenaNavSpawns, 2.50f, clearanceR,
-                [&](float x, float y, float z) {
-                    // Cylinder [y + 0.20m .. y + 1.05m], radius `clearanceR` must not clip any wall, fence, rim bumper, or overhang.
-                    return !arenaStaticWorld->hasStaticOverlapCylinder({x, y + 0.625f, z}, clearanceR, 0.425f);
-                });
-            for (size_t k = arenaNavSpawns.size(); k < extraSpawns.size() && arena.startPoints.size() < 512; ++k) {
-                const auto& np = extraSpawns[k];
+            constexpr float rumbleMaxR = 48.f;
+            std::vector<botai::NavPoint> seeded = arenaNavSpawns;
+            const struct Pass { float spacing; float flatR; } passes[] = {
+                {2.50f, clearanceR},
+                {2.15f, std::max(1.15f, clearanceR * 0.85f)},
+                {1.85f, std::max(1.00f, clearanceR * 0.72f)},
+            };
+            for (const Pass& ps : passes) {
+                if (seeded.size() >= 512) break;
+                const auto extraSpawns = arenaNavGrid.computeRumbleSpawns(
+                    seeded, ps.spacing, ps.flatR,
+                    [&](float x, float y, float z) {
+                        // Cylinder [y + 0.20m .. y + 1.05m], radius `ps.flatR` must not clip any wall, fence, rim bumper, or overhang.
+                        return !arenaStaticWorld->hasStaticOverlapCylinder({x, y + 0.625f, z}, ps.flatR, 0.425f);
+                    },
+                    rumbleMaxR);
+                if (extraSpawns.size() > seeded.size()) seeded = extraSpawns;
+            }
+            for (size_t k = arenaNavSpawns.size(); k < seeded.size() && arena.startPoints.size() < 512; ++k) {
+                const auto& np = seeded[k];
                 const float dx = arenaSpawnCx - np.x, dz = arenaSpawnCzDraw - np.z;
                 const float ang = (dx * dx + dz * dz > 1e-4f) ? std::atan2(dx, -dz) : 0.f;
                 Mat4 tm = rotationAxisAngle({0, 1, 0}, ang);
@@ -2820,15 +3455,6 @@ int main(int argc, char** argv) {
         if (!arena.colVerts.empty()) {
             arenaStaticWorld = std::make_unique<ra2::sim::PhysicsWorld>();
             arenaStaticWorld->addStaticMesh(arena.colVerts, arena.colIdx);
-            float minX = 1e9f, minY = 1e9f, minZ = 1e9f, maxX = -1e9f, maxY = -1e9f, maxZ = -1e9f;
-            for (size_t k = 0; k + 2 < arena.colVerts.size(); k += 3) {
-                minX = std::min(minX, arena.colVerts[k]);
-                maxX = std::max(maxX, arena.colVerts[k]);
-                minY = std::min(minY, arena.colVerts[k + 1]);
-                maxY = std::max(maxY, arena.colVerts[k + 1]);
-                minZ = std::min(minZ, arena.colVerts[k + 2]);
-                maxZ = std::max(maxZ, arena.colVerts[k + 2]);
-            }
             arenaNavSpawns.reserve(arena.stockStartPoints.size());
             for (size_t i = 0; i < arena.stockStartPoints.size(); ++i) {
                 const Mat4& sp = arena.stockStartPoints[i];
@@ -2839,6 +3465,49 @@ int main(int argc, char** argv) {
                 arenaSpawnCzDraw += -sp.m[3][2];
             }
             if (!arenaNavSpawns.empty()) { arenaSpawnCx /= arenaNavSpawns.size(); arenaSpawnCzDraw /= arenaNavSpawns.size(); }
+            float minX = 1e9f, minY = 1e9f, minZ = 1e9f, maxX = -1e9f, maxY = -1e9f, maxZ = -1e9f;
+            if (arena.finiteColVertCount >= 9) {
+                const size_t lim = std::min(arena.finiteColVertCount, arena.colVerts.size());
+                for (size_t k = 0; k + 2 < lim; k += 3) {
+                    minX = std::min(minX, arena.colVerts[k]);
+                    maxX = std::max(maxX, arena.colVerts[k]);
+                    minY = std::min(minY, arena.colVerts[k + 1]);
+                    maxY = std::max(maxY, arena.colVerts[k + 1]);
+                    minZ = std::min(minZ, arena.colVerts[k + 2]);
+                    maxZ = std::max(maxZ, arena.colVerts[k + 2]);
+                }
+            } else {
+                for (size_t k = 0; k + 2 < arena.colVerts.size(); k += 3) {
+                    minY = std::min(minY, arena.colVerts[k + 1]);
+                    maxY = std::max(maxY, arena.colVerts[k + 1]);
+                }
+                if (!arenaNavSpawns.empty()) {
+                    for (const auto& sp : arenaNavSpawns) {
+                        minX = std::min(minX, sp.x);
+                        maxX = std::max(maxX, sp.x);
+                        minZ = std::min(minZ, sp.z);
+                        maxZ = std::max(maxZ, sp.z);
+                    }
+                    minX -= 25.f; maxX += 25.f;
+                    minZ -= 25.f; maxZ += 25.f;
+                } else {
+                    minX = -25.f; maxX = 25.f;
+                    minZ = -25.f; maxZ = 25.f;
+                }
+            }
+            if (!arenaNavSpawns.empty()) {
+                float maxStockR = 0.f;
+                for (const auto& sp : arenaNavSpawns) {
+                    maxStockR = std::max(maxStockR, std::hypot(sp.x - arenaSpawnCx, sp.z - arenaSpawnCzDraw));
+                }
+                const float navHalf = std::max(60.f, maxStockR + 25.f);
+                minX = std::max(minX, arenaSpawnCx - navHalf);
+                maxX = std::min(maxX, arenaSpawnCx + navHalf);
+                minZ = std::max(minZ, arenaSpawnCzDraw - navHalf);
+                maxZ = std::min(maxZ, arenaSpawnCzDraw + navHalf);
+                if (maxX <= minX) { minX = arenaSpawnCx - 25.f; maxX = arenaSpawnCx + 25.f; }
+                if (maxZ <= minZ) { minZ = arenaSpawnCzDraw - 25.f; maxZ = arenaSpawnCzDraw + 25.f; }
+            }
             std::vector<botai::HazardBox3D> navHazards;
             if (hazardsEnabled) {
                 for (const auto& z : arena.zones) {
@@ -2892,7 +3561,7 @@ int main(int argc, char** argv) {
         }
         rebuildRumbleSpawns();
     };
-    buildArenaNavAndSpawns();
+    runWithSplash([&]() { buildArenaNavAndSpawns(); });
 
     std::vector<Slot> slots(2);
     slots[0].isAi = false;
@@ -2901,16 +3570,31 @@ int main(int argc, char** argv) {
         Slot& s = slots[i];
         s.displayName.clear();
         s.displayCls = -1;
+        s.displayTier7 = -1;
+        s.displayMassKg = 0.f;
         if (s.mode == 0 || s.path.empty()) return;
         for (const auto& b : aiBots) {
-            if (b.path == s.path) { s.displayName = b.name.empty() ? b.label : b.name; s.displayCls = b.cls; return; }
+            if (b.path == s.path) {
+                s.displayName = b.name.empty() ? b.label : b.name;
+                s.displayCls = b.cls;
+                s.displayTier7 = b.tier7;
+                s.displayMassKg = b.massKg;
+                return;
+            }
         }
         for (const auto& b : customBots) {
-            if (b.path == s.path) { s.displayName = b.name.empty() ? b.label : b.name; s.displayCls = b.cls; return; }
+            if (b.path == s.path) {
+                s.displayName = b.name.empty() ? b.label : b.name;
+                s.displayCls = b.cls;
+                s.displayTier7 = b.tier7;
+                s.displayMassKg = b.massKg;
+                return;
+            }
         }
         s.displayName = readBotName(s.path);
         if (s.displayName.empty()) s.displayName = fs::path(s.path).stem().string();
         s.displayCls = classOf(s.path);
+        s.displayTier7 = (s.displayCls == 0) ? 2 : (s.displayCls == 1) ? 3 : (s.displayCls == 2) ? 4 : -1;
     };
     auto unloadAllSlots = [&]() {
         for (Slot& s : slots) { unloadGpuParts(s.gpu); s.chassisDeform.clear(); s.chassisDecals.clear(); s.chassisGpuIdx = -1; s.loaded = false; }
@@ -2947,12 +3631,20 @@ int main(int argc, char** argv) {
             if (slots[i].mode == 0 || slots[i].path.empty()) { unloadGpuParts(slots[i].gpu); slots[i].loaded = false; continue; }
             slots[i].spawn = nextSp++ % nSpawns;
             loadSlot(i);
+            if (!headless && texSplash.id) drawSplashFrame(false);
         }
+    };
+    auto botClassKeyByPath = [&](const std::string& p) {
+        for (const BotEntry& b : aiBots) if (b.path == p) return entryClassKey(b, useWeight7);
+        for (const BotEntry& b : customBots) if (b.path == p) return entryClassKey(b, useWeight7);
+        const int sc = classOf(p);
+        if (!useWeight7) return sc;
+        return (sc == 0) ? 2 : (sc == 1) ? 3 : (sc == 2) ? 4 : -1;
     };
     auto anchorClass = [&](int i) {
         if (weightFilter >= 0) return weightFilter;
         for (int j = 0; j < i && j < static_cast<int>(slots.size()); ++j)
-            if (slots[j].mode != 0 && !slots[j].path.empty()) return classOf(slots[j].path);
+            if (slots[j].mode != 0 && !slots[j].path.empty()) return botClassKeyByPath(slots[j].path);
         return -1;
     };
     auto reroll = [&](int i, bool strictFilter = false) {
@@ -2962,7 +3654,7 @@ int main(int argc, char** argv) {
         std::vector<int> counts;
         int minCount = std::numeric_limits<int>::max();
         for (const BotEntry& b : aiBots) {
-            if (cls >= 0 && b.cls != cls) continue;
+            if (cls >= 0 && entryClassKey(b, useWeight7) != cls) continue;
             int cnt = 0;
             for (int j = 0; j < static_cast<int>(slots.size()); ++j)
                 if (j != i && slots[j].mode != 0 && slots[j].path == b.path) ++cnt;
@@ -2982,7 +3674,7 @@ int main(int argc, char** argv) {
         std::vector<int> toRoll;
         for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
             if (slots[i].mode != 1) continue;
-            if (weightFilter >= 0 && classOf(slots[i].path) != weightFilter) {
+            if (weightFilter >= 0 && botClassKeyByPath(slots[i].path) != weightFilter) {
                 slots[i].path.clear();
                 toRoll.push_back(i);
             }
@@ -2997,9 +3689,13 @@ int main(int argc, char** argv) {
     float botScroll = 0.f, arenaScroll = 0.f, robotListScroll = 0.f;
     int activeSliderId = -1;
     bool quit = false;
-    const bool direct = (explicitBot || !shot.empty() || headless || benchSecs > 0.f) && !menuShot;
     if (botPath.empty()) {
-        if (aiBots.empty()) { CloseWindow(); return 1; }
+        if (aiBots.empty()) {
+            splashActive = false;
+            if (!headless && texSplash.id) { UnloadTexture(texSplash); texSplash = {}; }
+            CloseWindow();
+            return 1;
+        }
         botPath = aiBots[0].path;
     }
 
@@ -3023,12 +3719,40 @@ int main(int argc, char** argv) {
     float yaw = shot.empty() ? 35.f : shotYaw, pitch = shot.empty() ? 25.f : shotPitch;
     float dist = focus >= 0 ? 3.4f : overviewDist;
     if (shotDist > 0.f) dist = shotDist;
-    enum class CamMode { Orbit, Static, Watch } camMode = CamMode::Orbit;
+    enum class CamMode { Orbit, Static, Watch, Driver, Cinematic, Free } camMode = CamMode::Orbit;
     int staticCamIdx = 0, watchCamIdx = 0;
     float camDistSmooth = dist;
     Vector3 watchTarget{0, 0.25f, 0};
     float watchFovSmooth = 45.f;
     bool watchInit = false;
+    ra2::cam::DriverCameraState driverCam;
+    ra2::cam::CinematicDirector cinematicCam;
+    ra2::cam::FreeCameraState freeCam;
+    bool freeCursorLocked = false;
+    bool freeMouselook = true;
+    int freeCursorSkipFrames = 0;
+    Vector3 lastCamPos{0.f, 6.f, 10.f}, lastCamTarget{0.f, 0.f, 0.f};
+    std::string camToastText;
+    float camToastT = 0.f;
+    std::vector<ra2::cam::BotKinematics> camBotsScratch;
+    const bool autoDrive = std::getenv("RA2_AUTODRIVE") != nullptr;
+    auto showCamToast = [&](const std::string& msg) {
+        camToastText = msg;
+        camToastT = 2.6f;
+    };
+    auto syncFreeCursor = [&](bool wantLocked) {
+        if (headless) { freeCursorLocked = false; return; }
+        if (wantLocked == freeCursorLocked) return;
+        if (wantLocked) {
+            DisableCursor();
+            freeCursorLocked = true;
+            freeCursorSkipFrames = 2;
+        } else {
+            EnableCursor();
+            freeCursorLocked = false;
+            freeCursorSkipFrames = 0;
+        }
+    };
     if (shotStatic > 0 && shotStatic <= static_cast<int>(arena.staticCams.size())) {
         camMode = CamMode::Static;
         staticCamIdx = shotStatic - 1;
@@ -3057,9 +3781,35 @@ int main(int argc, char** argv) {
             autoOrbit = false;
             return;
         }
-        applyFocus(-1);
+        const bool playerAtStart = !slots.empty() && slots[0].loaded && !slots[0].isAi && !autoDrive;
+        if (dc == "driver") {
+            camMode = CamMode::Driver;
+            driverCam.reset();
+            driverCam.setTarget(playerAtStart ? 0 : -1);
+            autoOrbit = false;
+            return;
+        }
+        if (dc == "cinematic") {
+            camMode = CamMode::Cinematic;
+            cinematicCam.reset();
+            autoOrbit = false;
+            return;
+        }
+        if (!shot.empty() || overviewShot || benchSecs > 0.f) {
+            applyFocus(overviewShot ? -1 : (direct ? 0 : -1));
+            autoOrbit = false;
+            return;
+        }
+        if (playerAtStart) {
+            applyFocus(0);
+            dist = 4.2f;
+            camDistSmooth = dist;
+            pitch = 24.f;
+        } else {
+            applyFocus(-2);
+            pitch = 28.f;
+        }
         autoOrbit = false;
-        pitch = 28.f;
     };
     int hudMode = 0;
     Vector3 frameTarget{0, 0, 0};
@@ -3083,7 +3833,9 @@ int main(int argc, char** argv) {
         idx = (idx % static_cast<int>(arenaEntries.size()) + static_cast<int>(arenaEntries.size())) % static_cast<int>(arenaEntries.size());
         if (!loadArenaScene(arenaEntries[idx].path, assets, shader, arena)) return;
         arenaPath = arenaEntries[idx].path;
+        if (audio.isEnabled()) audio.update(0.016f);
         buildArenaNavAndSpawns();
+        if (audio.isEnabled()) audio.update(0.016f);
         unloadAllSlots();
         clampRumbleSlots();
         computeOverview();
@@ -3260,8 +4012,7 @@ int main(int argc, char** argv) {
         if (fromIntro) {
             announcerQueue.clear();
             audio.stopAnnouncer();
-            if (!musicPreviewActive && audio.isMusicPlaying() &&
-                audio.currentMusicKey() != "music/main ui/enter the battlefield.mp3") {
+            if (!musicPreviewActive && audio.isMusicPlaying() && !audio.isMusicFolderActive("Main UI")) {
                 audio.stopMusic();
             }
             applyDefaultCamera();
@@ -3285,6 +4036,7 @@ int main(int argc, char** argv) {
         int bodyIdx = -1;
         bool detached = false;
         int parentBodyIdx = 0;
+        bool isServo = false;
         std::string motorSound;
         std::string fireSound;
         float lastThrottle = 0.f;
@@ -3339,6 +4091,7 @@ int main(int argc, char** argv) {
         float prevTurn = 0.f;
         bool prevInZone = false;
         float lastImpactSfxT = -1.f;
+        float lastChassisSfxT = -1.f;
         float lastBumpSfxT = -1.f;
         int lastImmobileBeepSec = -1;
         // Precomputed AI & control bindings (zero per-tick heap allocations / string scans)
@@ -3385,17 +4138,451 @@ int main(int argc, char** argv) {
         std::vector<DebrisPartRef> parts;
     };
     std::vector<DebrisBody> debrisBodies;
-    static constexpr size_t kMaxDebrisBodies = 128;
+    static constexpr size_t kDebrisPerBot = 64;
     ra2fx::ParticlePool particles;
     ra2fx::DamagePopupPool dmgPopups;
     ra2fx::ElectricArcPool electricArcs;
     size_t decalFlushCursor = 0;
     float smokeEmitAcc = 0.f;
+    float arenaEmitterAcc = 0.f;
+    float flameDmgAcc = 0.f;
     std::uint32_t smokeTickIdx = 0;
     std::vector<ra2::sim::PhysicsWorld::ZoneId> arenaZoneIds;
+    std::vector<ra2::sim::BodyId> arenaDynBodies;
+    std::vector<ra2::sim::BodyId> arenaStaticSubBodies;
+    ra2::sim::BodyId arenaStaticBody = ra2::sim::kInvalidBody;
+    std::vector<std::array<float, 16>> arenaDynMats;
     std::vector<botai::HazardZone> arenaHazards;
     std::string lastZoneMsg;
     float lastZoneMsgT = 0.f;
+
+    struct PendingScriptDmg { int bot = -1, comp = 0; float amt = 0.f; ra2::sim::V3 hit{}; };
+    struct PendingScriptZap { int bot = -1, arcs = 10; float dur = 3.f; };
+    struct SimArenaScriptHost final : ra2::script::ArenaScriptHost {
+        std::unique_ptr<ra2::sim::PhysicsWorld>& physics;
+        ArenaScene& arena;
+        std::vector<ra2::sim::PhysicsWorld::ZoneId>& arenaZoneIds;
+        std::vector<ra2::sim::BodyId>& arenaDynBodies;
+        std::vector<ra2::sim::BodyId>& arenaStaticSubBodies;
+        ra2::sim::BodyId& arenaStaticBody;
+        std::vector<BotSimState>& sim;
+        std::vector<Slot>& slots;
+        ra2::audio::AudioEngine& audio;
+        const std::string& assets;
+        const fs::path& exeDir;
+        const MatchType& matchType;
+        const bool& matchOver;
+        const bool& showControls;
+        const bool& showPauseMenu;
+        const bool& showOptions;
+        const float& matchElapsed;
+
+        std::unordered_map<std::string, ra2::sim::PhysicsWorld::ConstraintId> hingeCache;
+        std::vector<std::string> soundTags;
+        struct ScriptSfxEntry {
+            std::string path;
+            bool threeD = false;
+            ra2::sim::V3 pos{};
+            ra2::audio::AudioEngine::LoopId loopId = ra2::audio::AudioEngine::kInvalidLoop;
+            bool active = false;
+            float baseGain = 0.55f;
+        };
+        std::vector<ScriptSfxEntry> scriptSounds;
+        std::vector<PendingScriptDmg> pendingDmg;
+        std::vector<PendingScriptZap> pendingZaps;
+        std::vector<std::pair<int, int>> pendingPts;
+        std::vector<int> pendingElims;
+
+        SimArenaScriptHost(std::unique_ptr<ra2::sim::PhysicsWorld>& ph, ArenaScene& ar,
+                           std::vector<ra2::sim::PhysicsWorld::ZoneId>& az,
+                           std::vector<ra2::sim::BodyId>& ad, std::vector<ra2::sim::BodyId>& asub,
+                           ra2::sim::BodyId& asb,
+                           std::vector<BotSimState>& sm,
+                           std::vector<Slot>& sl, ra2::audio::AudioEngine& au,
+                           const std::string& as, const fs::path& ex, const MatchType& mt,
+                           const bool& mo, const bool& sc, const bool& spm, const bool& so,
+                           const float& me)
+            : physics(ph), arena(ar), arenaZoneIds(az), arenaDynBodies(ad), arenaStaticSubBodies(asub),
+              arenaStaticBody(asb), sim(sm), slots(sl),
+              audio(au), assets(as), exeDir(ex), matchType(mt), matchOver(mo), showControls(sc),
+              showPauseMenu(spm), showOptions(so), matchElapsed(me) {}
+
+        static std::string lowStr(std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return s;
+        }
+        std::vector<std::string> moduleSearchRoots() const override {
+            std::vector<std::string> roots;
+            if (!assets.empty()) roots.push_back(assets);
+            std::error_code ec;
+            for (const fs::path& cand : {exeDir, exeDir.parent_path(), exeDir.parent_path().parent_path(),
+                                         fs::path(assets).parent_path() / "Robot Arena 2 Decompiled"}) {
+                if (!cand.empty() && fs::is_directory(cand / "Arenas", ec)) {
+                    const std::string cs = cand.string();
+                    if (std::find(roots.begin(), roots.end(), cs) == roots.end()) roots.push_back(cs);
+                }
+            }
+            return roots;
+        }
+        std::string resolveAssetPath(const std::string& relPath) const override {
+            std::string n = relPath;
+            for (char& c : n) if (c == '\\') c = '/';
+            std::error_code ec;
+            for (const std::string& r : moduleSearchRoots()) {
+                fs::path p1 = fs::path(r) / n;
+                if (fs::is_regular_file(p1, ec)) return p1.string();
+                fs::path p2 = fs::path(r) / "Arenas" / n;
+                if (fs::is_regular_file(p2, ec)) return p2.string();
+            }
+            return {};
+        }
+        ra2::sim::BodyId findArenaBody(const std::string& name) const override {
+            const std::string ln = lowStr(name);
+            for (size_t i = 0; i < arena.dynBodies.size() && i < arenaDynBodies.size(); ++i) {
+                if (lowStr(arena.dynBodies[i].name) == ln) return arenaDynBodies[i];
+            }
+            for (size_t i = 0; i < arena.staticSubBodies.size() && i < arenaStaticSubBodies.size(); ++i) {
+                if (lowStr(arena.staticSubBodies[i].name) == ln) return arenaStaticSubBodies[i];
+            }
+            return ra2::sim::kInvalidBody;
+        }
+        void setBodyPinned(ra2::sim::BodyId body, bool pinned) override {
+            if (physics) physics->setBodyPinned(body, pinned);
+        }
+        void setBodyActive(ra2::sim::BodyId body, bool active) override {
+            if (physics) physics->setBodyActive(body, active);
+        }
+        void setBodySubMaterial(ra2::sim::BodyId body, const ra2::sim::PhysicsWorld::ArenaSubMaterial& mat) override {
+            if (physics) physics->setArenaBodySubMaterial(body, mat);
+        }
+        int registerSoundTag(const std::string& relPath) override {
+            if (relPath.empty()) return -1;
+            std::string norm = relPath;
+            for (char& c : norm) if (c == '/') c = '\\';
+            const std::string ln = lowStr(norm);
+            for (size_t i = 0; i < soundTags.size(); ++i) {
+                if (lowStr(soundTags[i]) == ln) return static_cast<int>(i);
+            }
+            soundTags.push_back(std::move(norm));
+            return static_cast<int>(soundTags.size()) - 1;
+        }
+        ra2::sim::PhysicsWorld::ConstraintId getOrCreateArenaHinge(const std::string& hingeName) override {
+            if (!physics) return -1;
+            const std::string ln = lowStr(hingeName);
+            auto it = hingeCache.find(ln);
+            if (it != hingeCache.end()) return it->second;
+            for (const GmfHinge& hg : arena.hinges) {
+                if (lowStr(hg.name) != ln) continue;
+                ra2::sim::BodyId ba = findArenaBody(hg.b1);
+                ra2::sim::BodyId bb = findArenaBody(hg.b2);
+                const bool reversedStatic = (bb == ra2::sim::kInvalidBody && ba != ra2::sim::kInvalidBody);
+                if (reversedStatic) std::swap(ba, bb);
+                if (bb == ra2::sim::kInvalidBody || ba == bb) break;
+                const ra2::sim::V3 pt = ra2::script::ra2PointToPhys({hg.point.x, hg.point.y, hg.point.z});
+                ra2::sim::V3 ax = ra2::script::ra2AxisToPhys({hg.axis.x, hg.axis.y, hg.axis.z});
+                float lo = hg.minLimit;
+                float hi = hg.maxLimit;
+                if (reversedStatic) {
+                    ax = {-ax.x, -ax.y, -ax.z};
+                    std::swap(lo, hi);
+                    lo = -lo;
+                    hi = -hi;
+                }
+                const std::string& childName = reversedStatic ? hg.b1 : hg.b2;
+                bool negAxisB = false;
+                for (const auto& d : arena.dynBodies) {
+                    if (lowStr(d.name) == lowStr(childName)) {
+                        const Mat4& tm = d.gmfTm;
+                        const float bx = hg.axis.x * tm.m[0][0] + hg.axis.y * tm.m[0][1] + hg.axis.z * tm.m[0][2];
+                        const float by = hg.axis.x * tm.m[1][0] + hg.axis.y * tm.m[1][1] + hg.axis.z * tm.m[1][2];
+                        const float bz = hg.axis.x * tm.m[2][0] + hg.axis.y * tm.m[2][1] + hg.axis.z * tm.m[2][2];
+                        negAxisB = (bx < -0.5f || by < -0.5f || bz < -0.5f);
+                        break;
+                    }
+                }
+                const auto cid = physics->addArenaHinge(ba, bb, pt, ax, hg.isLimited, lo, hi, hg.friction, negAxisB);
+                const std::string& staticParentName = reversedStatic ? hg.b2 : hg.b1;
+                if (cid >= 0 && ba == ra2::sim::kInvalidBody && !staticParentName.empty() &&
+                    arenaStaticBody != ra2::sim::kInvalidBody) {
+                    physics->disableBodyPairCollision(arenaStaticBody, bb);
+                }
+                hingeCache[ln] = cid;
+                return cid;
+            }
+            return -1;
+        }
+        ra2::sim::PhysicsWorld::ConstraintId createArenaPrismatic(
+            const std::string& b1, const std::string& b2,
+            ra2::sim::V3 physAxis, float loLimit, float hiLimit, float initOffset) override {
+            if (!physics) return -1;
+            const ra2::sim::BodyId ba = findArenaBody(b1);
+            const ra2::sim::BodyId bb = findArenaBody(b2);
+            if (bb == ra2::sim::kInvalidBody || ba == bb) return -1;
+            const auto cid = physics->addArenaPrismatic(ba, bb, physAxis, loLimit, hiLimit, initOffset);
+            if (cid >= 0 && ba == ra2::sim::kInvalidBody && !b1.empty() &&
+                arenaStaticBody != ra2::sim::kInvalidBody) {
+                physics->disableBodyPairCollision(arenaStaticBody, bb);
+            }
+            return cid;
+        }
+        void setHingePower(ra2::sim::PhysicsWorld::ConstraintId c, float v, float g) override {
+            if (physics) physics->setArenaHingePower(c, v, g);
+        }
+        void setHingeDirection(ra2::sim::PhysicsWorld::ConstraintId c, int d) override {
+            if (physics) physics->setArenaHingeDirection(c, d);
+        }
+        void setHingeLock(ra2::sim::PhysicsWorld::ConstraintId c, bool l) override {
+            if (physics) physics->setArenaHingeLock(c, l);
+        }
+        void setHingeAutoLocks(ra2::sim::PhysicsWorld::ConstraintId c, bool mn, bool mx) override {
+            if (physics) physics->setArenaHingeAutoLocks(c, mn, mx);
+        }
+        void setHingeLimits(ra2::sim::PhysicsWorld::ConstraintId c, float lo, float hi) override {
+            if (physics) physics->setArenaHingeLimits(c, lo, hi);
+        }
+        void applyHingeTorque(ra2::sim::PhysicsWorld::ConstraintId c, float t) override {
+            if (physics) physics->applyArenaHingeTorque(c, t);
+        }
+        void setPrismaticPower(ra2::sim::PhysicsWorld::ConstraintId c, float v, float g) override {
+            if (physics) physics->setArenaPrismaticPower(c, v, g);
+        }
+        void setPrismaticDirection(ra2::sim::PhysicsWorld::ConstraintId c, int d) override {
+            if (physics) physics->setArenaPrismaticDirection(c, d);
+        }
+        void setPrismaticLock(ra2::sim::PhysicsWorld::ConstraintId c, bool l) override {
+            if (physics) physics->setArenaPrismaticLock(c, l);
+        }
+        void setPrismaticAutoLock(ra2::sim::PhysicsWorld::ConstraintId c, bool a) override {
+            if (physics) physics->setArenaPrismaticAutoLock(c, a);
+        }
+        void applyPrismaticForce(ra2::sim::PhysicsWorld::ConstraintId c, float f) override {
+            if (physics) physics->applyArenaPrismaticForce(c, f);
+        }
+        void registerZoneCallback(const std::string& zoneName, int callbackId) override {
+            const std::string ln = lowStr(zoneName);
+            for (auto& z : arena.zones) {
+                if (lowStr(z.name) == ln) z.callbackId = callbackId;
+            }
+        }
+        std::vector<int> getRobotsInZone(const std::string& zoneName) const override {
+            if (!physics) return {};
+            const std::string ln = lowStr(zoneName);
+            std::vector<int> res;
+            for (size_t i = 0; i < arena.zones.size() && i < arenaZoneIds.size(); ++i) {
+                if (lowStr(arena.zones[i].name) != ln) continue;
+                for (int grp : physics->zoneOccupants(arenaZoneIds[i])) {
+                    if (grp >= 0 && grp < static_cast<int>(sim.size())) {
+                        const int oneBased = grp + 1;
+                        if (std::find(res.begin(), res.end(), oneBased) == res.end()) res.push_back(oneBased);
+                    }
+                }
+            }
+            return res;
+        }
+        std::vector<int> getActivePlayers() const override {
+            std::vector<int> res;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].loaded) res.push_back(static_cast<int>(i));
+            }
+            return res;
+        }
+        bool isMatchOver() const override { return matchOver; }
+        bool isMatchPaused() const override { return showControls || showPauseMenu || showOptions; }
+        bool isEliminated(int botIdx) const override {
+            return botIdx < 0 || botIdx >= static_cast<int>(sim.size()) || sim[botIdx].eliminated;
+        }
+        bool isDefeated(int botIdx) const override { return isEliminated(botIdx); }
+        void eliminatePlayer(int botIdx) override {
+            if (botIdx >= 0 && botIdx < static_cast<int>(sim.size())) pendingElims.push_back(botIdx);
+        }
+        void addPoints(int botIdx, int pts) override {
+            if (botIdx >= 0 && botIdx < static_cast<int>(sim.size())) pendingPts.emplace_back(botIdx, pts);
+        }
+        ra2::sim::V3 getBotLocationPhys(int botIdx) const override {
+            if (!physics || botIdx < 0 || botIdx >= static_cast<int>(sim.size()) ||
+                sim[botIdx].dropBody == ra2::sim::kInvalidBody) return {};
+            return physics->position(sim[botIdx].dropBody);
+        }
+        float getBotHeadingRad(int botIdx) const override {
+            if (botIdx < 0 || botIdx >= static_cast<int>(sim.size())) return 0.f;
+            return std::atan2(-sim[botIdx].nfx, -sim[botIdx].nfz);
+        }
+        float getBotWeightKg(int botIdx) const override {
+            if (!physics || botIdx < 0 || botIdx >= static_cast<int>(sim.size())) return 0.f;
+            float sum = 0.f;
+            for (ra2::sim::BodyId bid : sim[botIdx].simBodies) {
+                if (bid != ra2::sim::kInvalidBody) sum += physics->ra2Mass(bid);
+            }
+            return sum;
+        }
+        float getBotCompHealthRatio(int botIdx, int compIdx) const override {
+            if (botIdx < 0 || botIdx >= static_cast<int>(sim.size())) return 1.f;
+            const auto& cs = sim[botIdx].combat.comps;
+            if (compIdx < 0 || compIdx >= static_cast<int>(cs.size())) return 1.f;
+            return std::clamp(cs[compIdx].curHp / std::max(1.f, cs[compIdx].maxHp), 0.f, 1.f);
+        }
+        std::string getGameTypeName() const override {
+            switch (matchType) {
+                case MatchType::KingOfTheHill: return "KING OF THE HILL";
+                case MatchType::BattleRoyal:
+                case MatchType::Rumble: return "BATTLE ROYAL";
+                case MatchType::TeamMatch: return "TEAM MATCH";
+                case MatchType::Tabletop: return "TABLETOP";
+                case MatchType::Deathmatch:
+                default: return "DEATHMATCH";
+            }
+        }
+        float getTimeElapsedSec() const override { return matchElapsed; }
+        void applyBotDamage(int botIdx, int compIdx, float amount, ra2::sim::V3 physHitPt) override {
+            if (botIdx >= 0 && botIdx < static_cast<int>(sim.size())) {
+                pendingDmg.push_back({botIdx, compIdx, amount, physHitPt});
+            }
+        }
+        void applyBotForce(int botIdx, ra2::sim::V3 physForce) override {
+            if (physics && botIdx >= 0 && botIdx < static_cast<int>(sim.size()) &&
+                sim[botIdx].dropBody != ra2::sim::kInvalidBody) {
+                physics->applyBodyWorldForce(sim[botIdx].dropBody, physForce);
+            }
+        }
+        void applyBotZap(int botIdx, int arcCount, float durationSec) override {
+            if (botIdx >= 0 && botIdx < static_cast<int>(sim.size())) {
+                pendingZaps.push_back({botIdx, arcCount, durationSec});
+            }
+        }
+        bool raycastBots(ra2::sim::V3 physFrom, ra2::sim::V3 physTo,
+                         int& outBotIdx, int& outCompIdx, ra2::sim::V3& outPhysPt) const override {
+            if (!physics) return false;
+            const auto hit = physics->raycastBots(physFrom, physTo);
+            if (hit.botSlot < 0) return false;
+            outBotIdx = hit.botSlot;
+            outCompIdx = hit.compIndex;
+            outPhysPt = hit.point;
+            return true;
+        }
+        int createSound(const std::string& relPath, bool threeD, ra2::sim::V3 physPos) override {
+            std::string p = relPath;
+            for (char& c : p) if (c == '/') c = '\\';
+            scriptSounds.push_back({std::move(p), threeD, physPos, ra2::audio::AudioEngine::kInvalidLoop, false, threeD ? 0.55f : 0.35f});
+            return static_cast<int>(scriptSounds.size());
+        }
+        void playSound(int handle) override {
+            if (!audio.isEnabled() || isMatchPaused() || handle <= 0 || handle > static_cast<int>(scriptSounds.size())) return;
+            const auto& e = scriptSounds[handle - 1];
+            if (e.threeD) audio.play3D(e.path, {e.pos.x, e.pos.y, e.pos.z}, 0.72f, 1.f, 6.f, 55.f);
+            else audio.play2D(e.path, 0.55f, 1.f, ra2::audio::AudioBus::Sfx);
+        }
+        void loopSound(int handle) override {
+            if (handle <= 0 || handle > static_cast<int>(scriptSounds.size())) return;
+            auto& e = scriptSounds[handle - 1];
+            e.active = true;
+            e.baseGain = e.threeD ? 0.55f : 0.35f;
+            if (!audio.isEnabled() || isMatchPaused()) return;
+            if (e.loopId == ra2::audio::AudioEngine::kInvalidLoop) {
+                e.loopId = audio.createLoop(e.path, 0.f, ra2::audio::AudioBus::Sfx);
+            }
+            if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                if (e.threeD) audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, e.baseGain, 1.f, 6.f, 55.f);
+                else audio.setLoopState(e.loopId, true, e.baseGain, 1.f, 0.5f);
+            }
+        }
+        void stopSound(int handle) override {
+            if (handle <= 0 || handle > static_cast<int>(scriptSounds.size())) return;
+            auto& e = scriptSounds[handle - 1];
+            e.active = false;
+            if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.setLoopState(e.loopId, false, 0.f, 1.f, 0.5f);
+            }
+        }
+        void removeSound(int handle) override {
+            if (handle <= 0 || handle > static_cast<int>(scriptSounds.size())) return;
+            auto& e = scriptSounds[handle - 1];
+            e.active = false;
+            if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.destroyLoop(e.loopId);
+                e.loopId = ra2::audio::AudioEngine::kInvalidLoop;
+            }
+        }
+        void fadeInSound(int handle, int volMb, int ms) override {
+            (void)ms;
+            if (handle <= 0 || handle > static_cast<int>(scriptSounds.size())) return;
+            auto& e = scriptSounds[handle - 1];
+            e.baseGain = std::clamp(std::pow(10.f, static_cast<float>(volMb) / 2000.f) * 0.5f, 0.05f, 0.85f);
+            e.active = true;
+            if (!audio.isEnabled() || isMatchPaused()) return;
+            if (e.loopId == ra2::audio::AudioEngine::kInvalidLoop) {
+                e.loopId = audio.createLoop(e.path, 0.f, ra2::audio::AudioBus::Sfx);
+            }
+            if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                if (e.threeD) audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, e.baseGain, 1.f, 6.f, 55.f);
+                else audio.setLoopState(e.loopId, true, e.baseGain, 1.f, 0.5f);
+            }
+        }
+        void fadeOutSound(int handle, int ms) override {
+            (void)ms;
+            if (handle <= 0 || handle > static_cast<int>(scriptSounds.size())) return;
+            auto& e = scriptSounds[handle - 1];
+            e.active = false;
+            if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.setLoopState(e.loopId, false, 0.f, 1.f, 0.5f);
+            }
+        }
+        void setSoundVolume(int handle, int volMb, int ms) override {
+            (void)ms;
+            if (handle <= 0 || handle > static_cast<int>(scriptSounds.size())) return;
+            auto& e = scriptSounds[handle - 1];
+            e.baseGain = std::clamp(std::pow(10.f, static_cast<float>(volMb) / 2000.f) * 0.5f, 0.f, 0.85f);
+            e.active = (e.baseGain > 1e-3f);
+            if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                if (!audio.isEnabled() || isMatchPaused() || !e.active) {
+                    audio.setLoopState(e.loopId, false, 0.f, 1.f, 0.5f);
+                } else if (e.threeD) {
+                    audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, e.baseGain, 1.f, 6.f, 55.f);
+                } else {
+                    audio.setLoopState(e.loopId, true, e.baseGain, 1.f, 0.5f);
+                }
+            }
+        }
+        void updateLoops(bool activeMatch, bool paused, float timeScale) {
+            const float pitch = std::clamp(timeScale, 0.25f, 2.0f);
+            const bool allowPlay = audio.isEnabled() && activeMatch && !paused;
+            for (auto& e : scriptSounds) {
+                if (allowPlay && e.active) {
+                    if (e.loopId == ra2::audio::AudioEngine::kInvalidLoop) {
+                        e.loopId = audio.createLoop(e.path, 0.f, ra2::audio::AudioBus::Sfx);
+                    }
+                    if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                        if (e.threeD) audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, e.baseGain, pitch, 6.f, 55.f);
+                        else audio.setLoopState(e.loopId, true, e.baseGain, pitch, 0.5f);
+                    }
+                } else if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.setLoopState(e.loopId, false, 0.f, pitch, 0.5f);
+                }
+            }
+        }
+        void destroyAll() {
+            for (auto& e : scriptSounds) {
+                if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(e.loopId);
+                    e.loopId = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+            }
+            scriptSounds.clear();
+            hingeCache.clear();
+            soundTags.clear();
+            pendingDmg.clear();
+            pendingZaps.clear();
+            pendingPts.clear();
+            pendingElims.clear();
+        }
+    };
+    SimArenaScriptHost arenaScriptHost{
+        physics, arena, arenaZoneIds, arenaDynBodies, arenaStaticSubBodies, arenaStaticBody, sim, slots, audio,
+        assets, exeDir, matchType, matchOver, showControls, showPauseMenu, showOptions, matchElapsed};
+    ra2::script::ArenaScriptRuntime arenaScript;
+    auto shutdownArenaScript = [&]() {
+        arenaScript.shutdown();
+        arenaScriptHost.destroyAll();
+    };
     constexpr float kImmobileGrace = 5.f, kImmobileCountdown = 10.f;
     const fs::path uiCommon = fs::path(assets) / "UI" / "common";
     Texture2D texWarn = headless ? Texture2D{} : loadTex((uiCommon / "immobility_warning.tga").string()).tex;
@@ -3433,12 +4620,14 @@ int main(int argc, char** argv) {
     Texture2D texGreenDot = headless ? Texture2D{} : uiTex(exeDir, assets, "common/greendot.bmp");
     Texture2D texYellowDot = headless ? Texture2D{} : uiTex(exeDir, assets, "common/yellowdot.bmp");
     Texture2D texRedDot = headless ? Texture2D{} : uiTex(exeDir, assets, "common/reddot.bmp");
+    drawSplashFrame(false);
     Texture2D texCement = headless ? Texture2D{} : uiTex(exeDir, assets, "common/cement_background.bmp");
     Texture2D texLogo = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/ra2_logo.tga");
     Texture2D texMainCard = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_backdrop.tga");
     Texture2D texSide1 = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_backdrop_side1.tga");
     Texture2D texSide2 = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_backdrop_side2.tga");
     Texture2D texSide3 = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_backdrop_side3.tga");
+    drawSplashFrame(false);
     Texture2D texBarUL = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_bar_UL.tga");
     Texture2D texBarUR = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_bar_UR.tga");
     Texture2D texBarLL = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_bar_LL.tga");
@@ -3451,6 +4640,7 @@ int main(int argc, char** argv) {
     Texture2D texChkOff = headless ? Texture2D{} : uiTex(exeDir, assets, "common/checkbox_unchecked.tga");
     Texture2D texSlider = headless ? Texture2D{} : uiTex(exeDir, assets, "common/slider_h.tga");
     Texture2D texDialogPat = headless ? Texture2D{} : uiTex(exeDir, assets, "common/dialog_pattern1.bmp");
+    drawSplashFrame(false);
     Texture2D texOptVidOn = headless ? Texture2D{} : uiTex(exeDir, assets, "common/opt_video_bc.bmp");
     Texture2D texOptVidOff = headless ? Texture2D{} : uiTex(exeDir, assets, "common/opt_video_bn.bmp");
     Texture2D texOptAudOn = headless ? Texture2D{} : uiTex(exeDir, assets, "common/opt_audio_bc.bmp");
@@ -3461,6 +4651,7 @@ int main(int argc, char** argv) {
     Texture2D texWashers = headless ? Texture2D{} : uiTex(exeDir, assets, "common/junk_washers.tga");
     Texture2D texBolt = headless ? Texture2D{} : uiTex(exeDir, assets, "common/junk_bolt.tga");
     Texture2D texSampleArena = headless ? Texture2D{} : uiTex(exeDir, assets, "exhibition/sample_arena.bmp");
+    drawSplashFrame(false);
     Texture2D texModeCard[5] = {};
     if (!headless) {
         texModeCard[0] = uiTex(exeDir, assets, "exhibition/deathmatch.bmp");
@@ -3469,6 +4660,7 @@ int main(int argc, char** argv) {
         texModeCard[3] = uiTex(exeDir, assets, "exhibition/tabletop.bmp");
         texModeCard[4] = uiTex(exeDir, assets, "exhibition/kingofthehill.bmp");
     }
+    drawSplashFrame(false);
     Texture2D texWeightBtn[4] = {};
     Texture2D texCtrlBg{}, texCtrlAnalog{}, texCtrlSwitch{}, texCtrlButton{};
     if (!headless) {
@@ -3481,17 +4673,19 @@ int main(int argc, char** argv) {
         texCtrlSwitch = uiTex(exeDir, assets, "botlab/ctrl_switch.bmp");
         texCtrlButton = uiTex(exeDir, assets, "botlab/ctrl_button.bmp");
     }
+    drawSplashFrame(false);
     Texture2D texParticles[static_cast<size_t>(ra2fx::ParticleTex::Count)] = {};
     if (!headless && !assets.empty()) {
         static constexpr const char* kParticleFiles[static_cast<size_t>(ra2fx::ParticleTex::Count)] = {
             "spark.tga", "smoke.tga", "smoke2.tga", "smoke3.tga",
             "metal.tga", "metalplate.tga", "metalslice.tga", "metal_nutbolt.tga",
-            "rubber.tga", "rubberslice.tga",
+            "rubber.tga", "rubberslice.tga", "flame.tga",
         };
         const fs::path pDir = fs::path(assets) / "Arenas" / "particles";
         for (size_t pi = 0; pi < static_cast<size_t>(ra2fx::ParticleTex::Count); ++pi) {
             texParticles[pi] = loadTex((pDir / kParticleFiles[pi]).string()).tex;
             if (texParticles[pi].id) SetTextureWrap(texParticles[pi], TEXTURE_WRAP_CLAMP);
+            drawSplashFrame(false);
         }
     }
     std::map<std::string, ra2fx::DecalBitmap> decalBitmaps;
@@ -3507,7 +4701,13 @@ int main(int argc, char** argv) {
             std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             ra2fx::DecalBitmap bmp;
             if (ra2fx::DecalBitmap::decodeTga(bytes, false, bmp)) decalBitmaps[dfn] = std::move(bmp);
+            drawSplashFrame(false);
         }
+    }
+    splashActive = false;
+    if (!headless && texSplash.id) {
+        UnloadTexture(texSplash);
+        texSplash = {};
     }
     auto lower = [](std::string s) {
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -3646,7 +4846,7 @@ int main(int argc, char** argv) {
 
                 for (const Drive& d : st.drives) {
                     if (d.detached || d.motorSound.empty()) continue;
-                    const bool isWeapon = (d.wheel < 0 && d.burst < 0 && d.slider < 0 && d.piston < 0);
+                    const bool isWeapon = (!d.isSteering && d.wheel < 0 && d.burst < 0 && d.slider < 0 && d.piston < 0);
                     const float compHp = st.combat.compHpScale(d.comp);
                     const float pwrScale = std::clamp(elecScale * compHp, 0.f, 1.f);
                     const bool commanded = (std::fabs(d.lastThrottle) > 0.05f);
@@ -3980,6 +5180,7 @@ int main(int argc, char** argv) {
     auto startDrop = [&]() {
         setCrashStage("startDrop");
         showPauseMenu = false;
+        shutdownArenaScript();
         motorAudio.destroyAll(audio);
         crowdAudio.destroyAll(audio);
         announcerQueue.clear();
@@ -4002,9 +5203,17 @@ int main(int argc, char** argv) {
         particles.clear();
         dmgPopups.clear();
         electricArcs.clear();
+        cinematicCam.reset();
+        driverCam.reset();
         smokeEmitAcc = 0.f;
+        arenaEmitterAcc = 0.f;
+        flameDmgAcc = 0.f;
         smokeTickIdx = 0;
         arenaZoneIds.clear();
+        arenaDynBodies.clear();
+        arenaStaticSubBodies.clear();
+        arenaStaticBody = ra2::sim::kInvalidBody;
+        arenaDynMats.clear();
         arenaNavGrid.clearDynamicObstacles();
         nextDynNavStampT = -1.f;
         lastDynElimCount = -1;
@@ -4020,7 +5229,51 @@ int main(int argc, char** argv) {
             sim[i].writeOff.assign(nSlots, 0);
         }
         physics->setMagicMaxSpeed(maxSpeed);
-        if (!arena.colIdx.empty()) physics->addStaticMesh(arena.colVerts, arena.colIdx);
+        if (hazardsEnabled && (!arena.dynBodies.empty() || !arena.staticSubBodies.empty())) {
+            if (!arena.staticOnlyColIdx.empty())
+                arenaStaticBody = physics->addStaticMesh(arena.staticOnlyColVerts, arena.staticOnlyColIdx);
+            for (const auto& sb : arena.staticSubBodies) {
+                const ra2::sim::BodyId sbid = physics->addStaticMesh(sb.verts, sb.idx);
+                arenaStaticSubBodies.push_back(sbid);
+            }
+            for (const auto& d : arena.dynBodies) {
+                ra2::sim::PhysicsWorld::ArenaBodyOptions opts;
+                opts.friction = d.friction;
+                opts.restitution = d.restitution;
+                opts.noCollision = d.noCollision;
+                opts.startInactive = d.inactive;
+                opts.allowSleeping = d.allowSleeping;
+                const ra2::sim::BodyId bid = physics->addDynamicArenaBody(d.hulls, d.origin0, d.mass, opts);
+                if (bid != ra2::sim::kInvalidBody && d.hasPivot)
+                    physics->addPointConstraint(ra2::sim::kInvalidBody, bid, d.worldPivot);
+                if (bid != ra2::sim::kInvalidBody && d.dashpotStiffness > 0.f)
+                    physics->addAngularDashpot(bid, d.dashpotStiffness, d.dashpotDampingRatio,
+                                               d.dashpotStiffness * 1.25f, 0.38f);
+                arenaDynBodies.push_back(bid);
+            }
+            for (const auto& dp : arena.disabledPairs) {
+                const auto ba = arenaScriptHost.findArenaBody(dp.b1);
+                const auto bb = arenaScriptHost.findArenaBody(dp.b2);
+                if (ba != ra2::sim::kInvalidBody && bb != ra2::sim::kInvalidBody) {
+                    physics->disableBodyPairCollision(ba, bb);
+                } else if (arenaStaticBody != ra2::sim::kInvalidBody) {
+                    const auto dyn = (ba != ra2::sim::kInvalidBody) ? ba : bb;
+                    const std::string& statName = (ba != ra2::sim::kInvalidBody) ? dp.b2 : dp.b1;
+                    std::string sl;
+                    sl.reserve(statName.size());
+                    for (char c : statName) sl += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    // Only disable against the merged static arena mesh when the pair explicitly names a
+                    // main shell/floor body — never when paired with a zone (e.g. parkinglot hazardzone1/2
+                    // -> cinderblock1..25) or an individual static prop (h_scaffold/h_barrel).
+                    if (dyn != ra2::sim::kInvalidBody &&
+                        (sl == "main_collision" || sl == "collision box" || sl == "floor_collision")) {
+                        physics->disableBodyPairCollision(arenaStaticBody, dyn);
+                    }
+                }
+            }
+        } else {
+            if (!arena.colIdx.empty()) arenaStaticBody = physics->addStaticMesh(arena.colVerts, arena.colIdx);
+        }
         for (const auto& z : arena.zones) {
             arenaZoneIds.push_back(physics->addZone(z.xyz, ra2::sim::kInvalidBody, -1));
             if (!hazardsEnabled) continue;
@@ -4270,6 +5523,7 @@ int main(int argc, char** argv) {
                         }
                         Drive nd{-1, -1, -1, slider, piston, a.comp, a.speed, a.gain, false, a.stroke, false, st.axleIdx[a.comp]};
                         nd.parentBodyIdx = st.bodyOfComp[a.comp];
+                        nd.isServo = a.isServoPiston;
                         nd.fireSound = a.fireSound;
                         st.drives.push_back(std::move(nd));
                     }
@@ -4298,6 +5552,7 @@ int main(int argc, char** argv) {
                     }
                     Drive nd{hinge, wheel, burst, -1, -1, a.comp, a.speed, a.gain, a.freewheel, 0.f, false, st.axleIdx[a.comp]};
                     nd.parentBodyIdx = st.bodyOfComp[a.comp];
+                    nd.isServo = a.isServo;
                     nd.motorSound = a.motorSound;
                     nd.fireSound = a.fireSound;
                     if (a.isWheel) nd.wheelComps = collectWheelComps(a);
@@ -4411,32 +5666,27 @@ int main(int argc, char** argv) {
                 }
             }
             auto evalPairsInit = [&](const Drive& d, const std::vector<float>& sig, std::uint8_t rPos, std::uint8_t rNeg) {
-                if (d.numPairs <= 0) return 0.f;
-                struct PairAcc { float pos = 0.f, neg = 0.f; bool hasPos = false; };
-                std::vector<PairAcc> acc(d.numPairs);
+                float total = 0.f;
                 for (const auto& cl : d.compiledLinks) {
                     if (cl.role != rPos && cl.role != rNeg) continue;
                     if (cl.sigIdx < 0 || cl.sigIdx >= static_cast<int>(sig.size())) continue;
-                    const float v = sig[cl.sigIdx] * cl.sign;
-                    PairAcc& p = acc[cl.pairId];
-                    if (cl.role == rNeg) p.neg -= v;
-                    else { p.pos += v; p.hasPos = true; }
+                    const float halfMag = std::max(0.f, sig[cl.sigIdx] * cl.sign);
+                    if (cl.role == rNeg) total -= halfMag;
+                    else total += halfMag;
                 }
-                float total = 0.f;
-                for (int p = 0; p < d.numPairs; ++p) total += acc[p].hasPos ? acc[p].pos : acc[p].neg;
                 return std::clamp(total, -1.f, 1.f);
             };
             float fx = 0.f, fz = 0.f, torqueY = 0.f, cx = 0.f, cz = 0.f;
             int cnt = 0;
             for (const Drive& d : st.drives) {
-                if (d.burst >= 0 || d.slider >= 0) continue;
+                if (d.wheel < 0) continue;
                 for (const AxleDef& a : s.axles) if (a.comp == d.comp && (!d.isSteering || a.isSteering)) { cx += a.point.x; cz += a.point.z; ++cnt; }
             }
             if (cnt) { cx /= cnt; cz /= cnt; }
             st.nfx = -std::sin(s.yaw);
             st.nfz = -std::cos(s.yaw);
             for (const Drive& d : st.drives) {
-                if (d.burst >= 0 || d.slider >= 0) continue;
+                if (d.wheel < 0) continue;
                 for (const AxleDef& a : s.axles) {
                     if (a.comp != d.comp) continue;
                     if (d.isSteering) {
@@ -4611,7 +5861,20 @@ int main(int argc, char** argv) {
             matchPhase = MatchPhase::Fighting;
             countdownRem = 0.f;
             introTimer = 0.f;
-        } else if (ra2Cfg.arenaIntros) {
+        }
+        if (!arena.sourcePath.empty()) {
+            const std::string scriptMod = ra2::script::findArenaScriptModule(
+                arena.sourcePath, arenaScriptHost.moduleSearchRoots());
+            if (!scriptMod.empty()) {
+                if (!arenaScript.loadModule(&arenaScriptHost, scriptMod, hazardsEnabled)) {
+                    std::fprintf(stderr, "[SCRIPT] load '%s' failed: %s\n",
+                                 scriptMod.c_str(), arenaScript.lastError().c_str());
+                } else if (matchPhase == MatchPhase::Fighting) {
+                    arenaScript.activate(true);
+                }
+            }
+        }
+        if (!(headless || !shot.empty() || dropShot || benchSecs > 0.f) && ra2Cfg.arenaIntros) {
             matchPhase = MatchPhase::Intro;
             introTimer = 0.f;
             introDuration = 5.5f;
@@ -4637,21 +5900,14 @@ int main(int argc, char** argv) {
     };
     // Sets every driven axle of a bot from its precompiled control links (zero heap allocations).
     auto evalPairLinks = [&](const Drive& d, const std::vector<float>& signal, std::uint8_t rolePos, std::uint8_t roleNeg) {
-        if (d.numPairs <= 0) return 0.f;
-        struct PairAcc { float pos = 0.f, neg = 0.f; bool hasPos = false; };
-        PairAcc accBuf[16]{};
-        std::vector<PairAcc> heapAcc;
-        PairAcc* acc = d.numPairs <= 16 ? accBuf : (heapAcc.resize(d.numPairs), heapAcc.data());
+        float total = 0.f;
         for (const auto& cl : d.compiledLinks) {
             if (cl.role != rolePos && cl.role != roleNeg) continue;
             if (cl.sigIdx < 0 || cl.sigIdx >= static_cast<int>(signal.size())) continue;
-            const float v = signal[cl.sigIdx] * cl.sign;
-            PairAcc& p = acc[cl.pairId];
-            if (cl.role == roleNeg) p.neg -= v;
-            else { p.pos += v; p.hasPos = true; }
+            const float halfMag = std::max(0.f, signal[cl.sigIdx] * cl.sign);
+            if (cl.role == roleNeg) total -= halfMag;
+            else total += halfMag;
         }
-        float total = 0.f;
-        for (int p = 0; p < d.numPairs; ++p) total += acc[p].hasPos ? acc[p].pos : acc[p].neg;
         return std::clamp(total, -1.f, 1.f);
     };
     auto fireOf = [&](const Drive& d, const std::vector<float>& signal) {
@@ -4674,7 +5930,13 @@ int main(int argc, char** argv) {
             } else if (d.slider >= 0) {
                 const float e = evalPairLinks(d, signal, 0, 1);
                 const float maxForce = d.gain * pistonForceScale;
-                physics->setSliderMotor(d.slider, e == 0.f ? 0.f : e * d.speed, maxForce);
+                if (d.isServo) {
+                    const float throttleFrac = std::fabs(e) * sim[slot].combat.compHpScale(d.comp);
+                    physics->setSliderServo(d.slider, e == 0.f ? 0.f : e * d.speed,
+                                            maxForce * 4.0f, maxForce * 6.0f, throttleFrac);
+                } else {
+                    physics->setSliderMotor(d.slider, e == 0.f ? 0.f : e * d.speed, maxForce);
+                }
             } else if (d.burst >= 0) {
                 physics->triggerBurstMotor(d.burst, fireOf(d, signal));
             } else if (d.isSteering && d.wheel >= 0) {
@@ -4683,10 +5945,20 @@ int main(int argc, char** argv) {
                 d.lastThrottle = thr;
                 physics->setWheelDrive(d.wheel, motorSign * thr * d.gain * torqueScale * wheelDriveScale, motorSign * thr);
                 physics->setWheelSteer(d.wheel, stv * 0.61f);
+            } else if (d.isSteering) {
+                // Wheel detached from an intact Steering hub: keep its kingpin steerHinge attached without spin-motor drive.
+                d.lastThrottle = 0.f;
             } else if (d.wheel >= 0) {
                 const float t = evalPairLinks(d, signal, 0, 1);
                 d.lastThrottle = t;
                 physics->setWheelDrive(d.wheel, motorSign * t * d.gain * torqueScale * wheelDriveScale, motorSign * t);
+            } else if (d.isServo) {
+                const float t = evalPairLinks(d, signal, 0, 1);
+                d.lastThrottle = t;
+                const float activeTorque = d.gain * torqueScale * 4.5f;
+                const float holdTorque = d.gain * torqueScale * 8.0f;
+                const float throttleFrac = std::fabs(t) * sim[slot].combat.compHpScale(d.comp);
+                physics->setHingeServo(d.hinge, motorSign * t * d.speed, activeTorque, holdTorque, throttleFrac);
             } else {
                 const float t = evalPairLinks(d, signal, 0, 1);
                 d.lastThrottle = t;
@@ -4804,7 +6076,6 @@ int main(int argc, char** argv) {
             return c.keys.size() >= 2 ? (down(0) ? 1.f : 0.f) - (down(1) ? 1.f : 0.f) : (down(0) ? 1.f : 0.f);
         });
     };
-    const bool autoDrive = std::getenv("RA2_AUTODRIVE") != nullptr;
     auto autoSignals = [&](int slot) {
         const bool turn = std::getenv("RA2_AUTOTURN") != nullptr;
         const bool osc = std::getenv("RA2_AUTOOSC") != nullptr;
@@ -5089,6 +6360,16 @@ int main(int argc, char** argv) {
         }
         const bool activeAudio = audio.isEnabled() && screen == Scr::Match && !showControls && !showPauseMenu && !showOptions;
         crowdAudio.onElimination(audio, activeAudio, aliveLoaded <= 1);
+        if (reason == ElimReason::Destroyed) {
+            Vec3 elimPos{0.f, 0.f, 0.f};
+            if (physics && sim[k].dropBody != ra2::sim::kInvalidBody) {
+                const auto ep = physics->position(sim[k].dropBody);
+                elimPos = {ep.x, ep.y, ep.z};
+            } else if (k < slots.size()) {
+                elimPos = {slots[k].target.x, slots[k].target.y, slots[k].target.z};
+            }
+            cinematicCam.onElimination(matchElapsed, {elimPos.x, elimPos.y, elimPos.z}, static_cast<int>(k), true);
+        }
     };
     auto updateImmobility = [&](float dt) {
         for (size_t k = 0; k < sim.size(); ++k) {
@@ -5276,27 +6557,34 @@ int main(int argc, char** argv) {
             if (s.hulls[hi].mass > 0.f) rawRemMass[hb] += s.hulls[hi].mass;
         }
 
-        // Disable every Drive & SmartZone belonging to detached components, lost wheels, or emptied child bodies.
+        // Disable Drive constraints only when the motor/actuator itself detached or its body became empty.
+        // When only a wheel detaches from an intact motor/steering hub, disable Magic Mobility wheel propulsion
+        // but keep the hinge active so the axle stays attached to the motor.
         for (Drive& d : st.drives) {
             if (d.detached) continue;
-            bool gone = (d.comp >= 0 && d.comp < nComps && st.combat.comps[d.comp].detachState != 0);
-            if (!gone && d.bodyIdx > 0 && d.bodyIdx < nBodies && affectedBody[d.bodyIdx] && remByBody[d.bodyIdx].empty()) {
-                gone = true;
+            bool motorGone = (d.comp >= 0 && d.comp < nComps && st.combat.comps[d.comp].detachState != 0);
+            if (!motorGone && d.bodyIdx > 0 && d.bodyIdx < nBodies && affectedBody[d.bodyIdx] && remByBody[d.bodyIdx].empty()) {
+                motorGone = true;
             }
-            if (!gone && d.wheel >= 0 && !d.wheelComps.empty()) {
+            if (motorGone) {
+                if (d.burst >= 0) physics->disableBurstMotor(d.burst);
+                if (d.piston >= 0) physics->disableBurstPiston(d.piston);
+                if (d.wheel >= 0) { physics->disableWheel(d.wheel, true); d.wheel = -1; }
+                if (d.slider >= 0) physics->disableConstraint(d.slider);
+                if (d.hinge >= 0) physics->disableConstraint(d.hinge);
+                d.detached = true;
+                continue;
+            }
+            if (d.wheel >= 0 && !d.wheelComps.empty()) {
                 bool anyWheelLeft = false;
                 for (int wc : d.wheelComps) {
                     if (wc >= 0 && wc < nComps && st.combat.comps[wc].detachState == 0) { anyWheelLeft = true; break; }
                 }
-                if (!anyWheelLeft) gone = true;
+                if (!anyWheelLeft) {
+                    physics->disableWheel(d.wheel, false);
+                    d.wheel = -1;
+                }
             }
-            if (!gone) continue;
-            if (d.burst >= 0) physics->disableBurstMotor(d.burst);
-            if (d.piston >= 0) physics->disableBurstPiston(d.piston);
-            if (d.wheel >= 0) physics->disableWheel(d.wheel);
-            if (d.slider >= 0) physics->disableConstraint(d.slider);
-            if (d.hinge >= 0) physics->disableConstraint(d.hinge);
-            d.detached = true;
         }
         for (size_t zi = 0; zi < s.zones.size() && zi < st.botZoneIds.size(); ++zi) {
             const int zc = s.zones[zi].comp;
@@ -5309,6 +6597,21 @@ int main(int argc, char** argv) {
         for (int bi = 0; bi < nBodies; ++bi) {
             if (!affectedBody[bi] || st.simBodies[bi] == ra2::sim::kInvalidBody) continue;
             if (remByBody[bi].empty() && bi > 0) {
+                // Defensively re-parent any still-attached visual parts (e.g. hull-less custom/DSL motor axles).
+                for (size_t gi = 0; gi < s.gpu.size() && gi < st.partBodyIdx.size(); ++gi) {
+                    if (st.partBodyIdx[gi] != bi) continue;
+                    const GpuPart& g = s.gpu[gi];
+                    if (g.comp < 0 || g.comp >= nComps || isDetached[g.comp]) continue;
+                    const int fallbackB = std::clamp(st.bodyOfComp[g.comp], 0, nBodies - 1);
+                    if (fallbackB != bi && st.simBodies[fallbackB] != ra2::sim::kInvalidBody) {
+                        st.partBodyIdx[gi] = fallbackB;
+                        auto& srcOb = st.opaqueByBody[bi];
+                        srcOb.erase(std::remove(srcOb.begin(), srcOb.end(), static_cast<int>(gi)), srcOb.end());
+                        if (g.kind == 0 && !g.translucent && !g.isInternalHidden) {
+                            st.opaqueByBody[fallbackB].push_back(static_cast<int>(gi));
+                        }
+                    }
+                }
                 physics->removeBody(st.simBodies[bi]);
                 st.simBodies[bi] = ra2::sim::kInvalidBody;
                 if (bi < static_cast<int>(st.bodyValid.size())) st.bodyValid[bi] = false;
@@ -5403,6 +6706,11 @@ int main(int argc, char** argv) {
         DebrisBody db;
         db.body = debrisBodyId;
         db.boundRadius = debrisBoundR;
+        if (debrisBodyId != ra2::sim::kInvalidBody) {
+            const auto dCom = physics->position(debrisBodyId);
+            const float dx = dCom.x - debrisOrigin.x, dy = dCom.y - debrisOrigin.y, dz = dCom.z - debrisOrigin.z;
+            db.boundRadius += std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
         const std::array<float, 16> tNegDebris = transColMat(-debrisOrigin.x, -debrisOrigin.y, -debrisOrigin.z);
         const std::array<float, 16> tNegOrig0 = transColMat(-s.origin0.x, -s.origin0.y, -s.origin0.z);
         bool powerChanged = false;
@@ -5440,9 +6748,33 @@ int main(int argc, char** argv) {
         if (debrisBodyId != ra2::sim::kInvalidBody && !db.parts.empty()) {
             if (!headless) particles.emitDetachBurst(debrisOrigin.x, debrisOrigin.y, debrisOrigin.z);
             debrisBodies.push_back(std::move(db));
-            while (debrisBodies.size() > kMaxDebrisBodies) {
-                physics->removeBody(debrisBodies.front().body);
-                debrisBodies.erase(debrisBodies.begin());
+            size_t matchBots = 0;
+            for (const Slot& sl : slots) if (sl.loaded) ++matchBots;
+            const size_t maxDebrisBodies = std::max<size_t>(1, matchBots) * kDebrisPerBot;
+            while (debrisBodies.size() > maxDebrisBodies) {
+                // Priority eviction: prefer behind/off-screen, sleeping, distant, older debris; never evict the newest.
+                float fx = lastCamTarget.x - lastCamPos.x;
+                float fy = lastCamTarget.y - lastCamPos.y;
+                float fz = lastCamTarget.z - lastCamPos.z;
+                const float fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+                if (fl > 1e-4f) { fx /= fl; fy /= fl; fz /= fl; }
+                else { fx = 0.f; fy = 0.f; fz = -1.f; }
+                size_t victim = 0;
+                float bestScore = -1e30f;
+                const size_t limit = debrisBodies.size() > 1 ? debrisBodies.size() - 1 : 1;
+                for (size_t di = 0; di < limit; ++di) {
+                    const DebrisBody& cand = debrisBodies[di];
+                    const auto cp = physics->position(cand.body);
+                    const float vx = cp.x - lastCamPos.x, vy = cp.y - lastCamPos.y, vz = cp.z - lastCamPos.z;
+                    const float dist = std::sqrt(vx * vx + vy * vy + vz * vz);
+                    const float fwdDot = vx * fx + vy * fy + vz * fz;
+                    float score = dist * 0.5f + static_cast<float>(limit - di) * 0.02f;
+                    if (fwdDot < -cand.boundRadius) score += 1000.f;
+                    if (physics->isSleeping(cand.body)) score += 200.f;
+                    if (score > bestScore) { bestScore = score; victim = di; }
+                }
+                physics->removeBody(debrisBodies[victim].body);
+                debrisBodies.erase(debrisBodies.begin() + static_cast<ptrdiff_t>(victim));
             }
         } else if (debrisBodyId != ra2::sim::kInvalidBody) {
             physics->removeBody(debrisBodyId);
@@ -5502,10 +6834,12 @@ int main(int argc, char** argv) {
         };
 
         auto applyOneDir = [&](int atkBot, int atkComp, ra2::sim::BodyId atkBody, bool atkStatic,
+                               int atkArenaMatKind, float atkArenaDmgScale, int atkArenaSoundTag,
                                int tgtBot, int tgtComp, float closingSpeed, float impulseJ,
                                Vec3 impactPt, Vec3 normalAtkToTgt) {
-            if (tgtBot < 0 || tgtBot >= static_cast<int>(sim.size()) || sim[tgtBot].eliminated) return;
+            if (tgtBot < 0 || tgtBot >= static_cast<int>(sim.size())) return;
             auto& tgtState = sim[tgtBot];
+            const bool tgtEliminated = tgtState.eliminated;
             if (tgtState.combat.comps.empty()) return;
             const int tgtCompIdx =
                 (tgtComp >= 0 && tgtComp < static_cast<int>(tgtState.combat.comps.size())) ? tgtComp : 0;
@@ -5527,8 +6861,24 @@ int main(int argc, char** argv) {
                 }
             }
 
-            const float dmg = ra2::combat::computeImpactDamage(
-                atkSpec, tgtMat, closingSpeed, impulseJ, normalAtkToTgt, atkQuat);
+            // Arena::vt[6] sub-material override (e.g. SetSubMaterial/SetSubMaterialSound): dmg = impulseJ * scale, bypasses Rubber immunity.
+            const bool hasArenaSubOverride = (atkBot < 0 && atkArenaDmgScale >= 0.f);
+            float dmg = 0.f;
+            if (hasArenaSubOverride) {
+                (void)atkArenaMatKind;
+                dmg = impulseJ * atkArenaDmgScale;
+            } else {
+                dmg = ra2::combat::computeImpactDamage(
+                    atkSpec, tgtMat, closingSpeed, impulseJ, normalAtkToTgt, atkQuat);
+            }
+            if (hasArenaSubOverride && dmg > 0.5f && playCombatAudio &&
+                atkArenaSoundTag >= 0 && atkArenaSoundTag < static_cast<int>(arenaScriptHost.soundTags.size()) &&
+                (matchElapsed - tgtState.lastImpactSfxT) >= 0.14f) {
+                const auto da = ra2::audio::computeDamageAudio(std::max(15.f, dmg), closingSpeed, true, false, nextAudioRand01());
+                queueImpactSfx(arenaScriptHost.soundTags[atkArenaSoundTag], impactPt,
+                               std::max(0.45f, da.volume), da.pitch * slowPitch, 8.0f, 65.f, 0.2f);
+                tgtState.lastImpactSfxT = matchElapsed;
+            }
             if (dmg < ra2::combat::kMinDamageThreshold) {
                 if (!headless && ra2Cfg.graphicEffects && closingSpeed > 2.5f && tgtMat != MaterialKind::Rubber &&
                     atkSpec.material != MaterialKind::Rubber) {
@@ -5542,7 +6892,7 @@ int main(int argc, char** argv) {
                         const std::string& clip = !tgtCc.damageSounds.empty() ? pickAudioVariant(tgtCc.damageSounds)
                                                 : (atkCcPtr && !atkCcPtr->damageSounds.empty()) ? pickAudioVariant(atkCcPtr->damageSounds)
                                                 : std::string("sounds\\metal_collision_light.wav");
-                        queueImpactSfx(clip, impactPt, da.volume, da.pitch * slowPitch, 5.5f, 40.f);
+                        queueImpactSfx(clip, impactPt, da.volume, da.pitch * slowPitch, 9.0f, 65.f, tgtCc.isChassis ? 0.10f : 0.f);
                         tgtState.lastBumpSfxT = matchElapsed;
                     }
                 }
@@ -5554,33 +6904,48 @@ int main(int argc, char** argv) {
                 [&](int ci) { return compWorldPos(tgtBot, ci); });
             if (res.fracturedComp >= 0) pendingFractures.emplace_back(tgtBot, res.fracturedComp);
             if (res.appliedDmg <= 0.f) return;
-            crowdAudio.onDamageHit(audio, playCombatAudio, res.appliedDmg, res.critTriggered, res.fracturedComp >= 0);
+            if (!tgtEliminated) {
+                crowdAudio.onDamageHit(audio, playCombatAudio, res.appliedDmg, res.critTriggered, res.fracturedComp >= 0);
+                cinematicCam.onHit(matchElapsed, {impactPt.x, impactPt.y, impactPt.z},
+                                   atkStatic ? -1 : atkBot, tgtBot, res.appliedDmg,
+                                   res.critTriggered, res.fracturedComp >= 0);
+            }
             if (playCombatAudio) {
                 const bool atkHasSfx = (atkCcPtr && !atkCcPtr->isChassis && !atkCcPtr->damageSounds.empty());
                 const float minCd = (atkHasSfx && atkCcPtr->damageSounds[0].find("sawblade") != std::string::npos) ? 0.18f : 0.065f;
-                if (res.critTriggered || res.fracturedComp >= 0 || (matchElapsed - tgtState.lastImpactSfxT) >= minCd) {
+                float& lastSfxT = tgtCc.isChassis ? tgtState.lastChassisSfxT : tgtState.lastImpactSfxT;
+                if (res.critTriggered || res.fracturedComp >= 0 || (matchElapsed - lastSfxT) >= minCd) {
                     const auto da = ra2::audio::computeDamageAudio(
                         res.appliedDmg, closingSpeed, atkHasSfx, res.critTriggered, nextAudioRand01());
                     if (da.audible) {
                         const float bonus = res.critTriggered ? 0.50f : (res.fracturedComp >= 0 ? 0.35f : 0.f);
                         const float pitch = da.pitch * slowPitch;
-                        if (atkHasSfx) {
+                        if (tgtCc.isChassis) {
+                            const std::string& chClip = !tgtCc.damageSounds.empty()
+                                                            ? pickAudioVariant(tgtCc.damageSounds)
+                                                            : std::string("sounds\\aluminum_collision.wav");
+                            queueImpactSfx(chClip, impactPt, da.volume, pitch, 10.0f, 75.f, bonus + 0.15f);
+                            if (atkHasSfx) {
+                                queueImpactSfx(pickAudioVariant(atkCcPtr->damageSounds), impactPt,
+                                               da.volume * 0.90f, pitch, 9.0f, 70.f, bonus);
+                            }
+                        } else if (atkHasSfx) {
                             queueImpactSfx(pickAudioVariant(atkCcPtr->damageSounds), impactPt,
-                                           da.volume, pitch, 7.0f, 60.f, bonus);
-                            if (!tgtCc.damageSounds.empty() && res.appliedDmg >= 35.f) {
+                                           da.volume, pitch, 9.0f, 70.f, bonus);
+                            if (!tgtCc.damageSounds.empty() && res.appliedDmg >= 15.f) {
                                 queueImpactSfx(pickAudioVariant(tgtCc.damageSounds), impactPt,
-                                               da.volume * 0.52f, pitch, 6.5f, 50.f, bonus * 0.5f);
+                                               da.volume * 0.75f, pitch, 8.5f, 65.f, bonus * 0.5f);
                             }
                         } else {
                             const std::string& clip = !tgtCc.damageSounds.empty()
                                                           ? pickAudioVariant(tgtCc.damageSounds)
                                                           : std::string("sounds\\aluminum_collision.wav");
-                            queueImpactSfx(clip, impactPt, da.volume, pitch, 7.0f, 60.f, bonus);
+                            queueImpactSfx(clip, impactPt, da.volume, pitch, 9.0f, 70.f, bonus);
                         }
-                        tgtState.lastImpactSfxT = matchElapsed;
+                        lastSfxT = matchElapsed;
                     }
                 }
-                if (res.critTriggered && (matchElapsed - lastCritSfxT) >= 0.15f) {
+                if (!tgtEliminated && res.critTriggered && (matchElapsed - lastCritSfxT) >= 0.15f) {
                     static constexpr const char* kZapSfx[] = {
                         "sounds\\zapped_1.wav", "sounds\\zapped_2.wav", "sounds\\zapped_3.wav"
                     };
@@ -5595,16 +6960,16 @@ int main(int argc, char** argv) {
                     particles.emitImpactSparks(impactPt.x, impactPt.y, impactPt.z,
                                               -normalAtkToTgt.x, -normalAtkToTgt.y, -normalAtkToTgt.z,
                                               dmg, tgtMat == MaterialKind::Rubber);
-                    if (res.critTriggered) {
+                    if (!tgtEliminated && res.critTriggered) {
                         particles.emitCritBurst(impactPt.x, impactPt.y, impactPt.z, tgtState.combat.critHits);
                         electricArcs.emitChassisCritArcs(tgtBot, tgtState.combat.critHits,
                                                          slots[tgtBot].chassisDeform.curVerts.size(),
                                                          slots[tgtBot].half.x, slots[tgtBot].half.y, slots[tgtBot].half.z);
                     }
                 }
-                if (ra2Cfg.statusMessages) {
+                if (!tgtEliminated && ra2Cfg.statusMessages) {
                     dmgPopups.addHit(tgtBot, impactPt.x, impactPt.y, impactPt.z,
-                                     res.appliedDmg, res.critTriggered, res.fracturedComp >= 0);
+                                     res.appliedDmg, res.critTriggered, res.fracturedComp >= 0, atkBot < 0);
                 }
                 if (tgtState.combat.comps[tgtCompIdx].isChassis && tgtState.dropBody != ra2::sim::kInvalidBody) {
                     Slot& tgtSlot = slots[tgtBot];
@@ -5655,7 +7020,7 @@ int main(int argc, char** argv) {
             }
             syncBotCombatDegradation(tgtBot);
 
-            if (!atkStatic && atkBot >= 0 && atkBot < static_cast<int>(sim.size()) &&
+            if (!tgtEliminated && !atkStatic && atkBot >= 0 && atkBot < static_cast<int>(sim.size()) &&
                 atkBot != tgtBot && !sim[atkBot].eliminated &&
                 matchType != MatchType::KingOfTheHill &&
                 (matchType != MatchType::TeamMatch || slots[atkBot].team != slots[tgtBot].team)) {
@@ -5668,7 +7033,7 @@ int main(int argc, char** argv) {
                              dmg, res.appliedDmg, tgtState.combat.chassisHp(), tgtState.combat.chassisMaxHp(),
                              tgtState.combat.critHits, res.internalSpillHits);
             }
-            if (res.destroyedNow) {
+            if (!tgtEliminated && res.destroyedNow) {
                 markBotEliminated(static_cast<size_t>(tgtBot), ElimReason::Destroyed);
             }
         };
@@ -5680,8 +7045,10 @@ int main(int argc, char** argv) {
             const Vec3 nAB{ev.normal.x, ev.normal.y, ev.normal.z};
             const Vec3 nBA{-ev.normal.x, -ev.normal.y, -ev.normal.z};
             applyOneDir(ev.botA, ev.compA, ev.bodyA, ev.staticA,
+                        ev.arenaMatKindA, ev.arenaDamageScaleA, ev.arenaSoundTagA,
                         ev.botB, ev.compB, ev.closingSpeed, ev.impulseJ, pt, nAB);
             applyOneDir(ev.botB, ev.compB, ev.bodyB, ev.staticB,
+                        ev.arenaMatKindB, ev.arenaDamageScaleB, ev.arenaSoundTagB,
                         ev.botA, ev.compA, ev.closingSpeed, ev.impulseJ, pt, nBA);
         }
         for (const auto& [bIdx, cIdx] : pendingFractures) {
@@ -5719,6 +7086,10 @@ int main(int argc, char** argv) {
             for (size_t idx = 0; idx < arenaZoneIds.size() && idx < arena.zones.size(); ++idx) {
                 if (arenaZoneIds[idx] != ev.zone) continue;
                 const auto& z = arena.zones[idx];
+                if (arenaScript.isLoaded() && z.callbackId >= 0) {
+                    arenaScript.sendZoneEvent(ev.direction > 0 ? 1 : -1, z.callbackId,
+                                              ev.robotGroup + 1, ev.hitChassis);
+                }
                 if (dbgZone)
                     std::fprintf(stderr, "[ZONE] %s \"%s\" (cb=%d) slot=%d chassis=%d\n",
                                  ev.direction > 0 ? "ENTER" : "EXIT", z.name.c_str(), z.callbackId,
@@ -5747,6 +7118,55 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    };
+    auto drainScriptEffects = [&]() {
+        std::vector<std::pair<int, int>> scriptFractures;
+        for (const auto& d : arenaScriptHost.pendingDmg) {
+            if (d.bot < 0 || d.bot >= static_cast<int>(sim.size()) || sim[d.bot].combat.comps.empty()) continue;
+            auto& st = sim[d.bot];
+            const bool wasElim = st.eliminated;
+            const int ci = (d.comp >= 0 && d.comp < static_cast<int>(st.combat.comps.size())) ? d.comp : 0;
+            const auto res = ra2::combat::applyDamageToBot(
+                st.combat, ci, d.amt, {d.hit.x, d.hit.y, d.hit.z},
+                [&](int cidx) { return compWorldPos(d.bot, cidx); },
+                /*allowFracture*/ false);
+            if (res.appliedDmg > 0.f) {
+                syncBotCombatDegradation(d.bot);
+                if (!headless && !wasElim && ra2Cfg.statusMessages) {
+                    dmgPopups.addHit(d.bot, d.hit.x, d.hit.y, d.hit.z,
+                                     res.appliedDmg, res.critTriggered, false, true);
+                }
+                if (!wasElim && res.destroyedNow) {
+                    markBotEliminated(static_cast<size_t>(d.bot), ElimReason::Destroyed);
+                }
+            }
+        }
+        arenaScriptHost.pendingDmg.clear();
+        for (const auto& [bi, ci] : scriptFractures) detachBotComponent(bi, ci);
+
+        for (const auto& z : arenaScriptHost.pendingZaps) {
+            if (headless || !ra2Cfg.graphicEffects) continue;
+            if (z.bot >= 0 && z.bot < static_cast<int>(sim.size()) && z.bot < static_cast<int>(slots.size())) {
+                electricArcs.emitChassisCritArcs(z.bot, std::max(1, z.arcs),
+                                                 slots[z.bot].chassisDeform.curVerts.size(),
+                                                 slots[z.bot].half.x, slots[z.bot].half.y, slots[z.bot].half.z);
+            }
+        }
+        arenaScriptHost.pendingZaps.clear();
+
+        if (!(matchType == MatchType::KingOfTheHill && kingZoneIdx >= 0)) {
+            for (const auto& [bi, pts] : arenaScriptHost.pendingPts) {
+                if (bi >= 0 && bi < static_cast<int>(sim.size())) sim[bi].kothPoints += pts;
+            }
+        }
+        arenaScriptHost.pendingPts.clear();
+
+        for (int bi : arenaScriptHost.pendingElims) {
+            if (bi >= 0 && bi < static_cast<int>(sim.size())) {
+                markBotEliminated(static_cast<size_t>(bi), ElimReason::RingOut);
+            }
+        }
+        arenaScriptHost.pendingElims.clear();
     };
     const float headlessTimeLimit = std::getenv("RA2_SECS")
         ? std::max(0.1f, static_cast<float>(std::atof(std::getenv("RA2_SECS"))))
@@ -5928,6 +7348,8 @@ int main(int argc, char** argv) {
                     logBurstTransitions();
                     logPistonTransitions();
                     pollZones();
+                    if (arenaScript.isLoaded()) arenaScript.step(stepDt);
+                    drainScriptEffects();
                     stepMatchRules(stepDt);
                     ++runSteps;
                     const bool doneStep = (i + 1 == totalSteps) || (stopOnOver && matchOver);
@@ -6047,15 +7469,27 @@ int main(int argc, char** argv) {
         const float sw = static_cast<float>(GetScreenWidth());
         const float sh = static_cast<float>(GetScreenHeight());
         const float wheel = GetMouseWheelMove();
-        if (screen == Scr::Match && camMode == CamMode::Orbit && !showControls && !showPauseMenu && !showOptions) {
-            dist = std::clamp(dist - wheel * (focus < 0 ? 0.75f : 0.25f), 0.8f, 60.f);
-            if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
-                Vector2 d = GetMouseDelta();
-                yaw -= d.x * 0.4f; pitch = std::clamp(pitch + d.y * 0.4f, -10.f, 89.f);
-                autoOrbit = false;
+        camToastT = std::max(0.f, camToastT - dt);
+        const bool playerControlled = !slots.empty() && slots[0].loaded && !slots[0].isAi && !autoDrive;
+        const bool playerActive = playerControlled && (sim.empty() || !sim[0].eliminated);
+        if (screen == Scr::Match && !showControls && !showPauseMenu && !showOptions) {
+            if (camMode == CamMode::Orbit) {
+                dist = std::clamp(dist - wheel * (focus < 0 ? 0.75f : 0.25f), 0.8f, 60.f);
+                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                    Vector2 d = GetMouseDelta();
+                    yaw -= d.x * 0.4f; pitch = std::clamp(pitch + d.y * 0.4f, -10.f, 89.f);
+                    autoOrbit = false;
+                }
+            } else if (camMode == CamMode::Driver) {
+                if (std::abs(wheel) > 1e-6f) {
+                    driverCam.userZoomScale = std::clamp(driverCam.userZoomScale - wheel * 0.08f, 0.65f, 2.2f);
+                }
+                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                    Vector2 d = GetMouseDelta();
+                    driverCam.applyOrbitDrag(d.x, d.y);
+                }
             }
         }
-        const bool playerControlled = !slots.empty() && slots[0].loaded && !slots[0].isAi && !autoDrive;
         auto isPlayerBoundKey = [&](int rk) -> bool {
             if (!playerControlled || rk == KEY_NULL) return false;
             for (const BotControl& ctl : slots[0].bot.controls) {
@@ -6077,10 +7511,14 @@ int main(int argc, char** argv) {
             if (!matchModalOpen) {
                 if (IsKeyPressed(KEY_H)) hudMode = (hudMode + 1) % 3;
                 if (debugKeyPressed(KEY_M)) showMeshes = !showMeshes;
-                if (IsKeyPressed(KEY_F7) && camMode == CamMode::Orbit) autoOrbit = !autoOrbit;
+                if (IsKeyPressed(KEY_F7) && camMode == CamMode::Orbit) {
+                    autoOrbit = !autoOrbit;
+                    showCamToast(autoOrbit ? "Auto-Rotate: ON" : "Auto-Rotate: OFF");
+                }
                 if (debugKeyPressed(KEY_C)) showChassis = !showChassis;
                 if (debugKeyPressed(KEY_P)) {
                     if (physics) {
+                        shutdownArenaScript();
                         motorAudio.destroyAll(audio);
                         crowdAudio.destroyAll(audio);
                         announcerQueue.clear();
@@ -6095,25 +7533,80 @@ int main(int argc, char** argv) {
                     timeScaleIdx = std::min(5, timeScaleIdx + 1);
                 if (debugKeyPressed(KEY_BACKSPACE) || debugKeyPressed(KEY_BACKSLASH))
                     timeScaleIdx = 2;
-                if (IsKeyPressed(KEY_F2)) applyFocus(-2);
+                if (IsKeyPressed(KEY_F2)) {
+                    if (playerActive) {
+                        applyFocus(0);
+                        dist = 4.2f;
+                        camDistSmooth = dist;
+                        showCamToast("Orbit Camera (Player)");
+                    } else {
+                        applyFocus(-2);
+                        showCamToast("Orbit Camera (All Competitors)");
+                    }
+                }
                 if (IsKeyPressed(KEY_F3) && !arena.staticCams.empty()) {
                     if (camMode != CamMode::Static) { camMode = CamMode::Static; staticCamIdx = 0; }
                     else staticCamIdx = (staticCamIdx + 1) % static_cast<int>(arena.staticCams.size());
                     autoOrbit = false;
+                    showCamToast(TextFormat("Static Camera (%d/%zu)", staticCamIdx + 1, arena.staticCams.size()));
                 }
                 if (IsKeyPressed(KEY_F4) && !arena.watchCams.empty()) {
                     if (camMode != CamMode::Watch) { camMode = CamMode::Watch; watchCamIdx = 0; }
                     else watchCamIdx = (watchCamIdx + 1) % static_cast<int>(arena.watchCams.size());
                     watchInit = false;
                     autoOrbit = false;
+                    showCamToast(TextFormat("Watch Camera (%d/%zu)", watchCamIdx + 1, arena.watchCams.size()));
+                }
+                if (IsKeyPressed(KEY_F5)) {
+                    if (camMode != CamMode::Driver) {
+                        const int initSlot = (focus >= 0 && focus < static_cast<int>(slots.size()) && slots[focus].loaded)
+                                                 ? focus
+                                                 : (playerActive ? 0 : -1);
+                        camMode = CamMode::Driver;
+                        driverCam.resetView();
+                        driverCam.setTarget(initSlot);
+                        autoOrbit = false;
+                        showCamToast("Driver Camera");
+                    } else {
+                        driverCam.resetView();
+                        driverCam.initialized = false;
+                        showCamToast("Driver Camera (Reset)");
+                    }
+                }
+                if (IsKeyPressed(KEY_F6)) {
+                    if (camMode != CamMode::Cinematic) {
+                        camMode = CamMode::Cinematic;
+                        autoOrbit = false;
+                        if (cinematicCam.hasShot) cinematicCam.requestManualCut();
+                    } else {
+                        cinematicCam.requestManualCut();
+                    }
+                    showCamToast("Cinematic Camera");
+                }
+                if (IsKeyPressed(KEY_F10)) {
+                    camMode = CamMode::Free;
+                    autoOrbit = false;
+                    freeMouselook = true;
+                    freeCam.initFromPose({lastCamPos.x, lastCamPos.y, lastCamPos.z},
+                                         {lastCamTarget.x, lastCamTarget.y, lastCamTarget.z});
+                    showCamToast("Free Camera: Mouselook ON (LMB: toggle, Wheel: fly)");
                 }
                 if (debugKeyPressed(KEY_ZERO)) applyFocus(-1);
                 const int maxKeySlots = std::min(9, static_cast<int>(slots.size()));
-                for (int i = 0; i < maxKeySlots; ++i) if (debugKeyPressed(KEY_ONE + i) && slots[i].loaded) applyFocus(i);
+                for (int i = 0; i < maxKeySlots; ++i) {
+                    if (debugKeyPressed(KEY_ONE + i) && slots[i].loaded) {
+                        if (camMode == CamMode::Driver) { driverCam.setTarget(i); focus = i; }
+                        else applyFocus(i);
+                    }
+                }
                 if (debugKeyPressed(KEY_N) && !slots.empty()) {
                     for (size_t step = 1; step <= slots.size(); ++step) {
                         const int cand = (std::max(focus, -1) + static_cast<int>(step)) % static_cast<int>(slots.size());
-                        if (slots[cand].loaded) { applyFocus(cand); break; }
+                        if (slots[cand].loaded) {
+                            if (camMode == CamMode::Driver) { driverCam.setTarget(cand); focus = cand; }
+                            else applyFocus(cand);
+                            break;
+                        }
                     }
                 }
             }
@@ -6130,9 +7623,28 @@ int main(int argc, char** argv) {
             }
         }
         const bool matchPaused = (showControls || showPauseMenu || showOptions);
-        if (autoOrbit && !matchPaused) yaw += dt * 25.f;
+        const bool freeCamActive = (screen == Scr::Match && camMode == CamMode::Free &&
+                                    !matchPaused && !matchOver && IsWindowFocused());
+        if (freeCamActive && matchPhase != MatchPhase::Intro && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+            freeMouselook = !freeMouselook;
+            showCamToast(freeMouselook ? "Free Camera: Mouselook ON" : "Free Camera: Mouselook OFF");
+        }
+        const bool wantFreeCursorLock = freeCamActive && freeMouselook;
+        syncFreeCursor(wantFreeCursorLock);
+        if (freeCamActive) {
+            Vector2 md{0.f, 0.f};
+            if (wantFreeCursorLock) {
+                if (freeCursorSkipFrames > 0) --freeCursorSkipFrames;
+                else md = GetMouseDelta();
+            }
+            const bool fastFly = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+            freeCam.applyInput(md.x, md.y, wheel, fastFly);
+        }
+        const bool winnerOrbit = (screen == Scr::Match && matchOver && focus == -2 && winnerSlot >= 0);
+        if ((autoOrbit || winnerOrbit) && !matchPaused) yaw += dt * 25.f;
 
         if (physics && screen != Scr::Match && !dropShot) {
+            shutdownArenaScript();
             motorAudio.destroyAll(audio);
             crowdAudio.destroyAll(audio);
             announcerQueue.clear();
@@ -6178,6 +7690,7 @@ int main(int argc, char** argv) {
                 if (countdownRem <= 0.f) {
                     matchPhase = MatchPhase::Fighting;
                     countdownRem = 0.f;
+                    if (arenaScript.isLoaded()) arenaScript.activate(true);
                     if (audio.isEnabled()) {
                         audio.play2D("sounds\\match_countdown_high.wav", 0.88f, 1.0f);
                         announcerQueue.enqueue(pickAudioVariant(ra2::audio::beginLines()),
@@ -6224,6 +7737,24 @@ int main(int argc, char** argv) {
                     particles.step(simDt, arena.hasFloorY ? arena.floorY : -1e9f);
                     dmgPopups.step(simDt);
                     electricArcs.step(simDt);
+                    if (!headless && ra2Cfg.graphicEffects && arenaScript.isLoaded()) {
+                        const auto& emitters = arenaScript.emitters();
+                        if (!emitters.empty()) {
+                            arenaEmitterAcc = std::min(arenaEmitterAcc + simDt, 0.12f);
+                            while (arenaEmitterAcc >= 0.018f) {
+                                arenaEmitterAcc -= 0.018f;
+                                for (const auto& em : emitters) {
+                                    if (!em.emitting) continue;
+                                    const auto pos = ra2::script::ra2PointToPhys(em.pos);
+                                    const auto vel = ra2::script::ra2PointToPhys(em.vel);
+                                    particles.emitFlameJet(pos.x, pos.y, pos.z, vel.x, vel.y, vel.z,
+                                                           std::fabs(em.variance.x), std::fabs(em.variance.y), std::fabs(em.variance.z));
+                                }
+                            }
+                        } else {
+                            arenaEmitterAcc = 0.f;
+                        }
+                    }
                     smokeEmitAcc = std::min(smokeEmitAcc + simDt, 0.25f);
                     while (smokeEmitAcc >= 0.125f) {
                         smokeEmitAcc -= 0.125f;
@@ -6253,6 +7784,48 @@ int main(int argc, char** argv) {
                 logPistonTransitions();
                 pollWeaponFireAudio();
                 pollZones();
+                if (screen == Scr::Match && matchPhase == MatchPhase::Fighting && arenaScript.isLoaded()) {
+                    arenaScript.step(simDt);
+                    drainScriptEffects();
+                    if (!matchOver && physics) {
+                        const auto& emitters = arenaScript.emitters();
+                        if (!emitters.empty()) {
+                            flameDmgAcc = std::min(flameDmgAcc + simDt, 0.5f);
+                            while (flameDmgAcc >= 0.25f) {
+                                flameDmgAcc -= 0.25f;
+                                for (const auto& em : emitters) {
+                                    if (!em.emitting) continue;
+                                    const auto pos = ra2::script::ra2PointToPhys(em.pos);
+                                    const auto vel = ra2::script::ra2PointToPhys(em.vel);
+                                    const ra2::sim::V3 tip{pos.x + vel.x, pos.y + vel.y, pos.z + vel.z};
+                                    const auto hit = physics->raycastBots(pos, tip, /*ignoreStatic*/ true);
+                                    if (hit.botSlot < 0 || hit.botSlot >= static_cast<int>(sim.size())) continue;
+                                    auto& st = sim[hit.botSlot];
+                                    if (st.combat.comps.empty()) continue;
+                                    const bool wasElim = st.eliminated;
+                                    // Apply flame damage directly to chassis (index 0) so internal components
+                                    // receive spill damage just like Electric Arena, with allowFracture=false.
+                                    const auto res = ra2::combat::applyDamageToBot(
+                                        st.combat, 0, 25.f, {hit.point.x, hit.point.y, hit.point.z},
+                                        [&](int cidx) { return compWorldPos(hit.botSlot, cidx); },
+                                        /*allowFracture*/ false);
+                                    if (res.appliedDmg > 0.f) {
+                                        syncBotCombatDegradation(hit.botSlot);
+                                        if (!headless && !wasElim && ra2Cfg.statusMessages) {
+                                            dmgPopups.addHit(hit.botSlot, hit.point.x, hit.point.y, hit.point.z,
+                                                             res.appliedDmg, res.critTriggered, false, true);
+                                        }
+                                        if (!wasElim && res.destroyedNow) {
+                                            markBotEliminated(static_cast<size_t>(hit.botSlot), ElimReason::Destroyed);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            flameDmgAcc = 0.f;
+                        }
+                    }
+                }
                 if (screen == Scr::Match && !matchOver) {
                     stepMatchRules(simDt);
                     if (matchOver && !matchEndAnnounced && !headless && audio.isEnabled()) {
@@ -6263,6 +7836,58 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        auto fillCamBotsScratch = [&]() {
+            camBotsScratch.resize(slots.size());
+            for (size_t k = 0; k < slots.size(); ++k) {
+                ra2::cam::BotKinematics& bk = camBotsScratch[k];
+                bk = {};
+                bk.slot = static_cast<int>(k);
+                bk.loaded = slots[k].loaded;
+                bk.boundRadius = std::max(0.5f, slots[k].boundRadius);
+                bk.nfx = -std::sin(slots[k].yaw);
+                bk.nfz = -std::cos(slots[k].yaw);
+                bk.pos = {slots[k].target.x, slots[k].target.y, slots[k].target.z};
+                if (k < sim.size()) {
+                    bk.eliminated = sim[k].eliminated;
+                    bk.immobile = (sim[k].immobileT > kImmobileGrace);
+                    if (sim[k].nfx != 0.f || sim[k].nfz != 0.f) {
+                        bk.nfx = sim[k].nfx;
+                        bk.nfz = sim[k].nfz;
+                    }
+                    if (physics && sim[k].dropBody != ra2::sim::kInvalidBody) {
+                        const auto p = physics->position(sim[k].dropBody);
+                        const auto q = physics->orientation(sim[k].dropBody);
+                        const auto v = physics->linearVelocity(sim[k].dropBody);
+                        bk.pos = {p.x, p.y, p.z};
+                        bk.vel = {v.x, v.y, v.z};
+                        bk.qx = q.x; bk.qy = q.y; bk.qz = q.z; bk.qw = q.w;
+                    }
+                }
+            }
+        };
+        auto arenaCamRaycast = [&](ra2::cam::Vec3 origin, ra2::cam::Vec3 dir, float maxDist) -> float {
+            if (screen != Scr::Match || arena.camTris.empty()) return maxDist;
+            const Vector3 o{origin.x, origin.y, origin.z};
+            const Vector3 d{dir.x, dir.y, dir.z};
+            float hitDist = raycastCamMeshes(arena, o, d, maxDist);
+            const Vector3 upAxis = (std::abs(d.y) > 0.95f) ? Vector3{0.f, 0.f, 1.f} : Vector3{0.f, 1.f, 0.f};
+            Vector3 right{d.y * upAxis.z - d.z * upAxis.y, d.z * upAxis.x - d.x * upAxis.z, d.x * upAxis.y - d.y * upAxis.x};
+            const float rl = std::sqrt(right.x * right.x + right.y * right.y + right.z * right.z);
+            if (rl > 1e-5f) { right.x /= rl; right.y /= rl; right.z /= rl; }
+            const Vector3 camUp{
+                d.y * right.z - d.z * right.y,
+                d.z * right.x - d.x * right.z,
+                d.x * right.y - d.y * right.x};
+            for (const Vector3& off : {
+                    Vector3{ 0.18f * right.x,  0.18f * right.y,  0.18f * right.z},
+                    Vector3{-0.18f * right.x, -0.18f * right.y, -0.18f * right.z},
+                    Vector3{ 0.18f * camUp.x,  0.18f * camUp.y,  0.18f * camUp.z},
+                    Vector3{-0.18f * camUp.x, -0.18f * camUp.y, -0.18f * camUp.z}}) {
+                hitDist = std::min(hitDist, raycastCamMeshes(arena, {o.x + off.x, o.y + off.y, o.z + off.z}, d, maxDist));
+            }
+            return hitDist;
+        };
+
         Camera3D cam{};
         cam.projection = CAMERA_PERSPECTIVE;
         if (screen == Scr::Match && camMode == CamMode::Static &&
@@ -6290,8 +7915,8 @@ int main(int argc, char** argv) {
                         const auto c = physics->position(sim[k].dropBody);
                         p = {c.x, c.y, c.z};
                     }
-                    if (onArenaOnly && arena.hasFloorY && p.y < arena.floorY - 0.5f) continue;
-                    if (arena.hasFloorY) p.y = std::max(p.y, arena.floorY + 0.35f);
+                    if (onArenaOnly && p.y < arena.deathY + 0.5f) continue;
+                    p.y = std::max(p.y, arena.deathY + 0.5f);
                     pts.push_back(p);
                 }
             };
@@ -6339,6 +7964,30 @@ int main(int argc, char** argv) {
             cam.fovy = watchFovSmooth;
             cam.up = (std::abs(dir.y) > 0.995f) ? Vector3{0, 0, -1} : Vector3{0, 1, 0};
             watchInit = true;
+        } else if (screen == Scr::Match && camMode == CamMode::Driver) {
+            fillCamBotsScratch();
+            const auto pose = driverCam.update(camBotsScratch, playerControlled, focus, matchPaused ? 0.f : dt,
+                                               arena.hasFloorY, arena.floorY, arenaCamRaycast);
+            cam.position = {pose.pos.x, pose.pos.y, pose.pos.z};
+            cam.target = {pose.target.x, pose.target.y, pose.target.z};
+            cam.up = {pose.up.x, pose.up.y, pose.up.z};
+            cam.fovy = pose.fovy;
+        } else if (screen == Scr::Match && camMode == CamMode::Cinematic) {
+            fillCamBotsScratch();
+            const float cinDt = matchPaused ? 0.f : (dt * kTimeScales[timeScaleIdx]);
+            const auto pose = cinematicCam.update(
+                camBotsScratch, matchElapsed, cinDt, arena.hasFloorY, arena.floorY, arena.deathY,
+                {overviewTarget.x, overviewTarget.y, overviewTarget.z}, arenaCamRaycast);
+            cam.position = {pose.pos.x, pose.pos.y, pose.pos.z};
+            cam.target = {pose.target.x, pose.target.y, pose.target.z};
+            cam.up = {pose.up.x, pose.up.y, pose.up.z};
+            cam.fovy = pose.fovy;
+        } else if (screen == Scr::Match && camMode == CamMode::Free) {
+            const auto pose = freeCam.pose();
+            cam.position = {pose.pos.x, pose.pos.y, pose.pos.z};
+            cam.target = {pose.target.x, pose.target.y, pose.target.z};
+            cam.up = {pose.up.x, pose.up.y, pose.up.z};
+            cam.fovy = pose.fovy;
         } else {
             Vector3 target = (focus >= 0 && focus < static_cast<int>(slots.size()) && slots[focus].loaded) ? slots[focus].target : overviewTarget;
             if (physics && focus >= 0 && focus < static_cast<int>(sim.size()) && sim[focus].dropBody != ra2::sim::kInvalidBody) {
@@ -6346,10 +7995,9 @@ int main(int argc, char** argv) {
                 target = {c.x, c.y, c.z};
             }
             if (focus == -2) {
-                float sx = 0, sy = 0, sz = 0;
                 std::vector<Vector3>& pts = camPtsScratch;
-                auto collectOrbit = [&](bool onArenaOnly) {
-                    pts.clear(); sx = sy = sz = 0.f;
+                auto collectOrbit = [&](bool inPlayOnly) {
+                    pts.clear();
                     for (size_t k = 0; k < slots.size(); ++k) {
                         if (!slots[k].loaded || (k < sim.size() && sim[k].eliminated)) continue;
                         Vector3 p = slots[k].target;
@@ -6357,22 +8005,43 @@ int main(int argc, char** argv) {
                             const auto c = physics->position(sim[k].dropBody);
                             p = {c.x, c.y, c.z};
                         }
-                        if (onArenaOnly && arena.hasFloorY && p.y < arena.floorY - 0.5f) continue;
-                        if (arena.hasFloorY) p.y = std::max(p.y, arena.floorY + 0.35f);
-                        pts.push_back(p); sx += p.x; sy += p.y; sz += p.z;
+                        if (inPlayOnly && p.y < arena.deathY + 0.5f) continue;
+                        p.y = std::max(p.y, arena.deathY + 0.5f);
+                        pts.push_back(p);
                     }
                 };
-                collectOrbit(true);
-                if (pts.empty()) collectOrbit(false);
-                if (!pts.empty()) {
-                    const Vector3 c{sx / pts.size(), sy / pts.size(), sz / pts.size()};
-                    float r = 0.f;
-                    for (const Vector3& pt : pts) r = std::max(r, std::hypot(pt.x - c.x, pt.z - c.z));
-                    const float want = std::clamp((r + 1.5f) * 2.6f, 5.f, 60.f);
-                    const float a = frameInit ? std::min(1.f, dt * 3.f) : 1.f;
-                    frameTarget = frameInit ? Vector3{frameTarget.x + (c.x - frameTarget.x) * a, frameTarget.y + (c.y - frameTarget.y) * a, frameTarget.z + (c.z - frameTarget.z) * a} : c;
+                if (matchOver && winnerSlot >= 0 && winnerSlot < static_cast<int>(slots.size()) && slots[winnerSlot].loaded) {
+                    Vector3 p = slots[winnerSlot].target;
+                    if (physics && winnerSlot < static_cast<int>(sim.size()) && sim[winnerSlot].dropBody != ra2::sim::kInvalidBody) {
+                        const auto c = physics->position(sim[winnerSlot].dropBody);
+                        p = {c.x, c.y, c.z};
+                    }
+                    p.y = std::max(p.y, arena.deathY + 0.5f);
+                    const float want = std::clamp(slots[winnerSlot].boundRadius * 3.0f, 4.5f, 12.f);
+                    const float a = frameInit ? std::min(1.f, dt * 3.5f) : 1.f;
+                    frameTarget = frameInit ? Vector3{frameTarget.x + (p.x - frameTarget.x) * a,
+                                                      frameTarget.y + (p.y - frameTarget.y) * a,
+                                                      frameTarget.z + (p.z - frameTarget.z) * a} : p;
                     dist += (want - dist) * a;
                     frameInit = true;
+                } else {
+                    collectOrbit(true);
+                    if (pts.empty()) collectOrbit(false);
+                    if (!pts.empty()) {
+                        std::vector<ra2::cam::Vec3> orbitPts;
+                        orbitPts.reserve(pts.size());
+                        for (const Vector3& pt : pts) orbitPts.push_back({pt.x, pt.y, pt.z});
+                        const auto fr = ra2::cam::computeOrbitFrame(orbitPts, overviewDist);
+                        if (fr.valid) {
+                            const Vector3 c{fr.target.x, fr.target.y, fr.target.z};
+                            const float a = frameInit ? std::min(1.f, dt * 3.f) : 1.f;
+                            frameTarget = frameInit ? Vector3{frameTarget.x + (c.x - frameTarget.x) * a,
+                                                              frameTarget.y + (c.y - frameTarget.y) * a,
+                                                              frameTarget.z + (c.z - frameTarget.z) * a} : c;
+                            dist += (fr.dist - dist) * a;
+                            frameInit = true;
+                        }
+                    }
                 }
                 target = frameTarget;
             } else {
@@ -6382,23 +8051,25 @@ int main(int argc, char** argv) {
             float yr = yaw * DEG2RAD, pr = pitch * DEG2RAD;
             Vector3 camTarget = {target.x - std::cos(yr) * shift, target.y, target.z + std::sin(yr) * shift};
             const Vector3 rayDir{std::cos(pr) * std::sin(yr), std::sin(pr), std::cos(pr) * std::cos(yr)};
-            if (screen == Scr::Match && !arena.camTris.empty()) {
+            const bool useSpringArm = screen == Scr::Match && !arena.camTris.empty() &&
+                                      (focus != -2 || arena.hasExplicitCamBlockers || arena.isEnclosedArena);
+            if (useSpringArm) {
                 const Vector3 camRight{std::cos(yr), 0.f, -std::sin(yr)};
                 const Vector3 camUp{
                     rayDir.y * camRight.z - rayDir.z * camRight.y,
                     rayDir.z * camRight.x - rayDir.x * camRight.z,
                     rayDir.x * camRight.y - rayDir.y * camRight.x};
                 float rayY = camTarget.y + (focus >= 0 ? 0.15f : (focus == -2 ? 0.35f : 0.f));
-                if (focus == -2 && arena.hasFloorY) rayY = std::max(rayY, arena.floorY + 0.35f);
                 const Vector3 rayOrigin{camTarget.x, rayY, camTarget.z};
-                float hitDist = raycastCamMeshes(arena, rayOrigin, rayDir, dist);
+                const bool ignoreFlat = (focus == -2);
+                float hitDist = raycastCamMeshes(arena, rayOrigin, rayDir, dist, ignoreFlat);
                 for (const Vector3& off : {
                         Vector3{ 0.18f * camRight.x,  0.18f * camRight.y,  0.18f * camRight.z},
                         Vector3{-0.18f * camRight.x, -0.18f * camRight.y, -0.18f * camRight.z},
                         Vector3{ 0.18f * camUp.x,     0.18f * camUp.y,     0.18f * camUp.z},
                         Vector3{-0.18f * camUp.x,    -0.18f * camUp.y,    -0.18f * camUp.z}}) {
                     const Vector3 o{rayOrigin.x + off.x, rayOrigin.y + off.y, rayOrigin.z + off.z};
-                    hitDist = std::min(hitDist, raycastCamMeshes(arena, o, rayDir, dist));
+                    hitDist = std::min(hitDist, raycastCamMeshes(arena, o, rayDir, dist, ignoreFlat));
                 }
                 const float targetDist = (hitDist < dist) ? std::max(0.8f, hitDist - 0.35f) : dist;
                 if (!shot.empty()) camDistSmooth = targetDist;
@@ -6415,6 +8086,8 @@ int main(int argc, char** argv) {
             cam.up = {0, 1, 0};
             cam.fovy = 45;
         }
+        lastCamPos = cam.position;
+        lastCamTarget = cam.target;
 
         auto bodyPose = [&](ra2::sim::BodyId body, float* mf) {
             const auto p = physics->origin(body);
@@ -6522,7 +8195,17 @@ int main(int argc, char** argv) {
         };
         auto drawPartIdx = [&](const GpuPart& g, int gi, int slotIdx, Color tint) {
             bool pushed = false;
-            if (slotIdx >= 0 && physics && slotIdx < static_cast<int>(sim.size())) {
+            if (slotIdx < 0 && physics && g.arenaDynBodyIdx >= 0 &&
+                g.arenaDynBodyIdx < static_cast<int>(arenaDynBodies.size()) &&
+                arenaDynBodies[g.arenaDynBodyIdx] != ra2::sim::kInvalidBody &&
+                g.arenaDynBodyIdx < static_cast<int>(arenaDynMats.size()) &&
+                g.arenaDynBodyIdx < static_cast<int>(arena.dynBodies.size())) {
+                const auto& d = arena.dynBodies[g.arenaDynBodyIdx];
+                rlPushMatrix();
+                rlMultMatrixf(arenaDynMats[g.arenaDynBodyIdx].data());
+                rlTranslatef(-d.origin0.x, -d.origin0.y, -d.origin0.z);
+                pushed = true;
+            } else if (slotIdx >= 0 && physics && slotIdx < static_cast<int>(sim.size())) {
                 const auto& st = sim[slotIdx];
                 const int bIdx = (gi >= 0 && gi < static_cast<int>(st.partBodyIdx.size())) ? st.partBodyIdx[gi] : 0;
                 if (bIdx >= 0 && bIdx < static_cast<int>(st.bodyValid.size()) && st.bodyValid[bIdx]) {
@@ -6566,6 +8249,8 @@ int main(int argc, char** argv) {
             {cam.up.x, cam.up.y, cam.up.z});
         motorAudio.update(dt, kTimeScales[timeScaleIdx], audio, physics.get(), sim,
                           screen == Scr::Match && matchPhase == MatchPhase::Fighting, matchPaused);
+        arenaScriptHost.updateLoops(screen == Scr::Match && matchPhase == MatchPhase::Fighting,
+                                    matchPaused, kTimeScales[timeScaleIdx]);
         crowdAudio.update(dt, audio,
                           physics != nullptr && screen == Scr::Match && !matchPaused && matchPhase == MatchPhase::Fighting,
                           matchOver);
@@ -6594,8 +8279,8 @@ int main(int argc, char** argv) {
             const bool wantMenuMusic = (screen == Scr::Main || screen == Scr::Setup) &&
                                        !(showOptions && optionsTab == 1) && !ra2Cfg.musicMuted;
             if (wantMenuMusic) {
-                if (audio.currentMusicKey() != "music/main ui/enter the battlefield.mp3" || !audio.isMusicPlaying()) {
-                    audio.playMusic("Music\\Main UI\\Enter the Battlefield.mp3", 0.42f, true);
+                if (!audio.isMusicFolderActive("Main UI")) {
+                    audio.playMusicFolder("Main UI", 0.42f);
                 }
             } else if (!(screen == Scr::Match && matchPhase == MatchPhase::Intro && !ra2Cfg.musicMuted)) {
                 if (!audio.currentMusicKey().empty()) audio.stopMusic();
@@ -6605,6 +8290,13 @@ int main(int argc, char** argv) {
 
         BeginDrawing();
         if (screen == Scr::Match) {
+            if (physics && !arenaDynBodies.empty()) {
+                arenaDynMats.resize(arenaDynBodies.size());
+                for (size_t di = 0; di < arenaDynBodies.size(); ++di) {
+                    if (arenaDynBodies[di] != ra2::sim::kInvalidBody)
+                        bodyPose(arenaDynBodies[di], arenaDynMats[di].data());
+                }
+            }
             ClearBackground(Color{28, 32, 40, 255});
             BeginMode3D(cam);
             rlEnableBackfaceCulling();
@@ -6618,8 +8310,7 @@ int main(int argc, char** argv) {
                     for (int gi : arena.opaqueOrder) {
                         const GpuPart& g = arena.gpu[gi];
                         setPartUniforms(g);
-                        DrawModelEx(g.model, {0, 0, 0}, {0, 1, 0}, 0.f, {1, 1, -1}, WHITE);
-                        ++frameDrawCalls;
+                        drawPartIdx(g, gi, -1, WHITE);
                     }
                 } else {
                     drawList(arena.gpu, false, false);
@@ -6678,11 +8369,11 @@ int main(int argc, char** argv) {
             BeginBlendMode(BLEND_ALPHA);
             rlDisableDepthMask();
             if (ghostShot) {
-                for (const GpuPart& g : arena.gpu) {
+                for (int gi = 0; gi < static_cast<int>(arena.gpu.size()); ++gi) {
+                    const GpuPart& g = arena.gpu[gi];
                     if (g.translucent || (g.kind != 0 && !showMeshes)) continue;
                     setPartUniforms(g);
-                    DrawModelEx(g.model, {0, 0, 0}, {0, 1, 0}, 0.f, {1, 1, -1}, Color{255, 255, 255, 60});
-                    ++frameDrawCalls;
+                    drawPartIdx(g, gi, -1, Color{255, 255, 255, 60});
                 }
             }
             for (size_t idx = 0; idx < arena.zones.size(); ++idx) {
@@ -6778,6 +8469,21 @@ int main(int argc, char** argv) {
                             M[2] * lx + M[6] * ly + M[10] * lz + M[14]
                         };
                     }
+                } else if (si < 0 && physics && p->arenaDynBodyIdx >= 0 &&
+                           p->arenaDynBodyIdx < static_cast<int>(arenaDynBodies.size()) &&
+                           arenaDynBodies[p->arenaDynBodyIdx] != ra2::sim::kInvalidBody &&
+                           p->arenaDynBodyIdx < static_cast<int>(arenaDynMats.size()) &&
+                           p->arenaDynBodyIdx < static_cast<int>(arena.dynBodies.size())) {
+                    const float* M = arenaDynMats[p->arenaDynBodyIdx].data();
+                    const auto& d = arena.dynBodies[p->arenaDynBodyIdx];
+                    const float lx = c.x - d.origin0.x;
+                    const float ly = c.y - d.origin0.y;
+                    const float lz = c.z - d.origin0.z;
+                    return {
+                        M[0] * lx + M[4] * ly + M[8]  * lz + M[12],
+                        M[1] * lx + M[5] * ly + M[9]  * lz + M[13],
+                        M[2] * lx + M[6] * ly + M[10] * lz + M[14]
+                    };
                 }
                 return c;
             };
@@ -6810,7 +8516,9 @@ int main(int argc, char** argv) {
                     drawPartIdx(*item.g, gi, item.slotIdx, WHITE);
                 }
             }
-            if (!headless && ra2Cfg.graphicEffects && (particles.count() > 0 || electricArcs.count() > 0)) {
+            if (!headless && ra2Cfg.graphicEffects &&
+                (particles.count() > 0 || electricArcs.count() > 0 ||
+                 (arenaScript.isLoaded() && !arenaScript.lightnings().empty()))) {
                 const Vector3 cDiff{cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
                 const float cLen = std::max(1e-5f, std::sqrt(cDiff.x * cDiff.x + cDiff.y * cDiff.y + cDiff.z * cDiff.z));
                 const Vec3 camFwd{cDiff.x / cLen, cDiff.y / cLen, cDiff.z / cLen};
@@ -6874,7 +8582,14 @@ int main(int argc, char** argv) {
                                       (-camRight.z * s + camUp.z * c) * sz};
                             }
 
-                            rlColor4ub(p.r, p.g, p.b, alpha);
+                            if (p.tex == ra2fx::ParticleTex::Fire) {
+                                // Smooth yellow-white -> orange -> deep red flame ramp over normalized lifetime.
+                                const std::uint8_t fg = static_cast<std::uint8_t>(std::clamp(p.g * (1.f - 0.72f * t), 0.f, 255.f));
+                                const std::uint8_t fb = static_cast<std::uint8_t>(std::clamp(p.b * (1.f - 0.92f * t), 0.f, 255.f));
+                                rlColor4ub(p.r, fg, fb, alpha);
+                            } else {
+                                rlColor4ub(p.r, p.g, p.b, alpha);
+                            }
                             rlTexCoord2f(0.f, 1.f); rlVertex3f(p.x - rx.x - ry.x, p.y - rx.y - ry.y, p.z - rx.z - ry.z);
                             rlTexCoord2f(1.f, 1.f); rlVertex3f(p.x + rx.x - ry.x, p.y + rx.y - ry.y, p.z + rx.z - ry.z);
                             rlTexCoord2f(1.f, 0.f); rlVertex3f(p.x + rx.x + ry.x, p.y + rx.y + ry.y, p.z + rx.z + ry.z);
@@ -6889,10 +8604,74 @@ int main(int argc, char** argv) {
                 EndBlendMode();
                 BeginBlendMode(BLEND_ADDITIVE);
                 drawParticlePass(true);
-                if (!electricArcs.arcs.empty()) {
+                bool hasLiveLightning = false;
+                if (arenaScript.isLoaded()) {
+                    for (const auto& l : arenaScript.lightnings()) {
+                        if (l.visible) { hasLiveLightning = true; break; }
+                    }
+                }
+                if (!electricArcs.arcs.empty() || hasLiveLightning) {
                     rlSetTexture(rlGetTextureIdDefault());
                     rlBegin(RL_QUADS);
                     float arcPts[(ra2fx::ElectricArcPool::kSegments + 1) * 3];
+                    auto drawWorldLightning = [&](Vec3 p0, Vec3 p1, float jitterAmp, std::uint32_t seed,
+                                                  float env, float baseGlowW, float baseCoreW) {
+                        const float span = std::sqrt((p1.x - p0.x) * (p1.x - p0.x) +
+                                                     (p1.y - p0.y) * (p1.y - p0.y) +
+                                                     (p1.z - p0.z) * (p1.z - p0.z));
+                        if (span <= 1e-4f) return;
+                        const float midX = 0.5f * (p0.x + p1.x);
+                        const float midY = 0.5f * (p0.y + p1.y);
+                        const float midZ = 0.5f * (p0.z + p1.z);
+                        if (!frustum.visible({midX, midY, midZ}, 0.5f * span + 0.5f)) return;
+                        ra2fx::ElectricArcPool::buildPolyline(
+                            p0.x, p0.y, p0.z, p1.x, p1.y, p1.z,
+                            jitterAmp, seed, ra2fx::ElectricArcPool::kSegments, arcPts);
+                        const std::uint8_t glowA = static_cast<std::uint8_t>(std::clamp(env * 135.f, 0.f, 255.f));
+                        const std::uint8_t coreA = static_cast<std::uint8_t>(std::clamp(env * 255.f, 0.f, 255.f));
+                        if (glowA == 0 && coreA == 0) return;
+                        const float camDist = std::sqrt((midX - cam.position.x) * (midX - cam.position.x) +
+                                                        (midY - cam.position.y) * (midY - cam.position.y) +
+                                                        (midZ - cam.position.z) * (midZ - cam.position.z));
+                        const float distScale = std::clamp(camDist * 0.045f, 1.0f, 3.0f);
+                        auto emitRibbonPass = [&](float halfW, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+                            if (a == 0) return;
+                            rlColor4ub(r, g, b, a);
+                            for (int sIdx = 0; sIdx < ra2fx::ElectricArcPool::kSegments; ++sIdx) {
+                                const float ax = arcPts[sIdx * 3 + 0], ay = arcPts[sIdx * 3 + 1], az = arcPts[sIdx * 3 + 2];
+                                const float bx = arcPts[(sIdx + 1) * 3 + 0], by = arcPts[(sIdx + 1) * 3 + 1], bz = arcPts[(sIdx + 1) * 3 + 2];
+                                const float sx = bx - ax, sy = by - ay, sz = bz - az;
+                                float px = sy * camFwd.z - sz * camFwd.y;
+                                float py = sz * camFwd.x - sx * camFwd.z;
+                                float pz = sx * camFwd.y - sy * camFwd.x;
+                                const float pl = std::sqrt(px * px + py * py + pz * pz);
+                                if (pl > 1e-5f) {
+                                    const float sc = halfW / pl;
+                                    px *= sc; py *= sc; pz *= sc;
+                                } else {
+                                    px = camRight.x * halfW; py = camRight.y * halfW; pz = camRight.z * halfW;
+                                }
+                                rlTexCoord2f(0.f, 0.f); rlVertex3f(ax - px, ay - py, az - pz);
+                                rlTexCoord2f(1.f, 0.f); rlVertex3f(ax + px, ay + py, az + pz);
+                                rlTexCoord2f(1.f, 1.f); rlVertex3f(bx + px, by + py, bz + pz);
+                                rlTexCoord2f(0.f, 1.f); rlVertex3f(bx - px, by - py, bz - pz);
+                            }
+                        };
+                        emitRibbonPass(baseGlowW * distScale, 60, 165, 255, glowA);
+                        emitRibbonPass(baseCoreW * distScale, 235, 250, 255, coreA);
+                    };
+                    if (hasLiveLightning) {
+                        const std::uint32_t frameBucket = static_cast<std::uint32_t>(matchElapsed * 25.f);
+                        for (const auto& l : arenaScript.lightnings()) {
+                            if (!l.visible) continue;
+                            const auto sPhys = ra2::script::ra2PointToPhys(l.start);
+                            const auto ePhys = ra2::script::ra2PointToPhys(l.end);
+                            const std::uint32_t seed = (static_cast<std::uint32_t>(l.id + 1) * 0x9e3779b9u) ^ (frameBucket * 0x85ebca6bu);
+                            const float flicker = 0.72f + 0.28f * (static_cast<float>(seed & 255u) / 255.f);
+                            drawWorldLightning({sPhys.x, sPhys.y, sPhys.z}, {ePhys.x, ePhys.y, ePhys.z},
+                                               0.22f, seed, flicker, 0.085f, 0.028f);
+                        }
+                    }
                     for (const auto& arc : electricArcs.arcs) {
                         Vec3 p0{arc.ax, arc.ay, arc.az}, p1{arc.bx, arc.by, arc.bz};
                         Vec3 bow{0.f, 0.f, 0.f};
@@ -7036,9 +8815,10 @@ int main(int argc, char** argv) {
                     const Vector2 sp = GetWorldToScreen({dp.x, dp.y, dp.z}, cam);
                     if (sp.x < -40.f || sp.x > sw + 40.f || sp.y < -40.f || sp.y > sh + 40.f) continue;
 
+                    if (dp.fromArena && dp.amount <= ra2::combat::kMinDamageThreshold) continue;
                     const float t = std::clamp(dp.age / std::max(1e-4f, dp.life), 0.f, 1.f);
                     float fade = (t < 0.55f) ? 1.f : std::clamp((1.f - t) / 0.45f, 0.f, 1.f);
-                    if (isRumbleScale) {
+                    if (isRumbleScale && !dp.fromArena) {
                         fade *= std::clamp(0.12f + 0.88f * ((dp.amount - 10.f) / 490.f), 0.12f, 1.0f);
                     }
                     const unsigned char a = static_cast<unsigned char>(fade * 255.f);
@@ -7048,9 +8828,11 @@ int main(int argc, char** argv) {
                     const int val = static_cast<int>(std::round(dp.amount));
                     const char* txt = dp.isCrit ? TextFormat("%d!", val) : TextFormat("%d", val);
                     const int fs = dp.isCrit ? 24 : ((dp.amount >= 100.f || dp.isBreak) ? 22 : 18);
-                    const Color col = dp.isCrit ? Color{255, 75, 55, a}
-                                    : (dp.amount >= 100.f || dp.isBreak) ? Color{255, 215, 65, a}
-                                    : Color{255, 245, 195, a};
+                    const Color col = dp.fromArena
+                                    ? (dp.isCrit ? Color{255, 45, 40, a} : Color{255, 70, 60, a})
+                                    : (dp.isCrit || dp.amount >= 100.f || dp.isBreak
+                                           ? Color{110, 255, 125, a}
+                                           : Color{80, 235, 100, a});
                     const int tx = static_cast<int>(sp.x) - MeasureText(txt, fs) / 2;
                     const int ty = static_cast<int>(sp.y) - fs / 2;
                     const Color outCol{0, 0, 0, oa};
@@ -7168,20 +8950,54 @@ int main(int argc, char** argv) {
                 DrawLine(static_cast<int>(areaX), static_cast<int>(sep1Y), static_cast<int>(areaX + areaW), static_cast<int>(sep1Y), Color{160, 165, 172, 200});
                 const float wY = sep1Y + 14.f;
                 drawTextOutlined("Weight class:", static_cast<int>(areaX), static_cast<int>(wY + 3.f), 16, WHITE);
-                static constexpr int kWVals[4] = {-1, 0, 1, 2};
-                static constexpr const char* kWNames[4] = {"ALL CLASSES", "LIGHTWEIGHT", "MIDDLEWEIGHT", "HEAVYWEIGHT"};
-                for (int wi = 0; wi < 4; ++wi) {
-                    const Rectangle wr{areaX + 122.f + wi * 102.f, wY, 94.f, 24.f};
-                    const bool wSel = (weightFilter == kWVals[wi]);
-                    const bool wHov = !gUiInputBlocked && CheckCollisionPointRec(mouse, wr);
-                    if (texWeightBtn[wi].id) {
-                        const Color wt = wSel ? WHITE : wHov ? Color{225, 225, 235, 210} : Color{180, 180, 188, 130};
-                        DrawTexturePro(texWeightBtn[wi], {0, 0, static_cast<float>(texWeightBtn[wi].width), static_cast<float>(texWeightBtn[wi].height)},
-                                       wr, {0, 0}, 0.f, wt);
-                        if (wSel) DrawRectangleLinesEx(wr, 2.f, Color{200, 195, 255, 255});
-                        if (wHov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { weightFilter = kWVals[wi]; refreshRandoms(); }
-                    } else {
-                        if (uiRa2Button(wr, kWNames[wi], wSel, true, 12)) { weightFilter = kWVals[wi]; refreshRandoms(); }
+                const Rectangle modeBtn{areaX + 122.f, wY, 74.f, 24.f};
+                if (uiRa2Button(modeBtn, useWeight7 ? "7-Tier" : "Stock", true, true, 12)) {
+                    useWeight7 = !useWeight7;
+                    weightFilter = -1;
+                    refreshRandoms();
+                }
+                float px = modeBtn.x + modeBtn.width + 8.f;
+                const float maxPx = areaX + areaW;
+                if (useWeight7) {
+                    int counts[9] = {};
+                    counts[0] = static_cast<int>(aiBots.size());
+                    for (const BotEntry& b : aiBots) {
+                        const int k = entryClassKey(b, true);
+                        if (k >= 0 && k < 8) ++counts[k + 1];
+                    }
+                    static constexpr int kW7Vals[9] = {-1, 0, 1, 2, 3, 4, 5, 6, 7};
+                    static constexpr const char* kW7Labels[9] = {"All", "Ant", "Beetle", "Light", "Mid", "Heavy", "Super", "Giga", "Open"};
+                    for (int wi = 0; wi < 9; ++wi) {
+                        const int cnt = counts[wi];
+                        const bool hasBots = (wi == 0 || cnt > 0);
+                        const char* lbl = TextFormat("%s(%d)", kW7Labels[wi], cnt);
+                        const float pw = static_cast<float>(MeasureText(lbl, 11)) + 12.f;
+                        if (px + pw > maxPx) break;
+                        const Rectangle wr{px, wY, pw, 24.f};
+                        const bool wSel = (weightFilter == kW7Vals[wi]);
+                        if (uiRa2Button(wr, lbl, wSel, hasBots, 11)) {
+                            weightFilter = kW7Vals[wi];
+                            refreshRandoms();
+                        }
+                        px += pw + 4.f;
+                    }
+                } else {
+                    static constexpr int kWVals[4] = {-1, 0, 1, 2};
+                    static constexpr const char* kWNames[4] = {"ALL CLASSES", "LIGHTWEIGHT", "MIDDLEWEIGHT", "HEAVYWEIGHT"};
+                    for (int wi = 0; wi < 4; ++wi) {
+                        const Rectangle wr{px, wY, 94.f, 24.f};
+                        const bool wSel = (weightFilter == kWVals[wi]);
+                        const bool wHov = !gUiInputBlocked && CheckCollisionPointRec(mouse, wr);
+                        if (texWeightBtn[wi].id) {
+                            const Color wt = wSel ? WHITE : wHov ? Color{225, 225, 235, 210} : Color{180, 180, 188, 130};
+                            DrawTexturePro(texWeightBtn[wi], {0, 0, static_cast<float>(texWeightBtn[wi].width), static_cast<float>(texWeightBtn[wi].height)},
+                                           wr, {0, 0}, 0.f, wt);
+                            if (wSel) DrawRectangleLinesEx(wr, 2.f, Color{200, 195, 255, 255});
+                            if (wHov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { weightFilter = kWVals[wi]; refreshRandoms(); }
+                        } else {
+                            if (uiRa2Button(wr, kWNames[wi], wSel, true, 12)) { weightFilter = kWVals[wi]; refreshRandoms(); }
+                        }
+                        px += 100.f;
                     }
                 }
 
@@ -7341,7 +9157,12 @@ int main(int argc, char** argv) {
                     }
                     std::string bInfo = (s.mode == 0 || s.path.empty())
                         ? "(empty)"
-                        : (s.displayName.empty() ? fs::path(s.path).stem().string() : s.displayName) + "  [" + className(s.displayCls) + "]";
+                        : (s.displayName.empty() ? fs::path(s.path).stem().string() : s.displayName) +
+                              (useWeight7 && s.displayTier7 >= 0
+                                   ? (s.displayMassKg > 0.f
+                                          ? std::string(TextFormat("  [%s %.0fkg]", weightTier7Short(s.displayTier7), s.displayMassKg))
+                                          : std::string(TextFormat("  [%s]", weightTier7Name(s.displayTier7))))
+                                   : std::string(TextFormat("  [%s]", className(s.displayCls))));
                     if (s.mode == 1 && !s.path.empty()) bInfo = "Random: " + bInfo;
                     drawTextOutlined(fitText(bInfo, static_cast<int>(row.x + row.width - infoX - 8.f), 15).c_str(),
                                      static_cast<int>(infoX), static_cast<int>(row.y + 6.f), 15, s.mode == 0 ? GRAY : RAYWHITE);
@@ -7384,17 +9205,17 @@ int main(int argc, char** argv) {
                 if (pickerOpen) {
                     const Rectangle pRect{box.x + box.width * 0.51f, topBarY + 36.f, box.width * 0.49f - padX, box.height - 56.f};
                     if (pick == PickMode::Bot) {
-                        const auto fBots = filteredBots(aiBots, weightFilter);
+                        const auto fBots = filteredBots(aiBots, weightFilter, useWeight7);
                         int c = uiBotList(pRect, TextFormat("Choose bot for #%d", pickSlot + 1), fBots, botScroll,
-                                          slots[pickSlot].path, assets, weightFilter);
+                                          slots[pickSlot].path, assets, weightFilter, useWeight7);
                         if (c >= 0) {
                             slots[pickSlot].mode = 2; slots[pickSlot].path = fBots[c].path; syncSlotMeta(pickSlot);
                             pick = PickMode::None;
                         }
                     } else if (pick == PickMode::Custom) {
-                        const auto fCustom = filteredBots(customBots, weightFilter);
+                        const auto fCustom = filteredBots(customBots, weightFilter, useWeight7);
                         int c = uiBotList(pRect, TextFormat("Custom designs for #%d (%zu)", pickSlot + 1, fCustom.size()), fCustom, botScroll,
-                                          slots[pickSlot].path, assets, -1);
+                                          slots[pickSlot].path, assets, -1, useWeight7);
                         if (c >= 0) {
                             slots[pickSlot].mode = 3; slots[pickSlot].path = fCustom[c].path; syncSlotMeta(pickSlot);
                             pick = PickMode::None;
@@ -7637,9 +9458,31 @@ int main(int argc, char** argv) {
                     drawTextOutlined(TextFormat("Watch: %s (%d/%zu)", arena.watchCams[watchCamIdx].name.c_str(),
                                                 watchCamIdx + 1, arena.watchCams.size()), 12, hudY, 16, SKYBLUE);
                     hudY += 22;
+                } else if (camMode == CamMode::Driver) {
+                    const char* drvName = (driverCam.targetSlot >= 0 && driverCam.targetSlot < static_cast<int>(slots.size()) &&
+                                           slots[driverCam.targetSlot].loaded)
+                                              ? slots[driverCam.targetSlot].bot.name.c_str()
+                                              : "None";
+                    drawTextOutlined(TextFormat("Driver: %s  (LMB: orbit, Wheel: zoom, F5: reset, 1-9/N: switch bot)", drvName), 12, hudY, 16, SKYBLUE);
+                    hudY += 22;
+                } else if (camMode == CamMode::Cinematic) {
+                    const char* cinName = (cinematicCam.focusPrimary >= 0 &&
+                                           cinematicCam.focusPrimary < static_cast<int>(slots.size()) &&
+                                           slots[cinematicCam.focusPrimary].loaded)
+                                              ? slots[cinematicCam.focusPrimary].bot.name.c_str()
+                                              : "Arena";
+                    drawTextOutlined(TextFormat("Cinematic: %s  (F6: smash cut)", cinName), 12, hudY, 16, SKYBLUE);
+                    hudY += 22;
+                } else if (camMode == CamMode::Free) {
+                    drawTextOutlined(
+                        freeMouselook
+                            ? "Free Camera: Mouselook ON (LMB: disable) | Wheel: fly fwd/back (Shift: fast) | F2-F6 exit"
+                            : "Free Camera: Mouselook OFF (LMB: enable) | Wheel: fly fwd/back (Shift: fast) | F2-F6 exit",
+                        12, hudY, 16, SKYBLUE);
+                    hudY += 22;
                 }
                 if (hudMode == 1) {
-                    drawTextOutlined("LMB: orbit  Wheel: zoom  0: overview  1-9/N: focus  F2: orbit  F3: static  F4: watch  -/+: speed  Esc: setup  H: verbose", 12, hudY, 15, LIGHTGRAY);
+                    drawTextOutlined("F2: orbit  F3: static  F4: watch  F5: driver  F6: cinematic  F7: auto  F10: free  0/1-9/N: focus  Esc: pause  H: HUD", 12, hudY, 15, LIGHTGRAY);
                     hudY += 22;
                 } else {
                     const char* simInfo = physics
@@ -7647,7 +9490,7 @@ int main(int argc, char** argv) {
                         : TextFormat("%d FPS | physics paused", GetFPS());
                     drawTextOutlined(simInfo, 12, hudY, 16, GREEN);
                     hudY += 22;
-                    drawTextOutlined("Camera: LMB drag orbit  |  Wheel zoom  |  0 overview  |  1-9/N focus bot  |  F2 orbit  |  F3 static  |  F4 watch  |  F7 auto-orbit", 12, hudY, 15, LIGHTGRAY);
+                    drawTextOutlined("Camera: LMB orbit | Wheel zoom/fly | 0 overview | 1-9/N focus | F2 orbit | F3 static | F4 watch | F5 driver | F6 cin | F7 auto | F10 free", 12, hudY, 15, LIGHTGRAY);
                     hudY += 20;
                     drawTextOutlined("Sim: P start/reset physics  |  - / + slower/faster speed  |  Backspace reset 1x speed  |  Esc return to setup", 12, hudY, 15, LIGHTGRAY);
                     hudY += 20;
@@ -7684,7 +9527,7 @@ int main(int argc, char** argv) {
             if (showControls && playerControlled && !matchOver) {
                 const auto& ctrls = slots[0].bot.controls;
                 const float ctrlS = std::clamp(sh * 0.44f, 260.f, 380.f);
-                const float headerH = 22.f, footerH = 72.f;
+                const float headerH = 22.f, footerH = 132.f;
                 const float totalH = headerH + ctrlS + 4.f + footerH;
                 const float txX = std::floor((sw - ctrlS) * 0.5f);
                 const float baseY = std::floor((sh - totalH) * 0.5f);
@@ -7754,13 +9597,17 @@ int main(int argc, char** argv) {
                 const float fw = std::max(ctrlS * 0.92f, 250.f);
                 const float fx = txX + (ctrlS - fw) * 0.5f;
                 DrawRectangleRec({fx, fy, fw, footerH}, Color{0, 0, 0, 175});
-                static const char* const kFooterLines[4] = {
+                static const char* const kFooterLines[8] = {
                     "F1 = Toggle bot controls reminder",
-                    "F2 = Orbit Camera (L-mouse drag)",
+                    "F2 = Orbit Camera (player / all)",
                     "F3 = Cycle static cameras",
                     "F4 = Cycle watch cameras",
+                    "F5 = Driver Camera (chase behind bot)",
+                    "F6 = Cinematic Camera (hit smash-cuts)",
+                    "F7 = Toggle Orbit Auto-Rotate",
+                    "F10 = Free Camera (LMB toggle look, wheel fly)",
                 };
-                for (int li = 0; li < 4; ++li)
+                for (int li = 0; li < 8; ++li)
                     DrawText(kFooterLines[li], static_cast<int>(fx) + 12, static_cast<int>(fy) + 7 + li * 15, 13, WHITE);
             }
             if (matchOver) {
@@ -7796,6 +9643,23 @@ int main(int argc, char** argv) {
                     screen = Scr::Main; pick = PickMode::None; applyFocus(-1); autoOrbit = false; pitch = 28.f;
                     matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
                 }
+            }
+            if (camMode == CamMode::Free && !matchPaused && !matchOver && matchPhase != MatchPhase::Intro) {
+                const char* freeTxt = freeMouselook
+                    ? "FREE CAMERA  |  LMB: disable mouselook  |  Wheel: fly fwd/back (Shift: fast)  |  F2-F6: exit  |  Esc: pause"
+                    : "FREE CAMERA (Mouselook OFF)  |  LMB: enable mouselook  |  Wheel: fly fwd/back (Shift: fast)  |  F2-F6: exit  |  Esc: pause";
+                const int fw = MeasureText(freeTxt, 14);
+                DrawRectangle(static_cast<int>((sw - (fw + 20)) * 0.5f), static_cast<int>(sh) - 52, fw + 20, 22, Color{0, 0, 0, 145});
+                drawTextOutlined(freeTxt, static_cast<int>((sw - fw) * 0.5f), static_cast<int>(sh) - 48, 14, SKYBLUE);
+            }
+            if (camToastT > 0.f && !camToastText.empty() && matchPhase != MatchPhase::Intro) {
+                const float alpha = std::clamp(camToastT / 0.45f, 0.f, 1.f);
+                const unsigned char aByte = static_cast<unsigned char>(alpha * 240.f);
+                const int twToast = MeasureText(camToastText.c_str(), 16);
+                const int tx = static_cast<int>((sw - (twToast + 24)) * 0.5f);
+                DrawRectangle(tx, 10, twToast + 24, 26, Color{10, 14, 20, static_cast<unsigned char>(alpha * 175.f)});
+                DrawRectangleLines(tx, 10, twToast + 24, 26, Color{110, 180, 255, aByte});
+                DrawText(camToastText.c_str(), tx + 12, 15, 16, Color{235, 245, 255, aByte});
             }
             if (matchPhase == MatchPhase::Intro && !showPauseMenu && !showOptions) {
                 std::string aTitle = fs::path(arenaPath).stem().string();
@@ -7864,6 +9728,7 @@ int main(int argc, char** argv) {
             }
             if (uiRa2Button({bx, py + 104.f, bw, bh}, "End Match", false, true, 16)) {
                 showPauseMenu = false;
+                shutdownArenaScript();
                 motorAudio.destroyAll(audio);
                 crowdAudio.destroyAll(audio);
                 announcerQueue.clear();
@@ -8062,11 +9927,11 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if (optionsTab == 0 && optCamDrop) {
-                const Rectangle listRec{camDropRec.x, camDropRec.y + camDropRec.height, camDropRec.width, 77.f};
+                const Rectangle listRec{camDropRec.x, camDropRec.y + camDropRec.height, camDropRec.width, 127.f};
                 DrawRectangleRec(listRec, Color{10, 12, 16, 252});
                 DrawRectangleLinesEx(listRec, 1.f, Color{180, 185, 195, 255});
-                static constexpr const char* kCamOpts[3] = {"orbit", "static", "watch"};
-                for (int ci = 0; ci < 3; ++ci) {
+                static constexpr const char* kCamOpts[5] = {"orbit", "static", "watch", "driver", "cinematic"};
+                for (int ci = 0; ci < 5; ++ci) {
                     const Rectangle itemRec{listRec.x + 1.f, listRec.y + ci * 25.f + 1.f, listRec.width - 2.f, 24.f};
                     const bool hov = CheckCollisionPointRec(mouse, itemRec);
                     const bool sel = (draftCfg.defaultCamera == kCamOpts[ci]);
@@ -8116,6 +9981,7 @@ int main(int argc, char** argv) {
             break;
         }
     }
+    syncFreeCursor(false);
     gUiAudio = nullptr;
     audio.shutdown();
     CloseWindow();

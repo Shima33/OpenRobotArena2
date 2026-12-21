@@ -4,21 +4,22 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 
 > **Disclaimer:** *OpenRobotArena2* is an unofficial community engine rewrite and is not affiliated with or endorsed by the original copyright or trademark holders. This repository contains **zero** copyrighted game assets, original artwork, sound files, or original binaries — you must supply your own installation of *Robot Arena 2*.
 
-> **Note on DSL (DSL 2.1):** **DSL 2.1 does not work at the moment.** Custom DSL components and DSL arenas are still incomplete/broken and are scheduled for a future milestone. Please test with **Stock Robot Arena 2** (or **Starcore**).
+> **Note on DSL (DSL 2.1):** DSL 2.1 arena scripts (`10/10`) and folder-alphabetical music playlists load via embedded PocketPy, while distant DSL component attachment points and `(0, 0)`-placed DSL arena objects are slated for a dedicated DSL compatibility pass. **Stock Robot Arena 2** and **Starcore** remain the primary tested packs.
 
 ---
 
-## Project Status (Milestone 4 Complete — 16 Dec 2026)
+## Project Status (Milestone 5 Complete — 21 Dec 2026)
 
 | Milestone | Status | Highlights |
 |---|---|---|
 | **M0 – Asset Loaders** | Done | Native C++ loaders for `.cfz`/`.cfl3`, `.gmf`, `.bot`, component `.txt`, and `.map` |
 | **M1 – Viewer** | Done | Full arena & robot assembly renderer (`ra2_viewer`), multi-UV lightmaps, orbit/arena cameras |
 | **M2 – Physics Sandbox** | Done | 240 Hz Jolt Physics world, Magic Mobility wheels, `SpinMotor`/`ServoMotor`/`BurstMotor`/`BurstPiston`/`CarSteering`, 2.5D NavGrid, geometry-validated Rumbles |
-| **M3 – Combat** | Done | Ghidra-verified combat damage, surface-area armor & internal spill, exponential battery & linear air drain + status-card traffic lights, HP degradation & recursive detachment onto loose `Arenium` debris, welded chassis denting, particles, Rumble damage popups, crit electric arcs, UV-masked combat decals, dead-bot NavGrid avoidance, custom `.bot` `orientation` & `Axle_M` hinge alignment, live `Bindings.py`/`Teams.txt`/`AI/*.py` parser |
-| **M4 – Sound & Audio** | **Done** | `AudioEngine` (raylib/`miniaudio`, 8-bit→16-bit WAV streaming fix, `--headless` bypass) + master-bus compressor/limiter, uniform-gain speed/battery `motorsound` loops, `firesound`, log-scaled `damagesounds`, fracture & crit SFX, 6-tier Crowd Director (`LoudCheer`-only chant/stomp), Priority Announcer Queue, 3-second pre-match countdown, skippable Arena Introductions, Menu Music, KOTH per-10-pt scoring chime, uniform UI pips, `ESC` Pause Menu & Video/Audio Options (`openra2.cfg`, 4 independent 50%-default sliders), and hidden default Windows console (`--console` opt-in) |
-| **M5 – Arena Play & Cameras** | Next | Arena hazards (`saw`, `spike`, `flame`, electricity) & hazard/Cheatbot2 damage, dynamic platforms (`FlexTop` tilt), Cheatbot2 weapons, Custom Test Arena Generator, DSL colliders, Better Cameras (`F2` player-first, `F5` Driver, `F6` Cinematic, `F10` Free Cam) |
-| **M6 – Bot Lab** | Planned | Robot editor, sculpt/paint & `.bot` writer |
+| **M3 – Combat** | Done | Ghidra-verified combat damage, surface-area armor & internal spill, exponential battery & linear air drain + status-card traffic lights, HP degradation & recursive detachment onto loose `Arenium` debris (with motor axle retention & axle-to-motor damage transfer), welded chassis denting & popup top-panel ballooning, particles, Rumble damage popups, crit electric arcs, UV-masked combat decals, dead-bot NavGrid avoidance, custom `.bot` `orientation` & `Axle_M` hinge alignment, live `Bindings.py`/`Teams.txt`/`AI/*.py` parser |
+| **M4 – Sound & Audio** | Done | `AudioEngine` (raylib/`miniaudio`, 8-bit→16-bit WAV streaming fix, `--headless` bypass) + master-bus compressor/limiter, uniform-gain speed/battery `motorsound` loops, `firesound`, log-scaled `damagesounds` (with prominent chassis `_hit`/`_collision` SFX), fracture & crit SFX, 6-tier Crowd Director (`LoudCheer`-only chant/stomp), Priority Announcer Queue, 3-second pre-match countdown, skippable Arena Introductions, folder-alphabetical Menu Music playlists, KOTH per-10-pt scoring chime, uniform UI pips, `ESC` Pause Menu & Video/Audio Options (`openra2.cfg`, 4 independent 50%-default sliders), and hidden default Windows console (`--console` opt-in) |
+| **M4.5 – Ghidra Pass** | Done | Verified & applied arena hinge axis/sign & torque scaling (`octagon`/`compressor`/`clawtop`), exact Bot Lab weight summing (`EMERGENCY` `795.8 kg`, `SaberTooth` `409.9 kg`, `ORA2_BOTCACHE_V5`), `Arena::vt[6]` / `SetSubMaterial[Sound]` (+ Compressor `Spike1_Zone..4` collisions), FlexTop dashpot (`200 * strength`), Cheatbot2 specs (for M6), and remaining `.bot`/GMF fields |
+| **M5 – Arena Play & Cameras** | **Done** | Embedded PocketPy `ArenaScriptRuntime` (`stock=12/12`, `dsl=10/10`), all mechanical/fire/electric hazards + `HazardsOn` ON/OFF, all 16 hazard SFX, playable Hammer/Flipper (`|gain| * 40`, `±13 rad/s` `Velocity` mode) & FlexTop (`1.4x` `strength * 280`, `0.38 rad` max tilt) tuning, Better Cameras (`F2`–`F7`, `F10` w/ multi-bot `deathY + 0.5f` & Rumble percentile framing), 512-bot Jolt & `64` debris/bot scaling, Green/Red `512`-cap damage popups, 7-Tier Weight Classes + persistent cache, install-selector count fix, popup upward chassis ballooning, axle retention & damage transfer, and prominent chassis hit audio |
+| **M6 – Bot Lab** | Planned | Robot editor, sculpt/paint, Cheatbot2 components (`hidden = 2`) & `.bot` writer |
 | **M7 – Front End** | Planned | Campaign/events, Team HQ, local 4-player multiplayer & settings polish |
 | **M8 – Netcode & Replays** | Planned | Authoritative/rollback multiplayer, full match replays & Highlight Reels |
 
@@ -26,17 +27,20 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 
 ## Key Features (Today)
 
-- **No 4-Bot Limit & No Havok Explosions:** Powered by **Jolt Physics** (SSE2 baseline for Windows 7 SP1+ / older CPUs) with deterministic `240 Hz` substeps and Rumble support up to **512 bots** simultaneously.
-- **Verified Combat Rules:** Reproduces closing-speed piercing + mass-capped concussion impact formulas, directional edge normals, `10 dmg` deadzone, Titanium/Steel/Aluminum/Plastic surface-area armor (`80/100/150/175 HP/m²`), `1 m` internal component spill, 50%-floor HP degradation, and `0 HP + 3 critical hits` control-board destruction.
-- **Visual Damage & FX:** Welded 3D chassis denting (pinned baseplate, Jolt hulls preserved), sparks/chips/smoke particle pool, procedural critical-hit electric arcs, coalesced floating damage numbers, and UV-island-masked combat decals.
-- **Sound, Audio & Options UI:** Lock-free master-bus compressor/soft-limiter (no hard voice cap for Mega-Rumbles), speed/battery-tracked motor loops, damage-scaled impact SFX, 6-tier crowd excitement director, priority announcer queue, pre-match 3s countdown & optional Arena Introductions, Menu Music, stock-styled Options dialog (4 independent 50%-default sliders persisted to isolated `openra2.cfg`), and in-match `Esc` pause menu.
+- **No 4-Bot Limit & No Havok Explosions:** Powered by **Jolt Physics** (SSE2 baseline for Windows 7 SP1+ / older CPUs) with deterministic `240 Hz` substeps, Rumble support up to **512 bots** simultaneously, and `64` debris bodies per robot with priority eviction.
+- **Live Arena Hazards & Scripting (PocketPy):** Embedded **PocketPy v2.2.1** (`ra2py`) executes stock (`12/12`) and custom/DSL (`10/10`) `Arenas/*.py` scripts directly — driving spikes, saws, hammers, flippers, compressors, trapdoors, Parking Lot cinderblocks, ClawTop claws, FlexTop spring table, flame jets, multi-bot Electric Arena lightning, and all 16 hazard SFX, with clean `HazardsOn` ON/OFF support.
+- **Better Cameras:** `F2` Orbit (player/winner auto-orbit, all-active-bot `deathY + 0.5f` framing with large-Rumble percentile cap, open-air stepped-surface collision fix), `F3` Static, `F4` Watch, `F5` Driver (mouse-orbit w/ re-press snap-back), `F6` Cinematic (action-driven cuts & roll), `F7` Auto-Rotate, and `F10` unbounded Free Cam (LMB mouselook toggle).
+- **7-Tier Weight Classes:** Classifies bots into `Antweight`, `Beetleweight`, `Lightweight`, `Middleweight`, `Heavyweight`, `Superheavyweight`, and `Gigaheavyweight` using Ghidra-verified Bot Lab mass summing (`openra2_botcache.tsv`), alongside a `Stock` 3-class toggle.
+- **Verified Combat Rules:** Reproduces closing-speed piercing + mass-capped concussion impact formulas, directional edge normals, `10 dmg` deadzone, Titanium/Steel/Aluminum/Plastic surface-area armor (`80/100/150/175 HP/m²`), `1 m` internal component spill, 50%-floor HP degradation, motor axle retention (with axle damage transferred to the parent motor), and `0 HP + 3 critical hits` control-board destruction.
+- **Visual Damage & FX:** Welded 3D chassis denting & upward popup top-panel ballooning (pinned baseplate, Jolt hulls preserved), sparks/chips/smoke particle pool, procedural critical-hit electric arcs, Green (robot) / Red (arena) `512`-cap floating damage numbers, and UV-island-masked combat decals.
+- **Sound, Audio & Options UI:** Lock-free master-bus compressor/soft-limiter (no hard voice cap for Mega-Rumbles), speed/battery-tracked motor loops, damage-scaled impact SFX (including prominent chassis `_hit`/`_collision` sounds alongside weapon hits), 6-tier crowd excitement director, priority announcer queue, pre-match 3s countdown & optional Arena Introductions, folder-alphabetical Menu Music playlists, stock-styled Options dialog (4 independent 50%-default sliders persisted to isolated `openra2.cfg`), and in-match `Esc` pause menu.
 - **Live AI & Mod Script Support:** Directly parses `<assets>/AI/Teams.txt`, `<assets>/AI/Bindings.py` (including `math.pi` expressions, multi-line entries, and custom triggers), and declarative `AI/*.py` class hierarchies (`Omni`, `Frenzy`, `SwitchWep`, `Topknot`, `Dual`, `FBS`, `EcoOmni`, etc.).
 
 ---
 
 ## Installation (Prebuilt Release)
 
-1. Download the latest release zip (e.g. `RA2_Simtest_161226.zip`) from **[Releases](https://github.com/Shima33/OpenRobotArena2/releases)**.
+1. Download the latest release zip (e.g. `RA2_Simtest_211226.zip`) from **[Releases](https://github.com/Shima33/OpenRobotArena2/releases)**.
 2. Create a new subfolder inside your existing *Robot Arena 2* directory (e.g. `Robot Arena 2\RA2_Simtest\`) and extract all files from the zip into it so none of your original game files are overwritten.
    - Or extract anywhere and run with `ra2_simtest.exe --assets "<path-to-RA2-folder>"`.
 3. Launch `ra2_simtest.exe` (or `ra2_jolt_smoke.exe` to run the automated physics/combat/audio smoke suite).
@@ -46,7 +50,7 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 ## Building from Source
 
 ### Windows (MSVC Build Tools + Ninja)
-`Engine/build.cmd` configures and builds everything (`ra2core`, `ra2sim`, `ra2_inspect`, `ra2_viewer`, `ra2_jolt_smoke`, `ra2_simtest`) in `Release` mode with static CRT (`/MT`) and FetchContent dependencies (`raylib 5.5`, `JoltPhysics v5.3.0`):
+`Engine/build.cmd` configures and builds everything (`ra2core`, `ra2py`, `ra2sim`, `ra2_inspect`, `ra2_viewer`, `ra2_jolt_smoke`, `ra2_simtest`) in `Release` mode with static CRT (`/MT`), vendored **PocketPy v2.2.1** (`ra2py`), and FetchContent dependencies (`raylib 5.5`, `JoltPhysics v5.3.0`):
 
 ```bat
 Engine\build.cmd
@@ -69,8 +73,9 @@ Engine\build\ra2_jolt_smoke.exe
 
 - **Bot controls:** Uses the bindings saved in each `.bot` file. Player bot controls take priority over debug shortcuts unless the debug HUD is open (`H`).
 - `F1`: Show Controls transmitter overlay (player-only; pauses match)
-- `F2` / `F3` / `F4`: Orbit / Static / Watch cameras
-- `F7`: Toggle auto-orbit camera
+- `F2` / `F3` / `F4`: Orbit (winner auto-orbit at match end) / Static / Watch cameras
+- `F5` / `F6` / `F7`: Driver camera / Cinematic camera / Toggle auto-orbit
+- `F10`: Unbounded Free Camera (LMB toggles mouselook, scroll wheel flies forward/back)
 - `H`: Cycle debug HUD (`off` → `concise` → `verbose`)
 - `C`: Toggle chassis visibility (reveals internal batteries/control board)
 - `M`: Debug collision mesh overlay

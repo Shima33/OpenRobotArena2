@@ -122,8 +122,10 @@ Everything here is a hypothesis to confirm by Ghidra research on `Robot Arena 2.
   - For each internal component (`comp->state (+0xe4) == 1` via `FUN_0045ed20`) at 3D world distance `dist` (`FUN_0042d190`) from the impact point, deals `compDmg = max(0.0f, 1.0f - dist) * spillDmg` via `FUN_00489620` (`comp->TakeDamage`).
 - **Chassis Destruction (`0x0044f370` → `FUN_004df120`):**
   - When `curHp <= 0.0f` and `dmg > 40.0f` (`_DAT_006a69f8 = 0x42200000`), increments `robot->critHits (+0xbc)` (`1, 2, 3`), calls `FUN_004df180(hits * 10, 1.0f)`, and destroys the robot on the 3rd hit (`2 < +0xbc`, `FUN_00417cc0`).
-- **Visual Chassis Denting (`FUN_004503e0`):**
+- **Visual Chassis Denting (`FUN_004503e0` + `FUN_0044b820`/`FUN_0044b970`):**
+  - Match-time chassis subdivision (`FUN_0044b820` → `FUN_0044b970`) refines side walls (mid-height ring) and top panels (interior vertices) while keeping collision hulls on the original `.bot` `RAW` mesh.
   - Scales maximum dent depth inversely with armor strength: `maxDent = 0.4f * (80.0f / armor.strength)` (`_DAT_006f20d4 = 0.4f`, `_DAT_006a6a00 = 80.0f`), within `1.0 m` (`_DAT_006f20cc = 1.0f`) vertex radius, normalized by `min(dmg, 100.0f) / 100.0f` (`_DAT_006f20d0 = 100.0f`).
+  - Evaluates distance from each vertex's **rest position** (`0x00450567`), so downward axe hits dent the top panel inward and upward underside popup hits repeatedly balloon/puff the top panel upward without stalling (with tall-chassis underside reach extended above chassis height in OpenRobotArena2).
 - **Armor Collision Sounds (`Chassis::vt[11]` `0x0044dc60`):**
   - Switches on `armorId (0..3)` to load `chassis_plast.txt`, `chassis_alum.txt`, `chassis_steel.txt`, or `chassis_tit.txt` strictly for armor-specific `damagesounds` (M4 Sound hook).
 - **No Chassis-vs-Component Damage Multiplier:**
@@ -138,7 +140,7 @@ Everything here is a hypothesis to confirm by Ghidra research on `Robot Arena 2.
   - `5 = weapons` (`maxHP = 1000`, `fracture = 20.0f`; `razortip1.txt` overrides `hitpoints = 500`)
   - `6 = extras` (`maxHP = 1000`, `fracture = 60.0f`; `ramplate1.txt`: `1000 / 40`, `flipper1.txt`: `600 / 20`, `ballast*.txt`: `damageable = false`)
 - **Damageability Gate (`Component::TakeDamage` `FUN_0045f2b0`, `0x0045f317..0x0045f329`):**
-  - Internal components (`mountZone (+0xe4) <= 1`) with `damageable = false` (`desc + 0x9c == 0` via `FUN_0045f390` — e.g. `controlboard.txt`, `ballast*.txt`, `anchor*.txt`, `caster*.txt`, `axle1.txt`) take **0 damage**.
+  - Internal components (`mountZone (+0xe4) <= 1`) with `damageable = false` (`desc + 0x9c == 0` via `FUN_0045f390` — e.g. `controlboard.txt`, `ballast*.txt`, `anchor*.txt`, `caster*.txt`, `axle1.txt`) take **0 damage**. In OpenRobotArena2, axles remain attached to their parent motor on wheel-only detachment and transfer any damage taken into the parent motor.
   - All external components (`mountZone > 1`) and `damageable = true` internal components (Batteries, Air Tanks, internal Motors) take damage clamped to `curHp >= 0.0f` (`dmg = min(dmg, curHp)`).
 - **HP Performance Degradation (`FUN_0045fa90` `ScaleByHP`, 14 callers) & Motor Smoke (`FUN_0048e0d0` / `FUN_004f6dd0` / `FUN_0048e020`):**
   - `ScaleByHP(val) = (curHp < 0.0f ? 0.5f : 0.5f + 0.5f * (curHp / maxHp)) * val` scales Battery/AirTank supply (`0x004b40ae`, `0x004b445e`) and all Motor/Piston/Steering speed/force/torque down to **50% at `0` HP** (attached components never shut off purely from `0` HP).
@@ -162,7 +164,36 @@ Everything here is a hypothesis to confirm by Ghidra research on `Robot Arena 2.
 
 ### Remaining Ghidra RE Targets
 - **M3:** **All core M3 Combat RE (`#1`, `#2`, `#3`) complete!** Ready for C++ implementation in `Engine`.
-- **M5 (moved from M3):** `#4` Hazard & Cheatbot2 damage paths (`Arena::vt[6]` `0x00405090`, arena `saw`/`spike`/`flame` hazards, `Cannon::vt[6]` `0x00503c30`, `Flamethrower`).
+- **M5 (moved from M3):** `#4` `Arena::vt[6]` (`0x00405090`) and arena hazard controllers/scripts verified below and implemented in M5; `Cannon::vt[6]` (`0x00503c30`) and `Flamethrower` are verified in M4.5 Addendum §5 below (scheduled for M6 Bot Lab implementation).
+
+---
+
+## Arena Hazards & Scripted Damage (Milestone 5 Step 3 — Ghidra-Verified)
+
+Source: Ghidra RE of `Robot Arena 2.exe` (`Arena::Arena` `0x00402990`, `Arena::vt[6]` `0x00405090`, `PrismaticController`, `HingeController`, `plus` bindings) and `Arenas/*.py` / `Hazards.py`.
+
+- **Arena Tick Rate (`Arena::Arena()` `0x00402990`):**
+  - Initializes `tickInterval (+0xb0) = 0.25f` (`0x3e800000`, **4 Hz**) and `bHazardsOn (+0xb4) = 1`.
+  - In `Hazards.py`, `Flame` and `Electricity` advance timers by `+= 0.25` per tick (1x real-time), whereas `Spikes`, `HellRaiser`, `PitSlider`, `Hammer`, and `Smasher` increment `timer += 0.5` per tick — running at **2x real-time** relative to their raw counter values (e.g., `PitSlider(delay=45)` opens at **22.5 s**; `Spikes` fire **0.5 s** after zone entry and reset at **1.25 s**).
+- **Arena Hazard Impact Damage (`Arena::vt[6]` `0x00405090`):**
+  - `Arena::SetSubMaterial` (`0x00404b00`) and `Arena::SetSubMaterialSound` (`0x00404cc0`) populate a per-body table (`Arena+0xd8`) mapping named arena rigid bodies (and xtra props at `Arena+0xb8`) to `(material, damageScale, wavPath)` — e.g., spikes `0.7`, saws/hammers `0.8`, compressor arms `0.9`, cinderblocks `1.0`.
+  - On collision with a registered arena body, `Arena::vt[6]` computes `dmg = FUN_0045a5a0(collInfo) * mat->damageScale (+0x04)`:
+    - Bypasses `Component::vt[6]`'s `Arenium` vs `Rubber` immunity, so arena hazards damage rubber wheels.
+    - Plays the registered `SetSubMaterialSound` WAV via `FUN_00419240` whenever **`dmg > 0.5f`** (`0x006a579c`).
+    - Returns `dmg` into `FUN_00417330`'s standard `10.0f` gate for component/chassis HP damage and scoring.
+  - Unregistered arena bodies fall back to `Component::vt[6]` (`Arenium`, `0.5f * J`, `0` vs `Rubber`).
+- **`PrismaticController` (`Arena::AddPrismatic` `0x00404800`, vtable `0x006a91b8`):**
+  - `AddPrismatic(body1, body2, ax, ay, az, minLimit, maxLimit, initialOffset)` creates a prismatic axis constraint between `body1` and `body2` with `[minLimit, maxLimit]` and translates `body2` by `initialOffset`.
+  - `SetPowerSettings(maxVel, gain)` (`0x004b2af0`) stores `maxVel` at `+0x74` and `gain` at `+0x78`.
+  - `ApplyForce(amount)` (`0x004b51b0`) applies a one-shot linear force along the prismatic axis via `FUN_004b0950` (used by `Spikes`, which retract under gravity).
+  - `ApplyMotor` (`0x004b5240`): if `dir (+0x80) == 0` or the slider is within `0.05 m` (`0x006a91b0`) of the target limit, auto-locks when `autoLock (+0x7d)` is set; otherwise, if moving opposite `dir`, below `maxVel (+0x74)`, or sleeping, calls `ApplyForce(-(float)dir * gain)` — explaining `Saws`'s negative gain `SetPowerSettings(2.0, -2000)` with `dir = 1` (`-1 * -2000 = +2000 N` upward).
+- **`HingeController` (`Arena::GetHinge` `0x004b93f0`):**
+  - `SetPowerSettings(maxVel, gain)` (`0x004810e0`) stores `maxVel` at `+0xb0/+0xbc`, `gain` at `+0xb4`, and `maxTorque = gain * 40.0f` (`0x006a69f8`) at `+0xb8`.
+  - `ApplyTorque(amount)` (`0x00481110`) applies a world-space torque along the hinge axis (`TrapDoor` one-shot `300`); `Lock(bool)` (`0x00480e20`) pins at the current angle or restores GMF limits.
+- **Direct Script Hazard Calls (`plus` module):**
+  - `plus.damage(bot, comp, amount, pos)` (`0x004cd320` -> `0x004148f0`) invokes `FUN_004175b0(-1, 0, bot, compPtr, amount, pos, {0,0,0}, 0)` directly — bypasses the `10.0f` impact gate, applies direct damage + internal chassis spill, awards `0` points (`attacker == -1`), and does not increment `critHits` on `25`-dmg `Flame`/`Electricity` ticks (`<= 40.0f`).
+  - `plus.zap(bot, count, duration)` (`0x004cd3f0` -> `0x004df180`) triggers the chassis electric-arc visual effect (`Electricity` uses `(bot, 10, 3.0)`).
+  - `plus.force(bot, fx, fy, fz)` (`0x004cd080` -> `0x004b0950`) wakes the robot chassis and applies world-space force `(fx, fy, fz)` directly (`Electricity` upward jolt `115 * weight`).
 
 ---
 
@@ -193,5 +224,46 @@ Source: Ghidra-verified `Robot Arena 2.exe` (`Robot::Update` `0x004dc3f0`, `Batt
 - **Control Board Traffic Lights (Bottom Left of Status Card, Ghidra-verified `FUN_004b3640`):**
   - Horizontal 3-dot status indicator driven by **`robot->critHits`**: `critHits == 0` → **solid green dot** (`greendot.bmp`), `critHits == 1` → **yellow dot** (`yellowdot.bmp`, blinking `0.4s`), `critHits == 2` → **red dot** (`reddot.bmp`, fast-blinking `0.2s`), `critHits >= 3` / eliminated → **all dark**. (`controlboard.txt` itself is `damageable = false` and takes no spill damage.)
 - **Corner Status Cards (`status_meters.tga`):** Displayed in the 4 screen corners for up to 4-bot matches (`Deathmatch`, `Battle Royal`, `Team Match`, `King of the Hill`, `<=4`-bot `Tabletop`), and **omitted in Rumbles** (`matchType == Rumble` or `>4` loaded bots) to keep the HUD unobstructed.
+
+---
+
+## Milestone 4.5 Ghidra Verification Addendum
+
+Verified directly against `Robot Arena 2.exe` (x86, base `0x400000`) via GhidraMCP:
+
+### 1. Arena Hinge Controller & Havok Motor (`0x004810e0`, `0x00481450`, `0x00535a50`)
+- **`HingeController::SetPowerSettings(maxVel, gain)` (`0x004810e0`):** Stores `maxVel` and `maxTorque = gain * 40.0f` (`_DAT_006a69f8 = 40.0`).
+- **`HingeController::Step()` (`0x00481450`):**
+  - `vel = trunc(-(dir * 0.01f * maxVel))` (FCHS + `__ftol()`).
+  - Flips sign if **any** component of body B's local hinge axis (`hkHinge+0x60..+0x68`) `< -0.5f` (`_DAT_006a7e88`).
+  - Flips sign if `limit0 > limit1`.
+  - Auto-lock angular tolerance: `0.05 rad` (`_DAT_006a7e38`).
+  - Explains **ClawTop**'s opposite-spinning claws (`clawpipe` `axisB_local=(0,+1,0)` vs `clawpipe2` `axisB_local=(0,-1,0)`) and **Compressor**'s mirrored `-95`/`-12` script args on `hinge2`.
+- **`hkHingeConstraint` motor solver (`0x00535a50`):** Integrates a tracked target angle `targetAngle += dt * targetAngVel` starting from `currentAngle`, applying a soft PD impulse `(0.8 * tau * invDt * angleErr - damp * relAngVel) / J_eff` clamped to `|impulse| * invDt <= maxTorque` with anti-windup. In OpenRobotArena2, high-gain clamps (`|gain| >= 8000`, e.g. Compressor) use this `6 Hz / 0.85` tracked-angle soft PD `Position` motor, while striking limited hinges (`|gain| < 8000`, e.g. Half-Circle Hammer, Octagon HellRaiser) drive in `Velocity` mode with stock `maxTorque = |gain| * 40.0f` and a `±13 rad/s` speed cap.
+
+### 2. Bot Lab Exact Weight Summing (`0x004a6df0`, `0x004df0b0`, `0x004df080`)
+- Stock weight-class cutoffs (`0x004df080`): `< 249.0 kg` (`0` LW), `< 399.0 kg` (`1` MW), `>= 399.0 kg` (`2` HW), hard cap `800.0 kg` (`0x006aa9a4`).
+- `.txt` `mass =` keys are ignored by `Robot Arena 2.exe` (`FUN_004622f0`); component mass comes solely from GMF `*MASS` (`hkSubShape+0x128`).
+- Chassis mass (`FUN_0044d710`): `armorWeight * sum(0.5 * |cross(e1, e2)|)`.
+- **`Component::GetWeight` (`0x004a6df0`)** sums **all** GMF rigid body sub-shapes on the component (including motor axles, wheel traction sub-shapes, and SmartZones), matching stock Bot Lab displayed weights (`SaberTooth = 409.923 kg`, `EMERGENCY = 795.785 kg`, cached under `ORA2_BOTCACHE_V5`).
+- **`Robot::GetWeight` (`0x004df0b0` → `0x004e23f0` → `0x004b1120(vec, 0, 1)`)** skips sub-shapes whose `flag58 != 0` (`*DISABLE_COLLISIONS != 0` or wheel `.txt` `contact` body; SmartZones only set `flag58` on match entry).
+
+### 3. `Arena::vt[6]`, `SetSubMaterial[Sound]`, & Compressor Spikes (`0x00405090`, `0x00404b00`, `0x00404cc0`)
+- `SetSubMaterial(bodyName, material, damageScale)` and `SetSubMaterialSound(..., wavPath)` look up the named `PhysicsBody` identically for dynamic and static bodies, registering `hkSubShape* -> (material, damageScale, wavPath)` in `Arena+0xd8`.
+- `Arena::vt[6]` computes `dmg = J_calibrated * damageScale`, plays `wavPath` if set, and falls through to base `FUN_00489470`.
+- In `compressor.gmf`, `Spike1_Zone..Spike4_Zone` are colliding static bodies (`mass=0`, `nc=0`, `u2=5`), not trigger zones; OpenRobotArena2 now keeps them colliding and splits named non-shell static colliders into separate static Jolt bodies so `SetSubMaterialSound` applies `0.7` metal spike damage + `hzd_spike_hit.wav` per body.
+
+### 4. FlexTop `AngularDashpot` & `SetPinned`/`SetActive` (`0x0052cc00`, `0x00522520`, `0x00531ed0`, `0x00523230`)
+- **`hkAngularDashpot::applyAction` (`0x0052cc00`):** Converts `q_target * inv(q_cur)` error (when `|q_err.xyz| > 0.001`) to axis-angle `rotErr` and applies `dL = (200 * dt) * (strength * rotErr - damping * omega_rel)` (`0x006ac0f0 = 200.0`). In OpenRobotArena2, FlexTop is tuned to `1.4x` stock stiffness (`280 * strength`, `0.38 rad` max tilt) for playability.
+- **`Arena::SetPinned(name, pinned)` (`0x00405050` → `0x00522520` → `0x00531ed0`):** Zeroes linear/angular velocity and force/torque accumulators, updates Havok `PINNED` bit (`body+0x1c` bit 2), and calls `SetActive(!pinned, wake=1)`.
+- **`Arena::SetActive(name, active)` (`0x00405010` → `0x00523230`):** Calls `hkRigidBody::vt[5](active, 1)`, resetting deactivation timers when waking.
+
+### 5. Cheatbot2 Components (Documented for M6 Bot Lab)
+- **`cheatbot2` easter egg (`0x0043b790`):** Exact robot name `"cheatbot2"` unlocks `hidden = 2` parts (`FUN_0043b880`), triggers screen flash (`FUN_005e5a30`), and plays `Sounds\announcers\Misc_SinisterLaugh...`.
+- **`Cannon` (`vt 0x006ab5e4`):** `.txt` keys `ball`, `airmaxinoutrate`, `firesound`. `0x00503970` spawns/resets `ball` at `cannon_collision` local `(0, 0.4, -0.5)` with launch impulse `(0, 0, airSupply * -40000.0)` (`0x006ab654`). `Cannon::vt[6]` (`0x00503c30`) deals `J_calibrated * 0.8 + 2.0 * relSpeed`.
+- **`Flamethrower` (`vt 0x006ab664`):** `.txt` keys `airmaxinoutrate`, `elecmaxinoutrate`, `firesound`. `0x005048e0` emits from `flamethrower_collision` local `(0, 0.176, -0.9)` inheriting chassis velocity; requires **both** air and electricity (`0x00504a70`), supports `Button` and `Analog` (`0.01` scale).
+- **`Hovercraft` (`vt 0x006ab6f4`, action `0x00505820`):** `.txt` keys `airmaxinoutrate`, `firesound`. Raycasts downward from `hovercraft_collision`, applies mass-proportional cushion lift + horizontal thrust (`0.25`, `0.04`), driven via `Analog`.
+- **`Magnet` (`vt 0x006ab78c`, `RA2::MagneticAction` `0x00506690`):** `.txt` keys `elecmaxinoutrate`, `firesound`. Iterates all dynamic non-unyielding bodies, checks cone angle (`acos`) and distance from `magnet_collision`, and applies attractive/repulsive impulse along the magnet axis; supports `Button`, `Switch`, and `Analog`.
+
 
 

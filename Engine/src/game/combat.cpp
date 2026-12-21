@@ -48,9 +48,10 @@ float computeImpactDamage(const AttackerSpec& atk, MaterialKind targetMat,
 }
 
 DamageResult applyDamageToBot(BotCombatState& targetBot, int targetCompIdx, float dmg,
-                              Vec3 impactWorldPos, const std::function<Vec3(int)>& compWorldPosFn) {
+                              Vec3 impactWorldPos, const std::function<Vec3(int)>& compWorldPosFn,
+                              bool allowFracture) {
     DamageResult res{};
-    if (dmg < kMinDamageThreshold || targetBot.comps.empty() || targetBot.destroyed) {
+    if (dmg < kMinDamageThreshold || targetBot.comps.empty()) {
         return res;
     }
     if (targetCompIdx < 0 || targetCompIdx >= static_cast<int>(targetBot.comps.size())) {
@@ -84,7 +85,7 @@ DamageResult applyDamageToBot(BotCombatState& targetBot, int targetCompIdx, floa
 
         // Chassis HP is unclamped (can go negative); hits > 40 while <= 0 trigger critHits (1, 2, 3 -> destroyed).
         comp.curHp -= dmg;
-        if (comp.curHp <= 0.0f && dmg > kChassisCritDamageThreshold) {
+        if (!targetBot.destroyed && comp.curHp <= 0.0f && dmg > kChassisCritDamageThreshold) {
             ++targetBot.critHits;
             targetBot.trafficBlinkT = 0.f;
             res.critTriggered = true;
@@ -110,7 +111,7 @@ DamageResult applyDamageToBot(BotCombatState& targetBot, int targetCompIdx, floa
     if (comp.detachState == 0 && comp.maxHp > 0.f && (comp.curHp / comp.maxHp) <= 0.5f) {
         comp.smoking = true;
     }
-    if (comp.mountZone > 1 && comp.fracture > 0.f &&
+    if (allowFracture && comp.mountZone > 1 && comp.fracture > 0.f &&
         comp.curHp <= comp.maxHp * kFractureHpRatio &&
         dmg > comp.fracture * kFractureDmgMult) {
         res.fracturedComp = targetCompIdx;

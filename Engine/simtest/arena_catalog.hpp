@@ -216,12 +216,16 @@ inline std::vector<ArenaEntry> scanArenaEntries(const std::string& arenaPath, co
     }
     std::map<std::string, size_t> pyByRel;
     std::map<std::string, size_t> pyByFile;
-    for (size_t i = 0; i < pyMetas.size(); ++i) {
-        if (!pyMetas[i].gmfRelLow.empty()) {
-            pyByRel[pyMetas[i].gmfRelLow] = i;
-            pyByFile[fs::path(pyMetas[i].gmfRelLow).filename().string()] = i;
-        }
-    }
+    std::set<std::string> pyRegisteredDirs;
+    auto regPyMeta = [&](size_t i) {
+        if (pyMetas[i].gmfRelLow.empty()) return;
+        pyByRel[pyMetas[i].gmfRelLow] = i;
+        pyByFile[fs::path(pyMetas[i].gmfRelLow).filename().string()] = i;
+        const std::string dirLow = detail::normSlash(detail::toLowerStr(
+            fs::path(pyMetas[i].gmfRelLow).parent_path().generic_string()));
+        if (!dirLow.empty()) pyRegisteredDirs.insert(dirLow);
+    };
+    for (size_t i = 0; i < pyMetas.size(); ++i) regPyMeta(i);
 
     // 2. Scan GMF arena files recursively.
     static const char* const kSkipDirs[] = {"barrels", "cinderblocks", "cones", "crates", "decals", "event_results", "particles", "ramps"};
@@ -245,12 +249,7 @@ inline std::vector<ArenaEntry> scanArenaEntries(const std::string& arenaPath, co
                 if (sib.is_regular_file(ec) && detail::toLowerStr(sib.path().extension().string()) == ".py") {
                     const size_t before = pyMetas.size();
                     detail::parseArenaPyFile(sib.path(), pyMetas);
-                    for (size_t i = before; i < pyMetas.size(); ++i) {
-                        if (!pyMetas[i].gmfRelLow.empty()) {
-                            pyByRel[pyMetas[i].gmfRelLow] = i;
-                            pyByFile[fs::path(pyMetas[i].gmfRelLow).filename().string()] = i;
-                        }
-                    }
+                    for (size_t i = before; i < pyMetas.size(); ++i) regPyMeta(i);
                 }
             }
 
@@ -258,21 +257,28 @@ inline std::vector<ArenaEntry> scanArenaEntries(const std::string& arenaPath, co
             int starts = 0;
             bool gmfKingZone = false;
             for (const GmfObject& o : m.objects) {
-                if (o.type == 21 && o.attachType == "startpoint") ++starts;
+                if (o.type == 21 && detail::toLowerStr(o.attachType) == "startpoint") ++starts;
                 if (o.type == 2 && detail::toLowerStr(o.name).find("king") != std::string::npos) gmfKingZone = true;
             }
             if (starts < 2) continue;
 
-            ArenaEntry ae;
-            ae.path = fullPath;
-            ae.rel = detail::normSlash(fs::relative(entry.path(), root, ec).generic_string());
-            ae.stockSpawns = starts;
-            const std::string relLow = detail::toLowerStr(ae.rel);
+            const std::string rel = detail::normSlash(fs::relative(entry.path(), root, ec).generic_string());
+            const std::string relLow = detail::toLowerStr(rel);
             const std::string stemLow = detail::toLowerStr(entry.path().stem().string());
 
             const detail::PyArenaMeta* meta = nullptr;
             if (auto it = pyByRel.find(relLow); it != pyByRel.end()) meta = &pyMetas[it->second];
             else if (auto it2 = pyByFile.find(low); it2 != pyByFile.end()) meta = &pyMetas[it2->second];
+
+            // Skip unregistered backup/old .gmf files (e.g. DSLCaveArenaold.gmf) in folders already registered by a .py script.
+            const std::string relDirLow = detail::normSlash(detail::toLowerStr(
+                fs::path(relLow).parent_path().generic_string()));
+            if (!meta && !relDirLow.empty() && pyRegisteredDirs.count(relDirLow) > 0) continue;
+
+            ArenaEntry ae;
+            ae.path = fullPath;
+            ae.rel = rel;
+            ae.stockSpawns = starts;
 
             ae.name = (meta && !meta->name.empty()) ? meta->name : entry.path().stem().string();
             ae.description = meta ? meta->description : "";

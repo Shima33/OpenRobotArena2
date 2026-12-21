@@ -1,5 +1,7 @@
 #include "audio/audio_engine.hpp"
 
+#include "audio/music_playlist.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -68,6 +70,7 @@ struct AudioEngine::Impl {
     bool musicLoaded = false;
     float musicBaseVol = 0.45f;
     std::string musicKey;
+    MusicPlaylist playlist;
 
     Sound announcerVoice{};
     bool announcerActive = false;
@@ -204,6 +207,8 @@ void AudioEngine::shutdown() {
         impl_->rawFiles.clear();
         impl_->pathIndex.clear();
         impl_->pathIndexBuilt = false;
+        impl_->playlist.stop();
+        impl_->playlist.clearCache();
     }
 
     if (enabled_) {
@@ -250,7 +255,23 @@ void AudioEngine::setListener(Vec3 camPos, Vec3 camForward, Vec3 camUp) {
 
 void AudioEngine::update(float /*dt*/) {
     if (!enabled_) return;
-    if (impl_->musicLoaded) UpdateMusicStream(impl_->music);
+    if (impl_->musicLoaded) {
+        UpdateMusicStream(impl_->music);
+        if (!IsMusicStreamPlaying(impl_->music) && impl_->playlist.active &&
+            !impl_->playlist.tracks.empty()) {
+            const size_t n = impl_->playlist.tracks.size();
+            bool started = false;
+            for (size_t attempt = 0; attempt < n; ++attempt) {
+                const std::string nextTrack = impl_->playlist.advance();
+                if (startMusicTrack(nextTrack, impl_->playlist.baseVolume,
+                                    impl_->playlist.isSingleTrackLooping())) {
+                    started = true;
+                    break;
+                }
+            }
+            if (!started) stopMusic();
+        }
+    }
     if (impl_->announcerActive && !IsSoundPlaying(impl_->announcerVoice)) {
         impl_->announcerActive = false;
         impl_->announcerVoice = Sound{};
@@ -396,8 +417,8 @@ void AudioEngine::destroyAllLoops() {
     impl_->loops.clear();
 }
 
-bool AudioEngine::playMusic(const std::string& relPath, float volume, bool looping) {
-    if (!enabled_) return false;
+bool AudioEngine::startMusicTrack(const std::string& relPath, float volume, bool looping) {
+    if (!enabled_ || !impl_) return false;
     const std::string normKey = lowStr(normalizeRel(relPath));
     if (normKey.empty()) return false;
     impl_->musicBaseVol = volume;
@@ -408,7 +429,13 @@ bool AudioEngine::playMusic(const std::string& relPath, float volume, bool loopi
         return true;
     }
 
-    stopMusic();
+    if (impl_->musicLoaded) {
+        if (IsMusicStreamPlaying(impl_->music)) StopMusicStream(impl_->music);
+        UnloadMusicStream(impl_->music);
+        impl_->music = Music{};
+        impl_->musicLoaded = false;
+        impl_->musicKey.clear();
+    }
     const std::string diskPath = resolvePath(relPath);
     if (diskPath.empty()) return false;
     Music m{};
@@ -434,8 +461,37 @@ bool AudioEngine::playMusic(const std::string& relPath, float volume, bool loopi
     return true;
 }
 
+bool AudioEngine::playMusic(const std::string& relPath, float volume, bool looping) {
+    if (!enabled_ || !impl_) return false;
+    impl_->playlist.stop();
+    return startMusicTrack(relPath, volume, looping);
+}
+
+bool AudioEngine::playMusicFolder(const std::string& folderName, float volume) {
+    if (!enabled_ || !impl_) return false;
+    if (impl_->playlist.isFolderActive(folderName) && impl_->musicLoaded) {
+        impl_->playlist.baseVolume = volume;
+        setMusicVolume(volume);
+        if (!IsMusicStreamPlaying(impl_->music)) update(0.f);
+        return impl_->musicLoaded;
+    }
+    if (!impl_->playlist.startFolder(assetsRoot_, folderName, volume)) {
+        stopMusic();
+        return false;
+    }
+    const size_t n = impl_->playlist.tracks.size();
+    for (size_t attempt = 0; attempt < n; ++attempt) {
+        const std::string track = (attempt == 0) ? impl_->playlist.currentTrack() : impl_->playlist.advance();
+        if (startMusicTrack(track, volume, impl_->playlist.isSingleTrackLooping())) return true;
+    }
+    stopMusic();
+    return false;
+}
+
 void AudioEngine::stopMusic() {
-    if (!impl_ || !impl_->musicLoaded) return;
+    if (!impl_) return;
+    impl_->playlist.stop();
+    if (!impl_->musicLoaded) return;
     if (IsMusicStreamPlaying(impl_->music)) StopMusicStream(impl_->music);
     UnloadMusicStream(impl_->music);
     impl_->music = Music{};
@@ -451,6 +507,10 @@ void AudioEngine::setMusicVolume(float volume) {
 
 bool AudioEngine::isMusicPlaying() const {
     return enabled_ && impl_ && impl_->musicLoaded && IsMusicStreamPlaying(impl_->music);
+}
+
+bool AudioEngine::isMusicFolderActive(const std::string& folderName) const {
+    return enabled_ && impl_ && impl_->playlist.isFolderActive(folderName) && impl_->musicLoaded;
 }
 
 const std::string& AudioEngine::currentMusicKey() const {

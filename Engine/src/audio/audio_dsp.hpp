@@ -196,11 +196,11 @@ inline DamageAudioParams computeDamageAudio(float damage, float closingSpeed,
     const float jitter = (std::clamp(pitchJitter01, 0.0f, 1.0f) - 0.5f) * 0.04f;  // +/-2%
 
     if (dmg >= 10.0f) {
-        const float t = std::clamp(std::log1p((dmg - 10.0f) / 35.0f) / std::log1p(390.0f / 35.0f), 0.0f, 1.0f);
-        float vol = 0.22f + 0.78f * t;
-        if (isWeapon) vol *= 1.08f;
-        if (isCrit) vol = std::max(vol, 0.85f);
-        out.volume = std::clamp(vol, 0.20f, 1.10f);
+        const float t = std::clamp(std::log1p((dmg - 10.0f) / 18.0f) / std::log1p(390.0f / 18.0f), 0.0f, 1.0f);
+        float vol = 0.38f + 0.92f * t;
+        if (isWeapon) vol *= 1.05f;
+        if (isCrit) vol = std::max(vol, 1.05f);
+        out.volume = std::clamp(vol, 0.36f, 1.35f);
         out.pitch = std::clamp(1.01f - 0.02f * t + jitter, 0.96f, 1.04f);
         out.audible = true;
         return out;
@@ -208,7 +208,7 @@ inline DamageAudioParams computeDamageAudio(float damage, float closingSpeed,
 
     if (spd >= 2.2f) {
         const float st = std::clamp((spd - 2.2f) / 9.0f, 0.0f, 1.0f);
-        out.volume = 0.10f + 0.18f * st;
+        out.volume = 0.18f + 0.18f * st;
         out.pitch = std::clamp(1.00f + jitter, 0.97f, 1.03f);
         out.audible = true;
     }

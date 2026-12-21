@@ -20,6 +20,7 @@ enum class ParticleTex : std::uint8_t {
     Metal3,
     Rubber0,
     Rubber1,
+    Fire,
     Count
 };
 
@@ -39,7 +40,7 @@ struct Particle {
 
 class ParticlePool {
 public:
-    static constexpr size_t kMaxParticles = 2048;
+    static constexpr size_t kMaxParticles = 4096;
 
     ParticlePool() { active_.reserve(kMaxParticles); }
 
@@ -288,6 +289,33 @@ public:
         emit(p);
     }
 
+    void emitFlameJet(float x, float y, float z, float vx, float vy, float vz,
+                      float varX = 0.2f, float varY = 0.4f, float varZ = 0.2f) {
+        Particle p;
+        p.x = x + randRange(-0.08f, 0.08f);
+        p.y = y + randRange(-0.06f, 0.06f);
+        p.z = z + randRange(-0.08f, 0.08f);
+        p.vx = vx + randRange(-varX, varX);
+        p.vy = vy + randRange(-varY, varY);
+        p.vz = vz + randRange(-varZ, varZ);
+        // Upward jets get warm buoyancy; downward jets (e.g. Bridge of Doom) punch down cleanly before curling.
+        p.gravity = (vy >= 0.f) ? 1.8f : 0.6f;
+        p.drag = 1.6f;
+        p.size0 = randRange(0.24f, 0.36f);
+        p.size1 = randRange(0.58f, 0.90f);
+        p.rot = randRange(0.f, 6.283185f);
+        p.rotVel = randRange(-2.5f, 2.5f);
+        p.life = randRange(0.28f, 0.48f);
+        p.r = 255;
+        p.g = static_cast<std::uint8_t>(randRange(180.f, 235.f));
+        p.b = static_cast<std::uint8_t>(randRange(60.f, 120.f));
+        p.a0 = 230;
+        p.tex = ParticleTex::Fire;
+        p.additive = true;
+        p.streak = false;
+        emit(p);
+    }
+
 private:
     std::vector<Particle> active_;
     size_t overwriteCursor_ = 0;
@@ -314,10 +342,11 @@ struct DamagePopup {
     int targetBot = -1;
     bool isCrit = false;
     bool isBreak = false;
+    bool fromArena = false;
 };
 
 struct DamagePopupPool {
-    static constexpr size_t kMaxPopups = 64;
+    static constexpr size_t kMaxPopups = 512;
     static constexpr float kCoalesceWindow = 0.30f;
     static constexpr float kCoalesceRadiusSq = 1.44f;
 
@@ -326,10 +355,12 @@ struct DamagePopupPool {
     void clear() { popups.clear(); }
     size_t count() const { return popups.size(); }
 
-    void addHit(int targetBot, float x, float y, float z, float dmg, bool crit = false, bool broke = false) {
+    void addHit(int targetBot, float x, float y, float z, float dmg, bool crit = false, bool broke = false,
+                bool fromArena = false) {
         if (dmg < 1.f) return;
+        const float coalWin = fromArena ? 0.05f : kCoalesceWindow;
         for (DamagePopup& p : popups) {
-            if (p.targetBot != targetBot || p.age > kCoalesceWindow) continue;
+            if (p.targetBot != targetBot || p.fromArena != fromArena || p.age > coalWin) continue;
             const float dx = p.x - x, dy = p.y - y, dz = p.z - z;
             if (dx * dx + dy * dy + dz * dz <= kCoalesceRadiusSq) {
                 p.amount += dmg;
@@ -343,8 +374,15 @@ struct DamagePopupPool {
                 return;
             }
         }
-        if (popups.size() >= kMaxPopups) popups.erase(popups.begin());
-        popups.push_back({x, y + 0.25f, z, dmg, 0.f, crit ? 1.35f : 1.0f, targetBot, crit, broke});
+        if (popups.size() >= kMaxPopups) {
+            // Prefer evicting oldest non-arena popup before evicting arena damage numbers.
+            size_t victim = 0;
+            for (size_t i = 0; i < popups.size(); ++i) {
+                if (!popups[i].fromArena) { victim = i; break; }
+            }
+            popups.erase(popups.begin() + static_cast<ptrdiff_t>(victim));
+        }
+        popups.push_back({x, y + 0.25f, z, dmg, 0.f, crit ? 1.35f : 1.0f, targetBot, crit, broke, fromArena});
     }
 
     void step(float dt) {

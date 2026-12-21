@@ -163,6 +163,24 @@ int parseAttachId(const std::string& ud) {
     return v.empty() ? -1 : std::atoi(v.c_str());
 }
 
+std::string trimWs(std::string s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+std::string normalizeNone(std::string s) {
+    s = trimWs(std::move(s));
+    if (s.size() == 6) {
+        std::string low;
+        for (char c : s) low += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (low == "<none>") return {};
+    }
+    return s;
+}
+
 void skipBodies(BinReader& r, GmfModel& model) {
     int n = r.i();
     for (int k = 0; k < n; ++k) {
@@ -171,22 +189,34 @@ void skipBodies(BinReader& r, GmfModel& model) {
         std::string bodyName = r.str();
         const float mass = r.f(), elasticity = r.f(), friction = r.f();
         r.f();  // optimizationLevel
-        r.i(); r.i();
-        std::string geoproxy = r.str();
+        r.i(); const int u2 = r.i();
+        std::string geoproxy = normalizeNone(r.str());
         const bool useDisp = r.b() != 0;
         const bool noColl = r.b() != 0;
         const bool inactive = r.b() != 0;
-        (void)useDisp; (void)inactive;
-        r.str();
+        std::string dispproxy = normalizeNone(r.str());
         Mat4 tm = nodeTm(r);
-        model.allBodies.push_back({bodyName, tm, noColl, mass, elasticity, friction});
+        const int u3 = r.i();
+        GmfBodyTm btm;
+        btm.name = bodyName;
+        btm.geoproxy = geoproxy;
+        btm.dispproxy = std::move(dispproxy);
+        btm.tm = tm;
+        btm.useDisp = useDisp;
+        btm.noCollision = noColl;
+        btm.inactive = inactive;
+        btm.isInfinitePlane = (u3 == 1);
+        btm.shapeType = u2;
+        btm.mass = mass;
+        btm.elasticity = elasticity;
+        btm.friction = friction;
+        model.allBodies.push_back(std::move(btm));
         if (!geoproxy.empty()) {
             model.collisionProxies.push_back(geoproxy);
             GmfBody body{std::move(bodyName), std::move(geoproxy), tm};
             body.mass = mass; body.elasticity = elasticity; body.friction = friction;
             model.bodies.push_back(std::move(body));
         }
-        r.i();
         if (r.i() > 0) {
             Hdr h2 = hdr(r);
             expect(h2, 33, 2, r);
@@ -195,9 +225,9 @@ void skipBodies(BinReader& r, GmfModel& model) {
     }
 }
 
-// Physics-related objects are skipped (parsed only to stay in sync with the stream).
+// Physics-related objects are skipped unless needed for constraints/dashpots.
 void skipPhysObject(BinReader& r, const Hdr& h, GmfModel& model) {
-    r.str();
+    std::string objName = r.str();
     const int t = h.t, v = h.v;
     if (t == 21 && v == 2) { nodeTm(r); r.str(); }
     else if (t == 25 && v == 2) { nodeTm(r); skipF(r, 3); }
@@ -206,10 +236,14 @@ void skipPhysObject(BinReader& r, const Hdr& h, GmfModel& model) {
         int ndis = r.i(); r.i();
         Hdr h2 = hdr(r); expect(h2, 33, 2, r);
         skipBodies(r, model);
-        if (ndis > 0) {
+        if (ndis > 0 && !r.eof()) {
             Hdr h3 = hdr(r); expect(h3, 51, 2, r);
             int n = r.i();
-            for (int k = 0; k < n; ++k) { r.str(); r.str(); }
+            for (int k = 0; k < n; ++k) {
+                std::string b1 = trimWs(r.str());
+                std::string b2 = trimWs(r.str());
+                model.disabledPairs.push_back(GmfDisabledPair{std::move(b1), std::move(b2)});
+            }
         }
     } else if (t == 42 && v == 3) {
         r.f(); r.str();
@@ -219,15 +253,19 @@ void skipPhysObject(BinReader& r, const Hdr& h, GmfModel& model) {
             if (n > 0) model.hasConstraints = true;
             for (int k = 0; k < n; ++k) {
                 Hdr h3 = hdr(r);
-                r.str(); nodeTm(r);
+                std::string cname = r.str(); nodeTm(r);
                 std::string b1 = r.str(), b2 = r.str();
                 if (h3.t == 47) {
                     GmfHinge hinge;
-                    hinge.b1 = std::move(b1);
-                    hinge.b2 = std::move(b2);
+                    hinge.name = trimWs(std::move(cname));
+                    hinge.b1 = trimWs(std::move(b1));
+                    hinge.b2 = trimWs(std::move(b2));
                     hinge.point = vec3(r);
                     hinge.axis = vec3(r);
-                    r.b(); skipF(r, 3);
+                    hinge.isLimited = r.b() != 0;
+                    hinge.friction = r.f();
+                    hinge.minLimit = r.f();
+                    hinge.maxLimit = r.f();
                     model.hinges.push_back(std::move(hinge));
                 }
                 else if (h3.t == 46) {
@@ -240,12 +278,30 @@ void skipPhysObject(BinReader& r, const Hdr& h, GmfModel& model) {
                     skipF(r, 2); skipF(r, 3);
                     model.carWheels.push_back(std::move(cw));
                 }
-                else if (h3.t == 53) skipF(r, 6);
+                else if (h3.t == 53) {
+                    GmfPointConstraint pc;
+                    pc.name = trimWs(std::move(cname));
+                    pc.b1 = trimWs(std::move(b1));
+                    pc.b2 = trimWs(std::move(b2));
+                    pc.pivot1 = vec3(r);
+                    pc.pivot2 = vec3(r);
+                    model.pointConstraints.push_back(std::move(pc));
+                }
                 else throw std::runtime_error("gmf: unknown constraint " + std::to_string(h3.t));
             }
         }
     } else if (t == 48 || t == 49) {
-        nodeTm(r); r.str(); r.str(); r.f(); r.f(); r.b(); skipF(r, t == 48 ? 8 : 4);
+        GmfDashpot dp;
+        dp.type = t;
+        dp.name = trimWs(std::move(objName));
+        dp.tm = nodeTm(r);
+        dp.b1 = trimWs(r.str());
+        dp.b2 = trimWs(r.str());
+        dp.strength = r.f();
+        dp.damping = r.f();
+        dp.flag = r.b() != 0;
+        skipF(r, t == 48 ? 8 : 4);
+        model.dashpots.push_back(std::move(dp));
     } else {
         throw std::runtime_error("gmf: unhandled object type " + std::to_string(t) + "/" + std::to_string(v));
     }
@@ -394,7 +450,7 @@ GmfModel loadGmf(const std::vector<uint8_t>& data) {
     GmfModel model;
     r.i();  // version
     bool ra1 = false;
-    while (!r.eof()) {
+    while (r.pos() + 12 <= data.size()) {
         Hdr h = hdr(r);
         if ((h.t == 1 || h.t == 2 || h.t == 3) && h.v == 0) {
             ra1 = h.t == 2 || h.t == 3;

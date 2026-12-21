@@ -430,16 +430,35 @@ public:
 
     template <typename ClearFn>
     std::vector<NavPoint> computeRumbleSpawns(const std::vector<NavPoint>& existingSpawns, float minSpacing,
-                                              float flatRadius, ClearFn&& isClearFn) const {
+                                              float flatRadius, ClearFn&& isClearFn,
+                                              float maxRadius = 48.f) const {
         std::vector<NavPoint> spawns = existingSpawns;
         std::vector<int> cands;
         cands.reserve(nodes.size());
+        const bool useRadCap = (maxRadius > 0.f && !existingSpawns.empty());
+        float cx = 0.f, cz = 0.f;
+        float effMaxR2 = 1e30f;
+        if (useRadCap) {
+            for (const NavPoint& sp : existingSpawns) { cx += sp.x; cz += sp.z; }
+            cx /= static_cast<float>(existingSpawns.size());
+            cz /= static_cast<float>(existingSpawns.size());
+            float maxExistingR = 0.f;
+            for (const NavPoint& sp : existingSpawns) {
+                maxExistingR = std::max(maxExistingR, std::hypot(sp.x - cx, sp.z - cz));
+            }
+            const float effMaxR = (maxExistingR > maxRadius) ? (maxExistingR + 5.f) : maxRadius;
+            effMaxR2 = effMaxR * effMaxR;
+        }
         constexpr float kMaxFlatDy = 0.15f;
         const int minClr = (flatRadius >= cellSize * 1.4f) ? 2 : 1;
         const int rCells = std::max(1, static_cast<int>(std::ceil(flatRadius / cellSize)));
         for (int i = 0; i < static_cast<int>(nodes.size()); ++i) {
             const NavNode& nd = nodes[i];
             if (!nd.reachable || nd.hazard || nd.sloped || nd.clearance < minClr) continue;
+            if (useRadCap) {
+                const float dx = nd.x - cx, dz = nd.z - cz;
+                if (dx * dx + dz * dz > effMaxR2) continue;
+            }
             bool patchFlat = true;
             for (int dr = -rCells; dr <= rCells && patchFlat; ++dr) {
                 for (int dc = -rCells; dc <= rCells; ++dc) {
@@ -507,8 +526,9 @@ public:
     }
 
     std::vector<NavPoint> computeRumbleSpawns(const std::vector<NavPoint>& existingSpawns, float minSpacing = 2.50f,
-                                              float flatRadius = 1.50f) const {
-        return computeRumbleSpawns(existingSpawns, minSpacing, flatRadius, [](float, float, float) { return true; });
+                                              float flatRadius = 1.50f, float maxRadius = 48.f) const {
+        return computeRumbleSpawns(existingSpawns, minSpacing, flatRadius, [](float, float, float) { return true; },
+                                   maxRadius);
     }
 
     bool isStraightClear(int startIdx, int goalIdx, int minClearance = 0) const {

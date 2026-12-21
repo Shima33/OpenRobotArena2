@@ -24,7 +24,7 @@ struct RA2Config {
     bool musicMuted = false;             // [Begin RA2 Config] MusicMuted=0|1
     bool crowdMuted = false;             // [Begin RA2 Config] CrowdMuted=0|1
     bool announcerMuted = false;         // [Begin RA2 Config] AnnouncerMuted=0|1
-    std::string defaultCamera = "orbit"; // [Begin RA2 Config] DefaultCamera=orbit|static|watch
+    std::string defaultCamera = "orbit"; // [Begin RA2 Config] DefaultCamera=orbit|static|watch|driver|cinematic
 
     static float dbToSlider01(int db100) {
         return std::clamp((static_cast<float>(db100) + 4000.0f) / 4000.0f, 0.0f, 1.0f);
@@ -44,7 +44,7 @@ struct RA2Config {
         while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
         while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (s == "static" || s == "watch") return s;
+        if (s == "static" || s == "watch" || s == "driver" || s == "cinematic") return s;
         return "orbit";
     }
 };

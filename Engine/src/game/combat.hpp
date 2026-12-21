@@ -118,7 +118,8 @@ float computeImpactDamage(const AttackerSpec& atk, MaterialKind targetMat,
 // Evaluates FUN_00417330 (>= 10.0f gate) + Chassis::TakeDamage (0x0044f370, spill & critHits)
 // or Component::TakeDamage (FUN_0045f2b0, 5-condition fracture, damageability gate & clamped HP).
 DamageResult applyDamageToBot(BotCombatState& targetBot, int targetCompIdx, float dmg,
-                              Vec3 impactWorldPos, const std::function<Vec3(int)>& compWorldPosFn);
+                              Vec3 impactWorldPos, const std::function<Vec3(int)>& compWorldPosFn,
+                              bool allowFracture = true);
 
 // Marks `rootCompIdx` (detachState=1) and all attached descendants (detachState=2), clears their
 // `smoking` flag, and returns all detached component indices (root first). Returns empty if already detached.

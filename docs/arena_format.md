@@ -78,6 +78,25 @@ Note: `compressor.py`'s `extent` differs from its `.map` header; the map header 
 `SetMapSize/Resolution/Altitude/Extent/Wall/Hazard/Height`, `IsMapWall/Hazard/Empty`, `GetMapHeight`,
 `SetMapHazardsOn`, `Tick`, `tickInterval`. A new engine needs equivalents (Jolt ray casts for `RayTest`).
 
+## Hazard Physics Nodes & DSL Arena Findings
+
+- **Hinge Constraints (`GMID_HAVOK_HINGE_CONSTRAINT`, chunk `47/2`):**
+  - Stores `name`, `b1`, `b2`, `point`, `axis`, `isLimited (u8)`, `friction (f32)`, `minLimit (f32)`, and `maxLimit (f32)`.
+  - Some 3ds Max-exported DSL GMFs contain trailing whitespace on constraint/body names (e.g. `"Hinge01 "`, `"saw_hinge "`) and reversed limits where `minLimit > maxLimit` (e.g. `Battlebox`: `saw_hinge` `[0.70, 0.00]`; `DSL Lava Island`: `Hinge02` `[-0.80, 0.00]`), so runtimes should trim outer whitespace and normalize `[min(minLimit, maxLimit), max(minLimit, maxLimit)]`.
+  - Hinges can chain dynamic-to-dynamic bodies (e.g. `Battlebox`: `Floor <-> Box277` via `saw_hinge`, and `Box277 <-> Cylinder06` via `saws_spin`).
+- **Disabled Collision Pairs (`GMID_HAVOK_DIS_COLLISION_PAIRS`, chunk `51/2` inside `31/4`):**
+  - Lists `(b1, b2)` pairs whose mutual broadphase/narrowphase contacts are suppressed in Havok.
+- **Trigger Zones (`RegisterZone` `0x004044d0`):**
+  - Every trigger volume (`Hammer Zone`, `Killsaw 1 Zone`, `Center Zone`, `Button Zone 1`, `hellzone1`, `flyzone`, etc.) is a named `GEOMOBJECT` mesh in the `.gmf`.
+- **DSL Community Arena Survey (81 `Arenas/*.py` scripts, 11 custom hazard modules):**
+  - Only `math`, `random`, `string`, `AI.vector3`, `plus`, `Arenas`, sibling hazard `.py` modules, and ~25 native methods (`plus.*`, `Arena.*`, `PrismaticController.*`, `HingeController.*`, `ParticleEmitter.*`) are used by arena scripts (with minor Python 2 idioms like `iteritems()`, `print`, and mixed tabs/spaces).
+  - Highlighted DSL mechanics that constrain engine design:
+    - *Hamster Ball of Doom* (`Hamster/test2.gmf`): pure GMF physics — a hollow `400 kg` concave dynamic mesh (`shapeType = 5`) containing the bots inside.
+    - *DSL Lava Island* (`DSLLavaArena.py`): `noCollision = 1` dynamic bodies (`lava1/2`) driven visually on hinges, 23 `400,000 kg` sinking steps on inverted prismatics (`TestHaz.Faller`), and Python ring-out (`y < 8`).
+    - *DSL Obstacle Course* (`DSLobsarena.py`): 96 dynamic bodies including `SetActive(False)` sleeping bricks/drop-out panels/rolling boulders (`smallball10..27`, `damageScale = 8.0`), horizontal `pusher1/2`, angled `Flame` emitters, and 12 perimeter `CreateLightning` arcs.
+    - *DSL Drum of Death* (`DSLDrumArena.py`): hollow `shapeType = 5` ceiling fan (`topprop`) + `noCollision` floor fan (`baseprop`) + `flyzone` updraft (`plus.force(bot, 0, 240 * weight, 0)`).
+    - *Battlebox* (`BATTLEBOX_2_0.py`): 20 hinges including chained saw arms + hinge-driven pop-up saws (`Hazards2.Saws`).
+
 ## Open items
-* The meaning of `Hazards.*` constructor args needs a pass if hazards are reproduced exactly (positions, timings, damage).
-* Zone ids are per-arena script constants (not in the `.gmf`).
+* `Hazards.*` constructor args, `Tick` (`0.25 s`), damage formulas (`Arena::vt[6]`), and GMF hinge layouts are now resolved; Phase 2 of Milestone 5 Step 3 will execute arena scripts via an embedded PocketPy runtime.
+* Zone ids are per-arena script constants (registered dynamically via `RegisterZone`, not stored in `.gmf`).

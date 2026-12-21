@@ -66,8 +66,19 @@ struct GmfObject {
 };
 
 struct GmfHinge {
+    std::string name;
     std::string b1, b2;
     Vec3 point, axis;
+    bool isLimited = false;
+    float friction = 0.0f;
+    float minLimit = 0.0f;
+    float maxLimit = 0.0f;
+    float loLimit() const { return minLimit < maxLimit ? minLimit : maxLimit; }
+    float hiLimit() const { return minLimit < maxLimit ? maxLimit : minLimit; }
+};
+
+struct GmfDisabledPair {
+    std::string b1, b2;
 };
 
 struct GmfCarWheel {
@@ -83,9 +94,31 @@ struct GmfBody {
 
 struct GmfBodyTm {
     std::string name;
+    std::string geoproxy;
+    std::string dispproxy;
     Mat4 tm;
+    bool useDisp = false;
     bool noCollision = false;
+    bool inactive = false;
+    bool isInfinitePlane = false;
+    int shapeType = 0;  // u2: 2=box/plane, 3=convex, 5=mesh
     float mass = 0, elasticity = 0, friction = 0;
+};
+
+struct GmfPointConstraint {
+    std::string name;
+    std::string b1, b2;
+    Vec3 pivot1, pivot2;  // local to b1 / b2 in RA2 space
+};
+
+struct GmfDashpot {
+    int type = 49;  // 48 = Spring, 49 = Dashpot
+    std::string name;
+    std::string b1, b2;
+    float strength = 0.f;
+    float damping = 0.f;
+    bool flag = false;
+    Mat4 tm;
 };
 
 struct GmfModel {
@@ -95,6 +128,9 @@ struct GmfModel {
     std::vector<GmfObject> objects;
     std::vector<GmfHinge> hinges;
     std::vector<GmfCarWheel> carWheels;
+    std::vector<GmfPointConstraint> pointConstraints;
+    std::vector<GmfDashpot> dashpots;
+    std::vector<GmfDisabledPair> disabledPairs;
     std::vector<std::string> collisionProxies;
     bool hasConstraints = false;
     const GmfObject* attachPoint(int id) const;

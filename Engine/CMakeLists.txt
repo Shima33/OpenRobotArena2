@@ -16,6 +16,15 @@ add_library(ra2core STATIC
     src/game/ai_data.cpp
     src/game/combat.cpp
     src/scene/bot_assembly.cpp)
+
+add_library(ra2py STATIC
+    third_party/pocketpy/pocketpy.c)
+target_include_directories(ra2py PUBLIC third_party/pocketpy)
+target_compile_definitions(ra2py PUBLIC PK_ENABLE_OS=0)
+set_target_properties(ra2py PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_options(ra2py PRIVATE /W0 /utf-8 /Zi /experimental:c11atomics)
+endif()
 target_include_directories(ra2core PUBLIC src)
 if(MSVC)
     target_compile_options(ra2core PRIVATE /W3 /utf-8 /Zi)
@@ -64,16 +73,17 @@ if(MSVC)
     target_compile_options(ra2sim PRIVATE /utf-8 /Zi)
 endif()
 
-add_executable(ra2_jolt_smoke simtest/jolt_smoke.cpp)
-target_link_libraries(ra2_jolt_smoke PRIVATE ra2core ra2sim)
+add_executable(ra2_jolt_smoke simtest/jolt_smoke.cpp src/game/arena_script.cpp)
+target_include_directories(ra2_jolt_smoke PRIVATE src)
+target_link_libraries(ra2_jolt_smoke PRIVATE ra2core ra2sim ra2py)
 
 add_executable(ra2_viewer apps/viewer/main.cpp)
 target_link_libraries(ra2_viewer PRIVATE ra2core raylib)
 
 # Standalone physics sandbox: its own copy of the viewer front end (simtest/main.cpp) and its own data (simtest/data).
-add_executable(ra2_simtest simtest/main.cpp simtest/crash_dump.cpp src/audio/audio_engine.cpp)
+add_executable(ra2_simtest simtest/main.cpp simtest/crash_dump.cpp src/audio/audio_engine.cpp src/game/arena_script.cpp)
 target_include_directories(ra2_simtest PRIVATE src)
-target_link_libraries(ra2_simtest PRIVATE ra2core ra2sim raylib)
+target_link_libraries(ra2_simtest PRIVATE ra2core ra2sim ra2py raylib)
 if(MSVC)
     target_compile_options(ra2_simtest PRIVATE /Zi)
     target_link_options(ra2_simtest PRIVATE /DEBUG /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 #include "core/math.hpp"
@@ -31,6 +33,7 @@ struct ChassisDeform {
     std::vector<bool> vertMoved;
     float armorStrength = 200.f;
     float minRestY = 0.f;
+    float maxRestY = 0.f;
     bool dirty = false;
     bool hasDents = false;
 
@@ -42,6 +45,7 @@ struct ChassisDeform {
         vertMoved.clear();
         armorStrength = 200.f;
         minRestY = 0.f;
+        maxRestY = 0.f;
         dirty = false;
         hasDents = false;
     }
@@ -60,6 +64,7 @@ struct ChassisDeform {
         cornerToWeld.reserve(static_cast<size_t>(vertexCount));
         restNormals.reserve(static_cast<size_t>(vertexCount));
         minRestY = 1e9f;
+        maxRestY = -1e9f;
 
         for (int k = 0; k < vertexCount; ++k) {
             const ra2::Vec3 p{vertices[k * 3], vertices[k * 3 + 1], vertices[k * 3 + 2]};
@@ -78,9 +83,14 @@ struct ChassisDeform {
                 weldIdx = static_cast<int>(restVerts.size());
                 restVerts.push_back(p);
                 minRestY = std::min(minRestY, p.y);
+                maxRestY = std::max(maxRestY, p.y);
             }
             cornerToWeld.push_back(weldIdx);
             restNormals.push_back(n);
+        }
+        if (restVerts.empty()) {
+            minRestY = 0.f;
+            maxRestY = 0.f;
         }
         curVerts = restVerts;
         vertMoved.assign(restVerts.size(), false);
@@ -108,16 +118,23 @@ struct ChassisDeform {
         const float maxTotal = std::max(maxDent * kCumulativeMult, 0.45f);
         const float stepBase = kStepScale * maxDent * (std::min(dmg, kDmgNorm) / kDmgNorm);
 
+        // Underside upward popup hits extend reach slightly above chassis height so tall chassis still balloon the top panel.
+        float effectiveRadius = kDentRadius;
+        if (rawHitPt.y <= minRestY + 0.15f && dir.y > 0.35f) {
+            effectiveRadius = std::max(kDentRadius, (maxRestY - minRestY) + 0.35f);
+        }
+
         bool anyMoved = false;
         for (size_t u = 0; u < curVerts.size(); ++u) {
             if (restVerts[u].y <= minRestY + kBaseplateEps) continue;
-            const float rx = curVerts[u].x - rawHitPt.x;
-            const float ry = curVerts[u].y - rawHitPt.y;
-            const float rz = curVerts[u].z - rawHitPt.z;
+            // Measure distance from rest position (matching stock FUN_004503e0 @ 0x00450567) so repeated upward hits do not stall.
+            const float rx = restVerts[u].x - rawHitPt.x;
+            const float ry = restVerts[u].y - rawHitPt.y;
+            const float rz = restVerts[u].z - rawHitPt.z;
             const float dist = std::sqrt(rx * rx + ry * ry + rz * rz);
-            if (dist >= kDentRadius) continue;
+            if (dist >= effectiveRadius) continue;
 
-            const float falloff = 1.0f - (dist / kDentRadius);
+            const float falloff = 1.0f - (dist / effectiveRadius);
             const float push = stepBase * falloff;
             ra2::Vec3 nv{curVerts[u].x + dir.x * push,
                          curVerts[u].y + dir.y * push,
@@ -206,5 +223,188 @@ struct ChassisDeform {
         }
     }
 };
+
+// Match-time conformal chassis subdivision mirroring stock FUN_0044b820 -> FUN_0044b970.
+// Adds mid-height wall rings and interior top-panel vertices so downward axe dents and upward popup ballooning deform cleanly.
+// Preserves input triangle winding and keeps bottom perimeter edges watertight (no T-junctions).
+inline void subdivideChassisForDeform(
+    const std::vector<float>& inVerts, const std::vector<float>& inNorms, const std::vector<float>& inUvs,
+    std::vector<float>& outVerts, std::vector<float>& outNorms, std::vector<float>& outUvs,
+    float maxEdgeLen = 0.42f, int maxPasses = 3, int maxTris = 384) {
+    const size_t nVertsIn = inVerts.size() / 3;
+    if (inVerts.size() < 9 || (inVerts.size() % 9) != 0 ||
+        inNorms.size() != inVerts.size() || inUvs.size() != nVertsIn * 2) {
+        outVerts = inVerts;
+        outNorms = inNorms;
+        outUvs = inUvs;
+        return;
+    }
+
+    struct Vtx {
+        float px, py, pz;
+        float nx, ny, nz;
+        float u, v;
+    };
+    auto loadVtx = [](const std::vector<float>& vs, const std::vector<float>& ns,
+                      const std::vector<float>& uvs, size_t idx) -> Vtx {
+        return {vs[idx * 3], vs[idx * 3 + 1], vs[idx * 3 + 2],
+                ns[idx * 3], ns[idx * 3 + 1], ns[idx * 3 + 2],
+                uvs[idx * 2], uvs[idx * 2 + 1]};
+    };
+    auto midVtx = [](const Vtx& a, const Vtx& b) -> Vtx {
+        float nx = 0.5f * (a.nx + b.nx);
+        float ny = 0.5f * (a.ny + b.ny);
+        float nz = 0.5f * (a.nz + b.nz);
+        const float nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nLen > 1e-6f) {
+            nx /= nLen; ny /= nLen; nz /= nLen;
+        } else {
+            nx = a.nx; ny = a.ny; nz = a.nz;
+        }
+        return {0.5f * (a.px + b.px), 0.5f * (a.py + b.py), 0.5f * (a.pz + b.pz),
+                nx, ny, nz,
+                0.5f * (a.u + b.u), 0.5f * (a.v + b.v)};
+    };
+    auto distSq = [](const Vtx& a, const Vtx& b) -> float {
+        const float dx = a.px - b.px, dy = a.py - b.py, dz = a.pz - b.pz;
+        return dx * dx + dy * dy + dz * dz;
+    };
+    auto edgeKey = [](std::uint32_t a, std::uint32_t b) -> std::uint64_t {
+        if (a > b) std::swap(a, b);
+        return (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b);
+    };
+
+    std::vector<float> curVerts = inVerts;
+    std::vector<float> curNorms = inNorms;
+    std::vector<float> curUvs = inUvs;
+    const float maxEdgeSq = maxEdgeLen * maxEdgeLen;
+
+    for (int pass = 0; pass < maxPasses; ++pass) {
+        const size_t nTris = curVerts.size() / 9;
+        if (static_cast<int>(nTris) >= maxTris) break;
+        const size_t nCorners = nTris * 3;
+
+        std::vector<ra2::Vec3> uniq;
+        std::vector<std::uint32_t> cornerId(nCorners, 0);
+        float minY = 1e9f;
+        for (size_t k = 0; k < nCorners; ++k) {
+            const ra2::Vec3 p{curVerts[k * 3], curVerts[k * 3 + 1], curVerts[k * 3 + 2]};
+            int found = -1;
+            for (int u = 0; u < static_cast<int>(uniq.size()); ++u) {
+                const float dx = uniq[u].x - p.x;
+                const float dy = uniq[u].y - p.y;
+                const float dz = uniq[u].z - p.z;
+                if (dx * dx + dy * dy + dz * dz < 1e-8f) {
+                    found = u;
+                    break;
+                }
+            }
+            if (found < 0) {
+                found = static_cast<int>(uniq.size());
+                uniq.push_back(p);
+                minY = std::min(minY, p.y);
+            }
+            cornerId[k] = static_cast<std::uint32_t>(found);
+        }
+
+        const float baseY = minY + ChassisDeform::kBaseplateEps;
+        std::unordered_set<std::uint64_t> splitEdges;
+        for (size_t t = 0; t < nTris; ++t) {
+            const std::uint32_t ids[3] = {cornerId[t * 3], cornerId[t * 3 + 1], cornerId[t * 3 + 2]};
+            const ra2::Vec3& p0 = uniq[ids[0]];
+            const ra2::Vec3& p1 = uniq[ids[1]];
+            const ra2::Vec3& p2 = uniq[ids[2]];
+            // Do not trigger splits from pure baseplate triangles; they still split if an adjacent wall splits a perimeter edge.
+            if (p0.y <= baseY && p1.y <= baseY && p2.y <= baseY) continue;
+            const ra2::Vec3* pts[3] = {&p0, &p1, &p2};
+            for (int e = 0; e < 3; ++e) {
+                const int e2 = (e + 1) % 3;
+                const ra2::Vec3& pa = *pts[e];
+                const ra2::Vec3& pb = *pts[e2];
+                const float dx = pa.x - pb.x, dy = pa.y - pb.y, dz = pa.z - pb.z;
+                const float lenSq = dx * dx + dy * dy + dz * dz;
+                const bool isSideVertical = (pass == 0) && ((pa.y <= baseY) != (pb.y <= baseY));
+                if (lenSq > maxEdgeSq || isSideVertical) {
+                    splitEdges.insert(edgeKey(ids[e], ids[e2]));
+                }
+            }
+        }
+        if (splitEdges.empty()) break;
+
+        std::vector<float> nextVerts, nextNorms, nextUvs;
+        nextVerts.reserve(curVerts.size() * 2);
+        nextNorms.reserve(curNorms.size() * 2);
+        nextUvs.reserve(curUvs.size() * 2);
+        auto emitTri = [&](const Vtx& a, const Vtx& b, const Vtx& c) {
+            const Vtx* tri[3] = {&a, &b, &c};
+            for (const Vtx* v : tri) {
+                nextVerts.push_back(v->px);
+                nextVerts.push_back(v->py);
+                nextVerts.push_back(v->pz);
+                nextNorms.push_back(v->nx);
+                nextNorms.push_back(v->ny);
+                nextNorms.push_back(v->nz);
+                nextUvs.push_back(v->u);
+                nextUvs.push_back(v->v);
+            }
+        };
+
+        for (size_t t = 0; t < nTris; ++t) {
+            const std::uint32_t id0 = cornerId[t * 3];
+            const std::uint32_t id1 = cornerId[t * 3 + 1];
+            const std::uint32_t id2 = cornerId[t * 3 + 2];
+            const Vtx v0 = loadVtx(curVerts, curNorms, curUvs, t * 3);
+            const Vtx v1 = loadVtx(curVerts, curNorms, curUvs, t * 3 + 1);
+            const Vtx v2 = loadVtx(curVerts, curNorms, curUvs, t * 3 + 2);
+            const bool s01 = splitEdges.count(edgeKey(id0, id1)) != 0;
+            const bool s12 = splitEdges.count(edgeKey(id1, id2)) != 0;
+            const bool s20 = splitEdges.count(edgeKey(id2, id0)) != 0;
+            const int nSplit = (s01 ? 1 : 0) + (s12 ? 1 : 0) + (s20 ? 1 : 0);
+
+            if (nSplit == 0) {
+                emitTri(v0, v1, v2);
+            } else if (nSplit == 3) {
+                const Vtx m01 = midVtx(v0, v1);
+                const Vtx m12 = midVtx(v1, v2);
+                const Vtx m20 = midVtx(v2, v0);
+                emitTri(v0, m01, m20);
+                emitTri(m01, v1, m12);
+                emitTri(m20, m12, v2);
+                emitTri(m01, m12, m20);
+            } else if (nSplit == 1) {
+                Vtx a = v0, b = v1, c = v2;
+                if (s12) { a = v1; b = v2; c = v0; }
+                else if (s20) { a = v2; b = v0; c = v1; }
+                const Vtx m = midVtx(a, b);
+                emitTri(a, m, c);
+                emitTri(m, b, c);
+            } else {
+                // 2 edges split: rotate so (a, b) and (b, c) are split and (c, a) is unsplit.
+                Vtx a = v0, b = v1, c = v2;
+                if (!s01) { a = v1; b = v2; c = v0; }
+                else if (!s12) { a = v2; b = v0; c = v1; }
+                const Vtx mAB = midVtx(a, b);
+                const Vtx mBC = midVtx(b, c);
+                emitTri(mAB, b, mBC);
+                if (distSq(mAB, c) <= distSq(a, mBC)) {
+                    emitTri(a, mAB, c);
+                    emitTri(mAB, mBC, c);
+                } else {
+                    emitTri(a, mAB, mBC);
+                    emitTri(a, mBC, c);
+                }
+            }
+        }
+
+        if (static_cast<int>(nextVerts.size() / 9) > maxTris) break;
+        curVerts.swap(nextVerts);
+        curNorms.swap(nextNorms);
+        curUvs.swap(nextUvs);
+    }
+
+    outVerts = std::move(curVerts);
+    outNorms = std::move(curNorms);
+    outUvs = std::move(curUvs);
+}
 
 }  // namespace ra2fx
