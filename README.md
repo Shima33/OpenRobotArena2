@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="Engine/simtest/data/openra2_logo.png" alt="OpenRobotArena2" width="640">
+</p>
+
 # OpenRobotArena2
 
 An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2: Design & Destroy*, built from scratch on **Jolt Physics** and **raylib**.
@@ -8,7 +12,7 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 
 ---
 
-## Project Status (Milestone 6 Complete — 24 Dec 2026)
+## Project Status (Milestone 6.0.1 Complete — 24 Dec 2026)
 
 | Milestone | Status | Highlights |
 |---|---|---|
@@ -19,7 +23,7 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 | **M4 – Sound & Audio** | Done | `AudioEngine` (raylib/`miniaudio`, 8-bit→16-bit WAV streaming fix, `--headless` bypass) + master-bus compressor/limiter, uniform-gain speed/battery `motorsound` loops, `firesound`, log-scaled `damagesounds` (with prominent chassis `_hit`/`_collision` SFX), fracture & crit SFX, 6-tier Crowd Director (`LoudCheer`-only chant/stomp), Priority Announcer Queue, 3-second pre-match countdown, skippable Arena Introductions, folder-alphabetical Menu Music playlists, KOTH per-10-pt scoring chime, uniform UI pips, `ESC` Pause Menu & Video/Audio Options (`openra2.cfg`, 4 independent 50%-default sliders), and hidden default Windows console (`--console` opt-in) |
 | **M4.5 – Ghidra Pass** | Done | Verified & applied arena hinge axis/sign & torque scaling (`octagon`/`compressor`/`clawtop`), exact Bot Lab weight summing (`EMERGENCY` `795.8 kg`, `SaberTooth` `409.9 kg`, `ORA2_BOTCACHE_V5`), `Arena::vt[6]` / `SetSubMaterial[Sound]` (+ Compressor `Spike1_Zone..4` collisions), FlexTop dashpot (`200 * strength`), Cheatbot2 specs (implemented in M6), and remaining `.bot`/GMF fields |
 | **M5 – Arena Play & Cameras** | Done | Embedded PocketPy `ArenaScriptRuntime` (`stock=12/12`, `dsl=10/10`), all mechanical/fire/electric hazards + `HazardsOn` ON/OFF, all 16 hazard SFX, playable Hammer/Flipper (`|gain| * 40`, `±13 rad/s` `Velocity` mode) & FlexTop (`1.4x` `strength * 280`, `0.38 rad` max tilt) tuning, Better Cameras (`F2`–`F7`, `F10` w/ multi-bot `deathY + 0.5f` & Rumble percentile framing), 512-bot Jolt & `64` debris/bot scaling, Green/Red `512`-cap damage popups, 7-Tier Weight Classes + persistent cache, install-selector count fix, popup upward chassis ballooning, axle retention & damage transfer, and prominent chassis hit audio |
-| **M6 – Bot Lab & Team HQ** | **Done** | Team HQ & 6-slot Robot Inventory, Exhibition `Teams` mode, full 6-tab Robot Workshop (`Overview`, `Chassis & Armor`, `Components`, `Wiring`, `Paint Shop`, `Test Robot`), **100% Stock RA2 v1.4 `.bot` round-trip parity**, Mirror X/Z, 3D Superstructure Transform Gizmos, Rule of 7, Cheatbot2 (`Cannon`/`Flamethrower`/`Hovercraft`/`Magnet` + `"cheatbot2"` easter egg), `"component freedom"` easter egg, and `58/58` passing automated tests |
+| **M6 – Bot Lab & Team HQ** | **Done (6.0.1)** | Team HQ & 6-slot Robot Inventory, Exhibition `Teams` mode, full 6-tab Robot Workshop (`Overview`, `Chassis & Armor`, `Components`, `Wiring`, `Paint Shop`, `Test Robot`), **100% Stock RA2 v1.4 `.bot` round-trip parity**, Mirror X/Z, 3D Superstructure Transform Gizmos, Rule of 7, **800 kg Workshop mass cap**, chassis-only drop shadows, custom `openra2_logo.png` Main Menu logo (`ra2_logo.tga` fallback), Cheatbot2 (`Cannon`/`Flamethrower`/`Hovercraft`/`Magnet` + `"cheatbot2"` easter egg), `"component freedom"` easter egg, and `59/59` passing automated tests |
 | **M7 – Front End** | Planned | Campaign/events/leagues, Team HQ League Standings / Event Schedule / Team History, local 4-player multiplayer & settings polish |
 | **M8 – DSL & Mod-Pack Compatibility** | Planned | Dedicated pass for DSL 2.1: distant component attachment points, `(0, 0)`-placed arena objects, custom DSL components/hazards, and full DSL bot/arena verification |
 | **M9 – Netcode & Replays** | Planned | Authoritative/rollback multiplayer, full match replays & Highlight Reels |
@@ -29,7 +33,7 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 ## Key Features (Today)
 
 - **Robot Workshop (Bot Lab) & Team HQ:** Full 6-tab Workshop (`Overview`, `Chassis & Armor`, `Components`, `Wiring`, `Paint Shop`, `Test Robot`) plus isolated `Teams/` Team HQ with 6-slot Robot Inventory, `Robot Design/` import with thumbnails, and Exhibition `Teams` mode. Exports achieve **100% round-trip `.bot` parity** with Stock *Robot Arena 2 v1.4* (including custom `1°`/`5°` component angles and Paint Shop skins).
-- **Modern Builder QoL & Easter Eggs:** Freeform/Circle/Rectangle chassis builder (up to 15 pts, green preview, direct X/Z coordinate editor, calibrated `tinybot`/`giantbot`/`wedgebot` limits, v1.4 armor `80/100/150/175` + untouched DSA `200` parity), **Mirror X/Z**, **3D Superstructure Transform Gizmos** & numeric X/Y/Z/Angle editor, **Rule of 7**, drag-and-drop 9-cell Wiring with 1-click **Auto-Wire** (`Forward`/`LeftRight` stock naming & `W/S`/`A/D` defaults, physically exact drive/steer polarity, `Switch` for weapon spinners) and live kinematic/audio preview, full-UV & per-panel Paint Shop with resizable Decals, `practice_arena.gmf` Test Robot (5 obstacle packs, Orbit-only cam), **Cheatbot2** (`Cannon`, `Flamethrower`, `Hovercraft`, `Magnet` unlocked via `"cheatbot2"`), and **`"component freedom"`** (bypasses Rule of 7 & collision/height checks).
+- **Modern Builder QoL & Easter Eggs:** Freeform/Circle/Rectangle chassis builder (up to 15 pts, green preview, direct X/Z coordinate editor, calibrated `tinybot`/`giantbot`/`wedgebot` limits, v1.4 armor `80/100/150/175` + untouched DSA `200` parity), **Mirror X/Z**, **3D Superstructure Transform Gizmos** & numeric X/Y/Z/Angle editor, **Rule of 7**, **800 kg Workshop mass cap** (with alert toast on overweight placement or armor swap), chassis-only placement drop shadows, custom Main Menu logo (`ra2_simtest_data/openra2_logo.png` with `ra2_logo.tga` fallback), drag-and-drop 9-cell Wiring with 1-click **Auto-Wire** (`Forward`/`LeftRight` stock naming & `W/S`/`A/D` defaults, physically exact drive/steer polarity, `Switch` for weapon spinners) and live kinematic/audio preview, full-UV & per-panel Paint Shop with resizable Decals, `practice_arena.gmf` Test Robot (5 obstacle packs, Orbit-only cam), **Cheatbot2** (`Cannon`, `Flamethrower`, `Hovercraft`, `Magnet` unlocked via `"cheatbot2"`), and **`"component freedom"`** (bypasses Rule of 7, 800 kg cap & collision/height checks).
 - **No 4-Bot Limit & No Havok Explosions:** Powered by **Jolt Physics** (SSE2 baseline for Windows 7 SP1+ / older CPUs) with deterministic `240 Hz` substeps, Rumble support up to **512 bots** simultaneously, and `64` debris bodies per robot with priority eviction.
 - **Live Arena Hazards & Scripting (PocketPy):** Embedded **PocketPy v2.2.1** (`ra2py`) executes stock (`12/12`) and custom/DSL (`10/10`) `Arenas/*.py` scripts directly — driving spikes, saws, hammers, flippers, compressors, trapdoors, Parking Lot cinderblocks, ClawTop claws, FlexTop spring table, flame jets, multi-bot Electric Arena lightning, and all 16 hazard SFX, with clean `HazardsOn` ON/OFF support.
 - **Better Cameras:** `F2` Orbit (player/winner auto-orbit, all-active-bot `deathY + 0.5f` framing with large-Rumble percentile cap, open-air stepped-surface collision fix), `F3` Static, `F4` Watch, `F5` Driver (mouse-orbit w/ re-press snap-back), `F6` Cinematic (action-driven cuts & roll), `F7` Auto-Rotate, and `F10` unbounded Free Cam (LMB mouselook toggle).
@@ -43,7 +47,7 @@ An open-source, clean-room **C++20** engine reimplementation for *Robot Arena 2:
 
 ## Installation (Prebuilt Release)
 
-1. Download the latest release zip (e.g. `RA2_Simtest_241226.zip`) from **[Releases](https://github.com/Shima33/OpenRobotArena2/releases)**.
+1. Download the latest release zip (e.g. `RA2_Simtest_m6.0.1_241226.zip`) from **[Releases](https://github.com/Shima33/OpenRobotArena2/releases)**.
 2. Create a new subfolder inside your existing *Robot Arena 2* directory (e.g. `Robot Arena 2\RA2_Simtest\`) and extract all files from the zip into it so none of your original game files are overwritten.
    - Or extract anywhere and run with `ra2_simtest.exe --assets "<path-to-RA2-folder>"`.
 3. Launch `ra2_simtest.exe` (or `ra2_jolt_smoke.exe` to run the automated physics/combat/audio smoke suite).

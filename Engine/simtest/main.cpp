@@ -5028,7 +5028,28 @@ int main(int argc, char** argv) {
     Texture2D texRedDot = headless ? Texture2D{} : uiTex(exeDir, assets, "common/reddot.bmp");
     drawSplashFrame(false);
     Texture2D texCement = headless ? Texture2D{} : uiTex(exeDir, assets, "common/cement_background.bmp");
-    Texture2D texLogo = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/ra2_logo.tga");
+    Texture2D texLogo{};
+    bool texLogoIsCustom = false;
+    if (!headless) {
+        for (const char* name : {"openra2_logo.png", "Openra2_logo.png"}) {
+            const fs::path customLogo = fs::path(data) / name;
+            if (fs::exists(customLogo)) {
+                texLogo = loadTex(customLogo.string()).tex;
+                if (texLogo.id) {
+                    texLogoIsCustom = true;
+                    break;
+                }
+            }
+        }
+        if (!texLogo.id) {
+            texLogo = uiTex(exeDir, assets, "mainmenu/ra2_logo.tga");
+        }
+        if (texLogo.id) {
+            GenTextureMipmaps(&texLogo);
+            SetTextureFilter(texLogo, TEXTURE_FILTER_TRILINEAR);
+            SetTextureWrap(texLogo, TEXTURE_WRAP_CLAMP);
+        }
+    }
     Texture2D texMainCard = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_backdrop.tga");
     Texture2D texSide1 = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_backdrop_side1.tga");
     Texture2D texSide2 = headless ? Texture2D{} : uiTex(exeDir, assets, "mainmenu/main_backdrop_side2.tga");
@@ -11120,16 +11141,23 @@ int main(int argc, char** argv) {
 
         if (screen == Scr::Main) {
             const float s = std::min(1.f, std::min((sw - 40.f) / 1160.f, (sh - 120.f) / 520.f));
+            const float gx = (sw - 640.f * s) * 0.5f;
+            const float gy = std::max(72.f, sh * 0.5f - 240.f * s);
             if (texLogo.id) {
-                const float lw = static_cast<float>(texLogo.width) * s, lh = static_cast<float>(texLogo.height) * s;
+                float lw = static_cast<float>(texLogo.width) * s;
+                float lh = static_cast<float>(texLogo.height) * s;
+                float ly = std::max(18.f, sh * 0.07f);
+                if (texLogoIsCustom && texLogo.width > 0 && texLogo.height > 0) {
+                    lw = std::min(static_cast<float>(texLogo.width), 560.f) * s;
+                    lh = lw * (static_cast<float>(texLogo.height) / static_cast<float>(texLogo.width));
+                    ly = std::clamp(gy + 52.f * s - lh, 14.f, std::max(14.f, sh * 0.07f + 24.f));
+                }
                 DrawTexturePro(texLogo, {0, 0, static_cast<float>(texLogo.width), static_cast<float>(texLogo.height)},
-                               {(sw - lw) * 0.5f, std::max(18.f, sh * 0.07f), lw, lh}, {0, 0}, 0.f, WHITE);
+                               {(sw - lw) * 0.5f, ly, lw, lh}, {0, 0}, 0.f, WHITE);
             } else {
                 const char* t = "ROBOT ARENA 2";
                 drawTextOutlined(t, static_cast<int>((sw - MeasureText(t, 44)) * 0.5f), 44, 44, WHITE);
             }
-            const float gx = (sw - 640.f * s) * 0.5f;
-            const float gy = std::max(72.f, sh * 0.5f - 240.f * s);
             auto drawPartTex = [](Texture2D tx, float x, float y, float w, float h) {
                 if (tx.id) DrawTexturePro(tx, {0, 0, static_cast<float>(tx.width), static_cast<float>(tx.height)},
                                           {x, y, w, h}, {0, 0}, 0.f, WHITE);
@@ -12482,7 +12510,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (compMode && ws.placingActive && ws.placeHasCandidate && !ws.compPreviewGpu.empty() && !ws.placeGroup.items.empty()) {
-                        auto drawDropShadowAt = [&](const ra2::Mat4& worldTm) {
+                        auto drawDropShadowAt = [&](const BotComponent& comp, const ra2::Mat4& worldTm) {
+                            if (comp.parent > 0) return;
                             if (!ws.compPreviewModel) return;
                             auto isShadowHelper = [](const std::string& nm) {
                                 std::string low = nm;
@@ -12510,6 +12539,7 @@ int main(int argc, char** argv) {
                             gatherPts(true);
                             if (projPts.size() < 3) gatherPts(false);
                             if (projPts.size() < 3) return;
+                            if (!ra2::placer::shouldDrawPlacementDropShadow(ws.loadedBot, comp, minY)) return;
                             std::sort(projPts.begin(), projPts.end(), [](Vector2 a, Vector2 b) {
                                 return (a.x < b.x) || (a.x == b.x && a.y < b.y);
                             });
@@ -12576,8 +12606,9 @@ int main(int argc, char** argv) {
                         };
 
                         for (const auto& item : ws.placeGroup.items) {
-                            drawDropShadowAt(item.world);
-                            if (item.comp.parent <= 0 && item.comp.height > 0.005f) {
+                            drawDropShadowAt(item.comp, item.world);
+                            if (ra2::placer::shouldDrawPlacementDropShadow(ws.loadedBot, item.comp, 0.f) &&
+                                item.comp.height > 0.005f) {
                                 const float gx = item.comp.pos.x;
                                 const float gz = -item.comp.pos.z;
                                 const Color gLine{115, 235, 210, 215};
@@ -14665,7 +14696,7 @@ int main(int argc, char** argv) {
                         uiCheckbox({cpX, sbY + 40.f, 185.f, 20.f}, "Component Freedom",
                                    ws.componentFreedom, texChkOn, texChkOff, 13);
                         if (ws.componentFreedom) {
-                            DrawText("No collisions / Rule of 7 off",
+                            DrawText("No collisions / Rule of 7 / 800kg cap off",
                                      static_cast<int>(cpX + 194.f), static_cast<int>(sbY + 43.f), 12, GOLD);
                         }
                     }
@@ -15758,11 +15789,18 @@ int main(int argc, char** argv) {
                                      static_cast<int>(card.x + 170.f), static_cast<int>(card.y + 12.f), 13, SKYBLUE);
                             DrawText(ac.desc, static_cast<int>(card.x + 70.f), static_cast<int>(card.y + 38.f), 13, LIGHTGRAY);
                             if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                const float newWeight = ws.nonChassisMassKg + ac.weight * ws.chassisSurfaceArea;
+                                if (!ws.componentFreedom &&
+                                    newWeight > ra2::placer::kMaxRobotMassKg + 1e-3f &&
+                                    newWeight > ws.weightKg + 1e-3f) {
+                                    playUiClick();
+                                    showCompAlert(ra2::placer::kOverweightAlertMsg);
+                                } else {
                                 playUiClick();
                                 ws.armorId = ac.id;
                                 ws.armorWeight = ac.weight;
                                 ws.armorStrength = ac.strength;
-                                ws.weightKg = ws.nonChassisMassKg + ws.armorWeight * ws.chassisSurfaceArea;
+                                ws.weightKg = newWeight;
                                 ws.stockClass = (ws.weightKg < 249.f) ? 0 : (ws.weightKg < 399.f) ? 1 : 2;
                                 if (!ws.loadedBot.components.empty() && ws.loadedBot.components[0].type == "Chassis") {
                                     ws.loadedBot.components[0].armorId = ac.id;
@@ -15799,6 +15837,7 @@ int main(int argc, char** argv) {
                                 }
                                 ws.dirty = true;
                                 ws.armorDirty = true;
+                                }
                             }
                             ay += 76.f;
                         }
@@ -15813,6 +15852,25 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            }
+
+            if (ws.compAlertT > 0.f && !ws.compAlertMsg.empty() &&
+                (ws.tab == WorkshopState::Tab::Components || ws.tab == WorkshopState::Tab::Chassis)) {
+                const float fadeA = std::clamp(ws.compAlertT / 0.5f, 0.f, 1.f);
+                const unsigned char alpha = static_cast<unsigned char>(std::lround(235.f * fadeA));
+                const unsigned char txtA = static_cast<unsigned char>(std::lround(255.f * fadeA));
+                const int mtw = MeasureText(ws.compAlertMsg.c_str(), 15);
+                const float pw = std::max(280.f, static_cast<float>(mtw + 54));
+                const float ph = 36.f;
+                const Rectangle toast{(sw - pw) * 0.5f, sh - 108.f, pw, ph};
+                DrawRectangleRec(toast, Color{24, 22, 20, alpha});
+                DrawRectangleLinesEx(toast, 1.5f, Color{245, 205, 80, alpha});
+                if (texAlertIcon.id) {
+                    DrawTexture(texAlertIcon, static_cast<int>(toast.x + 12.f), static_cast<int>(toast.y + 8.f), Color{255, 255, 255, txtA});
+                } else {
+                    DrawText("(!)", static_cast<int>(toast.x + 12.f), static_cast<int>(toast.y + 10.f), 15, Color{255, 215, 70, txtA});
+                }
+                DrawText(ws.compAlertMsg.c_str(), static_cast<int>(toast.x + 38.f), static_cast<int>(toast.y + 10.f), 15, Color{255, 232, 120, txtA});
             }
 
             const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Main Menu", true, "Help", false);

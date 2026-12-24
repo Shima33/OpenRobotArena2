@@ -56,6 +56,8 @@ inline constexpr float kMinBurstStartDeg = 0.f;
 inline constexpr float kMaxBurstStartDeg = 360.f;
 inline constexpr float kMaxBurstArcDeg   = 135.f;
 inline constexpr int   kMaxChainDepth    = 7;
+inline constexpr float kMaxRobotMassKg   = 800.f;
+inline constexpr const char* kOverweightAlertMsg = "Total mass of robot cannot exceed 800kgs";
 
 int componentChainDepth(const Bot& bot, int compIdx);
 
@@ -185,5 +187,11 @@ bool tryTransformComponentSubtree(Bot& bot,
                                   bool componentFreedom = false);
 
 float computeGmfComponentMassKg(const GmfModel& model, const ComponentStats* stats);
+float computeBotTotalMassKg(const Bot& bot,
+                            const AssembledBot& assembled,
+                            const ComponentCatalog& catalog);
+bool shouldDrawPlacementDropShadow(const Bot& bot,
+                                   const BotComponent& candidate,
+                                   float minWorldY = 0.f);
 
 }  // namespace ra2::placer

@@ -2302,3 +2302,93 @@ RA2_TEST(workshop, auto_wire, StockAssets) {
     RA2_CHECK_EQ(getLinkAction(combo, mgIdx, 2, 1, 1), std::string("Repel"));
     ctx.setNote(fmtNote("ctrls=%zu comboCtrls=%zu", bot.controls.size(), combo.controls.size()));
 }
+
+RA2_TEST(workshop, mass_cap_800kg_and_drop_shadow, StockAssets) {
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    // 1. Build a square Steel chassis in temp dir with known surface area.
+    ScopedTempDir tmp("mass_cap");
+    const auto botPath = tmp / "heavy.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "HeavyBot"));
+    const std::vector<ra2::BotPoint2> sq = {{100, 100}, {900, 100}, {900, 900}, {100, 900}};
+    const ra2::BotArmorSpec steel{2, 20.f, 175.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), sq, sq, 1.0f, steel, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    RA2_REQUIRE_EQ(bot.components.size(), size_t{1});
+
+    // Pick the heaviest stock chassis-mountable component so we can approach 800 kg cleanly.
+    std::string heavyFile;
+    std::string heavyType = "Component";
+    ra2::GmfModel heavyMdl;
+    int heavyMount = 1;
+    float heavyMass = 0.f;
+    for (int catId = 1; catId <= 6; ++catId) {
+        for (const auto& item : cat.catalogItemsForCategory(catId, false)) {
+            const std::string rel = cat.modelFor(item.canonicalFile);
+            if (rel.empty()) continue;
+            ra2::GmfModel m = ra2::loadGmfFile(compDir + "/" + rel);
+            int baseId = -1;
+            for (const auto& ap : listAttachPoints(m)) {
+                if (canAttachToChassis(ap.flags)) { baseId = ap.id; break; }
+            }
+            if (baseId < 0) continue;
+            const float mm = computeGmfComponentMassKg(m, item.stats);
+            if (mm > heavyMass && item.stats && item.stats->base != "ControlBoard") {
+                heavyMass = mm;
+                heavyFile = item.canonicalFile;
+                heavyType = item.stats->base.empty() ? std::string("Component") : item.stats->base;
+                heavyMdl = std::move(m);
+                heavyMount = baseId;
+            }
+        }
+    }
+    RA2_REQUIRE_MSG(heavyMass > 10.f, "Expected heavy stock component > 10 kg");
+
+    // 2. Artificially set chassis surface area so base mass sits just under 800 kg (800 - 1.5 * heavyMass).
+    const float targetBaseMass = kMaxRobotMassKg - 1.5f * heavyMass;
+    bot.components[0].armorWeight = 20.f;
+    bot.components[0].surfaceArea = targetBaseMass / 20.f;
+    ra2::AssembledBot asm0 = ra2::assembleBot(bot, cat, compDir);
+    RA2_CHECK_NEAR(computeBotTotalMassKg(bot, asm0, cat), targetBaseMass, 0.1f);
+
+    // First copy fits under 800 kg (valid under normal rules).
+    const auto c1 = makeChassisPlacement(heavyType, heavyFile, heavyMount, {0.4f, 0.f, 0.f}, 0.f, 0.f);
+    RA2_CHECK_MSG(computeBotTotalMassKg(bot, asm0, cat) + heavyMass < kMaxRobotMassKg, "Expected 1 copy to fit under 800kg");
+
+    // Mirror X (2 copies) exceeds 800 kg -> rejected with exact alert unless componentFreedom = true.
+    const auto mirNormal = buildAndValidateMirroredPlacement(bot, asm0, c1, heavyMdl, cat, true, false, 10.f, false);
+    RA2_CHECK(!mirNormal.allValid);
+    RA2_CHECK_EQ(mirNormal.alert, std::string(kOverweightAlertMsg));
+    const auto mirFree = buildAndValidateMirroredPlacement(bot, asm0, c1, heavyMdl, cat, true, false, 10.f, true);
+    RA2_CHECK_MSG(mirFree.allValid, "Expected mirrored overweight placement to pass under componentFreedom: " << mirFree.alert);
+
+    // Add 1 copy (now total is 800 - 0.5 * heavyMass). A second copy pushes over 800 kg!
+    bot.components.push_back(c1);
+    ra2::AssembledBot asm1 = ra2::assembleBot(bot, cat, compDir);
+    const auto c2 = makeChassisPlacement(heavyType, heavyFile, heavyMount, {-0.4f, 0.f, 0.f}, 0.f, 0.f);
+    const auto v2Normal = validateComponentPlacement(bot, asm1, c2, heavyMdl, cat, false);
+    RA2_CHECK(!v2Normal.valid);
+    RA2_CHECK_EQ(v2Normal.alert, std::string(kOverweightAlertMsg));
+    const auto v2Free = validateComponentPlacement(bot, asm1, c2, heavyMdl, cat, true);
+    RA2_CHECK_MSG(v2Free.valid, "Expected overweight placement to pass under componentFreedom: " << v2Free.alert);
+
+    // 3. Drop shadow gating: only baseplate-mounted components inside chassis & above floor.
+    const auto insideBase = makeChassisPlacement(heavyType, heavyFile, heavyMount, {0.f, 0.f, 0.f}, 0.05f, 0.f);
+    const auto outsideBase = makeChassisPlacement(heavyType, heavyFile, heavyMount, {2.5f, 0.f, 2.5f}, 0.05f, 0.f);
+    const auto belowFloorBase = makeChassisPlacement(heavyType, heavyFile, heavyMount, {0.f, 0.f, 0.f}, -0.25f, 0.f);
+    const auto externalAttached = makeAttachedPlacement(heavyType, heavyFile, 1, 1, heavyMount, 0.f);
+    RA2_CHECK(shouldDrawPlacementDropShadow(bot, insideBase, 0.0f));
+    RA2_CHECK(shouldDrawPlacementDropShadow(bot, insideBase, 0.2f));
+    RA2_CHECK(!shouldDrawPlacementDropShadow(bot, insideBase, -0.15f));
+    RA2_CHECK(!shouldDrawPlacementDropShadow(bot, outsideBase, 0.0f));
+    RA2_CHECK(!shouldDrawPlacementDropShadow(bot, belowFloorBase, -0.25f));
+    RA2_CHECK(!shouldDrawPlacementDropShadow(bot, externalAttached, 0.3f));
+    RA2_CHECK(!shouldDrawPlacementDropShadow(bot, externalAttached, -0.4f));
+
+    ctx.setNote(fmtNote("heavy=%s mass=%.1fkg", heavyFile.c_str(), heavyMass));
+}

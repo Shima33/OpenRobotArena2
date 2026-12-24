@@ -590,11 +590,17 @@ PlacementValidation validateComponentPlacement(const Bot& bot,
         return {true, {}};
     }
 
+    const ComponentStats* candStats = catalog.statsFor(candidate.file);
+    const float curMass = computeBotTotalMassKg(bot, assembled, catalog);
+    const float candMass = computeGmfComponentMassKg(candModel, candStats);
+    if (curMass + candMass > kMaxRobotMassKg + 1e-3f) {
+        return {false, kOverweightAlertMsg};
+    }
+
     if (componentChainDepth(bot, candidate.parent) + 1 > kMaxChainDepth) {
         return {false, "Cannot attach more than 7 components in a single chain."};
     }
 
-    const ComponentStats* candStats = catalog.statsFor(candidate.file);
     const bool candIsSmartZone = isSmartZoneComponent(candidate, catalog);
     const Mat4 candWorld = computeCandidateWorld(bot, assembled, candidate, candModel, catalog);
     const std::vector<Obb> candObbs = extractComponentObbs(candModel, candWorld, nullptr, candStats);
@@ -1268,6 +1274,18 @@ MirroredPlacementGroup buildAndValidateMirroredPlacement(
         }
     }
 
+    // Combined mass of mirrored placements cannot exceed 800 kg unless Component Freedom is active.
+    if (!componentFreedom && group.items.size() > 1) {
+        const float curMass = computeBotTotalMassKg(bot, assembled, catalog);
+        const float addMass = computeGmfComponentMassKg(candModel, candStats) *
+                              static_cast<float>(group.items.size());
+        if (curMass + addMass > kMaxRobotMassKg + 1e-3f) {
+            for (auto& it : group.items) {
+                it.validation = {false, kOverweightAlertMsg};
+            }
+        }
+    }
+
     // Pairwise self-mirror collision check (prevents placing a component inside its mirrored copy).
     if (!componentFreedom && !candIsSmartZone && group.items.size() > 1) {
         std::vector<std::vector<Obb>> allObbs;
@@ -1307,13 +1325,57 @@ MirroredPlacementGroup buildAndValidateMirroredPlacement(
 float computeGmfComponentMassKg(const GmfModel& model, const ComponentStats* stats) {
     float total = 0.f;
     for (const GmfBodyTm& bt : model.allBodies) {
-        if (bt.noCollision) continue;
+        // Ghidra-verified: stock Component::GetWeight (FUN_004a6df0) sums every GMF rigid body
+        // sub-shape, including axles, wheel traction bodies, and SmartZones.
         if (bt.mass > 0.f && std::isfinite(bt.mass)) total += bt.mass;
+    }
+    if (total <= 0.f) {
+        for (const GmfBody& b : model.bodies) {
+            if (b.mass > 0.f && std::isfinite(b.mass)) total += b.mass;
+        }
     }
     if (total <= 0.f && stats && stats->massOverride > 0.f && std::isfinite(stats->massOverride)) {
         total = stats->massOverride;
     }
     return total;
+}
+
+float computeBotTotalMassKg(const Bot& bot,
+                            const AssembledBot& assembled,
+                            const ComponentCatalog& catalog) {
+    float total = 0.f;
+    for (const BotComponent& bc : bot.components) {
+        if (bc.type == "Chassis") {
+            total += (bc.armorWeight > 0.f && bc.surfaceArea > 0.f)
+                ? (bc.armorWeight * bc.surfaceArea)
+                : 30.f;
+        }
+    }
+    for (const PlacedPart& pp : assembled.parts) {
+        if (pp.componentIndex < 1 || !pp.model) continue;
+        if (pp.componentIndex >= static_cast<int>(bot.components.size())) continue;
+        const ComponentStats* st = catalog.statsFor(bot.components[static_cast<size_t>(pp.componentIndex)].file);
+        total += computeGmfComponentMassKg(*pp.model, st);
+    }
+    return total;
+}
+
+bool shouldDrawPlacementDropShadow(const Bot& bot,
+                                   const BotComponent& candidate,
+                                   float minWorldY) {
+    if (candidate.parent > 0) return false;
+    if (candidate.height < -0.005f || minWorldY < -0.02f) return false;
+    const BotComponent* chassisComp = nullptr;
+    for (const BotComponent& bc : bot.components) {
+        if (bc.type == "Chassis") { chassisComp = &bc; break; }
+    }
+    if (!chassisComp || chassisComp->bottomPlate.size() < 3) return false;
+    std::vector<Vec3> botW;
+    botW.reserve(chassisComp->bottomPlate.size());
+    for (const BotPoint2& bp : chassisComp->bottomPlate) {
+        botW.push_back(ra2::chassis::bpToWorld(bp, 0.f));
+    }
+    return pointInPolygonXZ(candidate.pos.x, candidate.pos.z, botW);
 }
 
 }  // namespace ra2::placer
