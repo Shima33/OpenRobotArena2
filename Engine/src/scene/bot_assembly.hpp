@@ -14,6 +14,11 @@ namespace ra2 {
 
 enum class MaterialKind : std::uint8_t { Metal = 0, Rubber = 1, Arenium = 2 };
 
+struct StyleOption {
+    std::string label;
+    std::string canonicalFile;
+};
+
 struct ComponentStats {
     std::string base;
     float speed = 0, gain = 0;                       // `power = speed gain`
@@ -38,12 +43,24 @@ struct ComponentStats {
     float hitpoints = 400.f;          // Component::+0x98 (default from category, overridden by `hitpoints =`)
     float fracture = 20.f;            // Component::+0xb4 (default from category, overridden by `fracture =`)
     bool damageable = true;           // Component::damageable (default true; false for controlboard.txt etc.)
-    bool hidden = false;              // Component .txt `hidden = true` (internal parts hidden during combat)
+    bool hidden = false;              // Component .txt `hidden = true/1/2` (internal/hidden parts)
     std::string decalFile;            // Weapon .txt `decal = file.tga x y z sx sy type`
     float decalSx = 0.f, decalSy = 0.f;
     std::string motorSound;                // Component .txt `motorsound = sounds\motorloop.wav`
     std::string fireSound;                 // Component .txt `firesound = sounds\burst_trigger.wav`
     std::vector<std::string> damageSounds; // Component .txt `damagesounds = a.wav,b.wav`
+
+    // Workshop UI & placement metadata
+    std::string displayName;               // `name =`
+    std::string description;               // `description =`
+    std::string previewImage;              // `dir/preview` forward-slashed relative to Components/
+    std::string attachSound;               // `attachsound =`
+    std::string canonicalFile;             // original-case `Components\...` path for retail .bot export
+    float sortOrder = 0.f;                 // `sort =`
+    int hiddenLevel = 0;                   // 0 = visible, 1/2 = hidden (hidden = true/1/2)
+    bool isStyleVariant = false;           // true if under `\styles\`
+    std::vector<std::string> passthruMeshes; // lowercase mesh names from `passthru =`
+    std::vector<StyleOption> styleOptions; // populated from `styles =`
 
     bool hasPrismatic() const { return !prismaticBody.empty() && std::fabs(prismaticHi - prismaticLo) > 1e-4f; }
 };
@@ -65,10 +82,20 @@ public:
     // Ingest an in-memory .txt definition (for tests or programmatic overrides) and rebuild resolved stats.
     void loadTxtMemory(const std::string& relPath, std::string_view text);
     const ComponentStats* statsFor(const std::string& componentFile) const;
+    struct CatalogItem {
+        std::string key;
+        std::string canonicalFile;
+        const ComponentStats* stats = nullptr;
+    };
+    // Visible top-level catalog items for Workshop category 1..6, sorted by (sortOrder, name, key).
+    std::vector<CatalogItem> catalogItemsForCategory(int category, bool includeCheatbot2 = false) const;
+    // Returns preserved original-case `Components\...` path (or normalized input if unknown).
+    std::string canonicalFileFor(const std::string& componentFile) const;
 private:
     struct RawTxt {
         std::map<std::string, std::string> kv;
         std::string stem;
+        std::string origPath;
     };
     void ingestTxt(const std::string& relPath, std::string_view text);
     void rebuildFromRawTxts();

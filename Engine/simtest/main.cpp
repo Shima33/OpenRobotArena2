@@ -16,6 +16,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -27,6 +28,7 @@
 #include <thread>
 #include <tuple>
 #include <typeinfo>
+#include <unordered_set>
 #include <vector>
 
 #include "raylib.h"
@@ -38,10 +40,15 @@
 #include "audio/announcer.hpp"
 #include "game/ai_data.hpp"
 #include "game/arena_script.hpp"
+#include "game/chassis_builder.hpp"
 #include "game/combat.hpp"
+#include "game/component_placer.hpp"
+#include "game/paint_shop.hpp"
 #include "game/camera_director.hpp"
 #include "game/ra2_config.hpp"
+#include "game/team_hq.hpp"
 #include "game/weight_class.hpp"
+#include "game/wiring_editor.hpp"
 #include "scene/bot_assembly.hpp"
 #include "sim/physics_world.hpp"
 #include "sim/arena_hulls.hpp"
@@ -111,6 +118,7 @@ struct GpuPart {
     bool ownsTex = false;
     bool isChassis = false;
     bool isInternalHidden = false;
+    bool isCannonBall = false;
     bool translucent = false;
     bool alphaCutout = false;
     bool useEnvMap = false;
@@ -171,30 +179,43 @@ constexpr float kRolledWheelFriction = 0.05f;
 constexpr float kMotorPowerFrac = 0.44f;  // fraction of gain*torqueScale that a non-wheel motor gets (tuning)
 
 // DirectInput scancode (as stored in .bot control bindings) -> raylib key.
+static const std::pair<int, int> kDiKeyTable[] = {
+    {2, KEY_ONE}, {3, KEY_TWO}, {4, KEY_THREE}, {5, KEY_FOUR}, {6, KEY_FIVE}, {7, KEY_SIX}, {8, KEY_SEVEN},
+    {9, KEY_EIGHT}, {10, KEY_NINE}, {11, KEY_ZERO},
+    {12, KEY_MINUS}, {13, KEY_EQUAL}, {14, KEY_BACKSPACE}, {15, KEY_TAB},
+    {16, KEY_Q}, {17, KEY_W}, {18, KEY_E}, {19, KEY_R}, {20, KEY_T}, {21, KEY_Y}, {22, KEY_U}, {23, KEY_I},
+    {24, KEY_O}, {25, KEY_P}, {26, KEY_LEFT_BRACKET}, {27, KEY_RIGHT_BRACKET}, {28, KEY_ENTER}, {29, KEY_LEFT_CONTROL},
+    {30, KEY_A}, {31, KEY_S}, {32, KEY_D}, {33, KEY_F}, {34, KEY_G}, {35, KEY_H}, {36, KEY_J}, {37, KEY_K}, {38, KEY_L},
+    {39, KEY_SEMICOLON}, {40, KEY_APOSTROPHE}, {42, KEY_LEFT_SHIFT}, {43, KEY_BACKSLASH},
+    {44, KEY_Z}, {45, KEY_X}, {46, KEY_C}, {47, KEY_V}, {48, KEY_B}, {49, KEY_N}, {50, KEY_M},
+    {51, KEY_COMMA}, {52, KEY_PERIOD}, {53, KEY_SLASH}, {54, KEY_RIGHT_SHIFT}, {55, KEY_KP_MULTIPLY}, {56, KEY_LEFT_ALT},
+    {57, KEY_SPACE},
+    {71, KEY_KP_7}, {72, KEY_KP_8}, {73, KEY_KP_9}, {74, KEY_KP_SUBTRACT},
+    {75, KEY_KP_4}, {76, KEY_KP_5}, {77, KEY_KP_6}, {78, KEY_KP_ADD},
+    {79, KEY_KP_1}, {80, KEY_KP_2}, {81, KEY_KP_3}, {82, KEY_KP_0}, {83, KEY_KP_DECIMAL},
+    {156, KEY_KP_ENTER}, {157, KEY_RIGHT_CONTROL}, {181, KEY_KP_DIVIDE}, {184, KEY_RIGHT_ALT},
+    {199, KEY_HOME}, {200, KEY_UP}, {201, KEY_PAGE_UP}, {203, KEY_LEFT}, {205, KEY_RIGHT},
+    {207, KEY_END}, {208, KEY_DOWN}, {209, KEY_PAGE_DOWN}, {210, KEY_INSERT}, {211, KEY_DELETE}
+};
+
 static int diToRaylib(int sc) {
-    static const std::map<int, int> kMap = {
-        {2, KEY_ONE}, {3, KEY_TWO}, {4, KEY_THREE}, {5, KEY_FOUR}, {6, KEY_FIVE}, {7, KEY_SIX}, {8, KEY_SEVEN},
-        {9, KEY_EIGHT}, {10, KEY_NINE}, {11, KEY_ZERO},
-        {12, KEY_MINUS}, {13, KEY_EQUAL}, {14, KEY_BACKSPACE}, {15, KEY_TAB},
-        {16, KEY_Q}, {17, KEY_W}, {18, KEY_E}, {19, KEY_R}, {20, KEY_T}, {21, KEY_Y}, {22, KEY_U}, {23, KEY_I},
-        {24, KEY_O}, {25, KEY_P}, {26, KEY_LEFT_BRACKET}, {27, KEY_RIGHT_BRACKET}, {28, KEY_ENTER}, {29, KEY_LEFT_CONTROL},
-        {30, KEY_A}, {31, KEY_S}, {32, KEY_D}, {33, KEY_F}, {34, KEY_G}, {35, KEY_H}, {36, KEY_J}, {37, KEY_K}, {38, KEY_L},
-        {39, KEY_SEMICOLON}, {40, KEY_APOSTROPHE}, {42, KEY_LEFT_SHIFT}, {43, KEY_BACKSLASH},
-        {44, KEY_Z}, {45, KEY_X}, {46, KEY_C}, {47, KEY_V}, {48, KEY_B}, {49, KEY_N}, {50, KEY_M},
-        {51, KEY_COMMA}, {52, KEY_PERIOD}, {53, KEY_SLASH}, {54, KEY_RIGHT_SHIFT}, {55, KEY_KP_MULTIPLY}, {56, KEY_LEFT_ALT},
-        {57, KEY_SPACE},
-        {71, KEY_KP_7}, {72, KEY_KP_8}, {73, KEY_KP_9}, {74, KEY_KP_SUBTRACT},
-        {75, KEY_KP_4}, {76, KEY_KP_5}, {77, KEY_KP_6}, {78, KEY_KP_ADD},
-        {79, KEY_KP_1}, {80, KEY_KP_2}, {81, KEY_KP_3}, {82, KEY_KP_0}, {83, KEY_KP_DECIMAL},
-        {156, KEY_KP_ENTER}, {157, KEY_RIGHT_CONTROL}, {181, KEY_KP_DIVIDE}, {184, KEY_RIGHT_ALT},
-        {199, KEY_HOME}, {200, KEY_UP}, {201, KEY_PAGE_UP}, {203, KEY_LEFT}, {205, KEY_RIGHT},
-        {207, KEY_END}, {208, KEY_DOWN}, {209, KEY_PAGE_DOWN}, {210, KEY_INSERT}, {211, KEY_DELETE}};
-    auto it = kMap.find(sc);
-    return it == kMap.end() ? KEY_NULL : it->second;
+    for (const auto& kv : kDiKeyTable) {
+        if (kv.first == sc) return kv.second;
+    }
+    return KEY_NULL;
+}
+
+static int capturePressedDiKey() {
+    for (const auto& kv : kDiKeyTable) {
+        if (kv.first == 211 || kv.first == 14) continue;  // Backspace/Delete clear key binding during capture
+        if (IsKeyPressed(kv.second)) return kv.first;
+    }
+    return -1;
 }
 
 static const char* diKeyName(int sc) {
     switch (sc) {
+        case 0: return "";
         case 2: return "1"; case 3: return "2"; case 4: return "3"; case 5: return "4"; case 6: return "5";
         case 7: return "6"; case 8: return "7"; case 9: return "8"; case 10: return "9"; case 11: return "0";
         case 12: return "-"; case 13: return "="; case 14: return "BKSP"; case 15: return "TAB";
@@ -206,13 +227,13 @@ static const char* diKeyName(int sc) {
         case 40: return "'"; case 42: return "LSHFT"; case 43: return "\\";
         case 44: return "Z"; case 45: return "X"; case 46: return "C"; case 47: return "V"; case 48: return "B";
         case 49: return "N"; case 50: return "M"; case 51: return ","; case 52: return "."; case 53: return "/";
-        case 54: return "RSHFT"; case 55: return "NUM*"; case 56: return "LALT"; case 57: return "SPACE";
+        case 54: return "RSHFT"; case 55: return "NUM*"; case 56: return "LALT"; case 57: return "Space";
         case 71: return "NUM7"; case 72: return "NUM8"; case 73: return "NUM9"; case 74: return "NUM-";
         case 75: return "NUM4"; case 76: return "NUM5"; case 77: return "NUM6"; case 78: return "NUM+";
         case 79: return "NUM1"; case 80: return "NUM2"; case 81: return "NUM3"; case 82: return "NUM0";
         case 83: return "NUM."; case 156: return "NUMENT"; case 157: return "RCTRL"; case 181: return "NUM/";
-        case 184: return "RALT"; case 199: return "HOME"; case 200: return "UP"; case 201: return "PGUP";
-        case 203: return "LEFT"; case 205: return "RIGHT"; case 207: return "END"; case 208: return "DOWN";
+        case 184: return "RALT"; case 199: return "HOME"; case 200: return "UpArrow"; case 201: return "PGUP";
+        case 203: return "LeftArrow"; case 205: return "RightArrow"; case 207: return "END"; case 208: return "DownArrow";
         case 209: return "PGDN"; case 210: return "INS"; case 211: return "DEL";
         default: return "?";
     }
@@ -467,21 +488,21 @@ static std::string readBotName(const fs::path& p) {
     return b == std::string::npos ? std::string() : v.substr(b);
 }
 
-static std::vector<BotEntry> scanAiBots(const std::string& assets, const char* sub = "AI",
+static std::vector<BotEntry> scanBotDir(const fs::path& aiDir, const std::string& assets,
                                         const ComponentCatalog* catalog = nullptr,
                                         std::unordered_map<std::string, BotMetaCacheEntry>* metaCache = nullptr,
-                                        bool* cacheDirty = nullptr) {
+                                        bool* cacheDirty = nullptr,
+                                        bool recursive = true) {
     std::vector<BotEntry> out;
     std::map<std::string, float> gmfMassCache;
     std::error_code ec;
-    fs::path aiDir = fs::path(assets) / sub;
-    if (!fs::exists(aiDir, ec)) return out;
-    for (const auto& entry : fs::recursive_directory_iterator(aiDir, ec)) {
+    if (aiDir.empty() || !fs::exists(aiDir, ec)) return out;
+    auto processEntry = [&](const fs::directory_entry& entry) {
         try {
-            if (!entry.is_regular_file(ec) || ec) continue;
+            if (!entry.is_regular_file(ec) || ec) return;
             std::string ext = entry.path().extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-            if (ext != ".bot") continue;
+            if (ext != ".bot") return;
             const std::string fullPath = entry.path().string();
             std::string rel = fs::relative(entry.path(), aiDir, ec).generic_string();
             const std::uint64_t fsize = static_cast<std::uint64_t>(entry.file_size(ec));
@@ -523,15 +544,27 @@ static std::vector<BotEntry> scanAiBots(const std::string& assets, const char* s
             AiData::parseBotPath(e.path, e.team, e.bot);
             out.push_back(std::move(e));
         } catch (const std::exception&) {
-            continue;
+            return;
         } catch (...) {
-            continue;
+            return;
         }
+    };
+    if (recursive) {
+        for (const auto& entry : fs::recursive_directory_iterator(aiDir, ec)) processEntry(entry);
+    } else {
+        for (const auto& entry : fs::directory_iterator(aiDir, ec)) processEntry(entry);
     }
     std::sort(out.begin(), out.end(), [](const BotEntry& a, const BotEntry& b) {
         return std::tie(a.team, a.bot, a.label) < std::tie(b.team, b.bot, b.label);
     });
     return out;
+}
+
+static std::vector<BotEntry> scanAiBots(const std::string& assets, const char* sub = "AI",
+                                        const ComponentCatalog* catalog = nullptr,
+                                        std::unordered_map<std::string, BotMetaCacheEntry>* metaCache = nullptr,
+                                        bool* cacheDirty = nullptr) {
+    return scanBotDir(fs::path(assets) / sub, assets, catalog, metaCache, cacheDirty, true);
 }
 
 static std::vector<BotEntry> scanArenas(const std::string& arenaPath, const std::string& assets) {
@@ -1134,6 +1167,7 @@ struct ArenaScene {
         ra2::sim::V3 worldPivot{};
         float dashpotStiffness = 0.f;
         float dashpotDampingRatio = 0.45f;
+        std::string obstacleSoundPath;
         std::vector<ra2::sim::PhysicsWorld::HullPart> hulls;
     };
     struct ArenaStaticSubBodyDef {
@@ -1879,6 +1913,129 @@ static bool loadArenaScene(const std::string& arenaPath, const std::string& asse
     return true;
 }
 
+static bool appendArenaObstacleGmf(const std::string& obstaclePath, const std::string& soundPath,
+                                   const std::string& assets, Shader shader, ArenaScene& out) {
+    if (obstaclePath.empty()) return true;
+    GmfModel model;
+    try {
+        model = loadGmfFile(obstaclePath);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "failed to load arena obstacle %s: %s\n", obstaclePath.c_str(), e.what());
+        return false;
+    }
+    auto lowArenaStr = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    std::set<std::string> obstacleBodyNamesLower;
+    const size_t dynBase = out.dynBodies.size();
+    const size_t gpuBase = out.gpu.size();
+
+    for (const GmfBodyTm& b : model.allBodies) {
+        if (b.isInfinitePlane) continue;
+        const GmfObject* colObj = nullptr;
+        if (!b.geoproxy.empty()) {
+            for (const GmfObject& o : model.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieqName(o.name, b.geoproxy)) {
+                    colObj = &o;
+                    break;
+                }
+            }
+        }
+        if (!colObj) {
+            for (const GmfObject& o : model.objects) {
+                if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieqName(o.name, b.name)) {
+                    colObj = &o;
+                    break;
+                }
+            }
+        }
+        if (b.mass > 0.f || b.inactive) {
+            ArenaScene::ArenaDynBodyDef def;
+            def.name = b.name;
+            def.dispproxy = b.dispproxy;
+            def.gmfTm = b.tm;
+            def.origin0 = {b.tm.m[3][0], b.tm.m[3][1], -b.tm.m[3][2]};
+            def.mass = b.mass > 0.f ? b.mass : 50.f;
+            def.friction = b.friction > 0.f ? b.friction : 0.4f;
+            def.restitution = std::clamp(b.elasticity, 0.f, 0.9f);
+            def.noCollision = b.noCollision;
+            def.inactive = b.inactive;
+            def.allowSleeping = b.inactive;
+            def.obstacleSoundPath = soundPath;
+            if (colObj) {
+                const bool hollowShell = (b.shapeType == 5);
+                def.hulls = ra2::sim::buildDynamicArenaHulls(*colObj, b.tm, def.origin0, def.friction, hollowShell);
+            }
+            if (!def.hulls.empty()) {
+                obstacleBodyNamesLower.insert(lowArenaStr(b.name));
+                out.dynBodies.push_back(std::move(def));
+            }
+        } else if (!b.noCollision && colObj) {
+            ArenaScene::ArenaStaticSubBodyDef sb;
+            sb.name = b.name;
+            appendArenaColMesh(*colObj, b.tm, &out.startPoints, sb.verts, sb.idx, nullptr, nullptr, false);
+            if (!sb.idx.empty()) {
+                obstacleBodyNamesLower.insert(lowArenaStr(b.name));
+                out.staticSubBodies.push_back(std::move(sb));
+            }
+        }
+    }
+
+    const std::string modelDir = fs::path(obstaclePath).parent_path().string();
+    uploadGmfModel(model, modelDir, assets, shader, Mat4{}, out.gpu, nullptr, nullptr, &out.colVerts, &out.colIdx,
+                   nullptr, false, &out.camTris, &out.camMeshes, {}, &out.startPoints, {}, {},
+                   &out.staticOnlyColVerts, &out.staticOnlyColIdx, &obstacleBodyNamesLower);
+    out.finiteColVertCount = out.colVerts.size();
+
+    if (out.dynBodies.size() > dynBase) {
+        auto isUnderObject = [&](const std::string& objName, const std::string& targetName) -> bool {
+            if (ieqName(objName, targetName)) return true;
+            const GmfObject* cur = nullptr;
+            for (const GmfObject& o : model.objects) {
+                if (ieqName(o.name, objName)) { cur = &o; break; }
+            }
+            for (int depth = 0; cur && depth < 16; ++depth) {
+                if (ieqName(cur->name, targetName)) return true;
+                if (cur->parent.empty()) break;
+                const GmfObject* next = nullptr;
+                for (const GmfObject& p : model.objects) {
+                    if (ieqName(p.name, cur->parent)) { next = &p; break; }
+                }
+                cur = next;
+            }
+            return false;
+        };
+        for (size_t gi = gpuBase; gi < out.gpu.size(); ++gi) {
+            GpuPart& g = out.gpu[gi];
+            for (size_t di = dynBase; di < out.dynBodies.size(); ++di) {
+                const auto& d = out.dynBodies[di];
+                if (ieqName(g.name, d.name) ||
+                    (!d.dispproxy.empty() && isUnderObject(g.name, d.dispproxy)) ||
+                    isUnderObject(g.name, d.name)) {
+                    g.arenaDynBodyIdx = static_cast<int>(di);
+                    break;
+                }
+            }
+        }
+    }
+
+    out.opaqueOrder.clear();
+    for (int i = 0; i < static_cast<int>(out.gpu.size()); ++i) {
+        if (!out.gpu[i].translucent && out.gpu[i].kind == 0) out.opaqueOrder.push_back(i);
+    }
+    auto texIdOf = [](const GpuPart& g) -> unsigned int {
+        return g.model.materialCount > 0 ? g.model.materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id : 0u;
+    };
+    std::sort(out.opaqueOrder.begin(), out.opaqueOrder.end(), [&](int a, int b) {
+        const GpuPart& ga = out.gpu[a];
+        const GpuPart& gb = out.gpu[b];
+        return std::make_tuple(ga.twoSided, ga.useEnvMap, ga.useLightmap, ga.useVertexColor, texIdOf(ga)) <
+               std::make_tuple(gb.twoSided, gb.useEnvMap, gb.useLightmap, gb.useVertexColor, texIdOf(gb));
+    });
+    return true;
+}
+
 struct CompCombatGeom {
     Vec3 localPos{};
     std::vector<Vec3> edgeNormals;
@@ -2016,12 +2173,14 @@ static bool loadBotScene(const std::string& botPath, const ComponentCatalog& cat
             return s;
         }();
         const bool hideInternal = (comp.parent <= 0) &&
-            ((ust && (ust->hidden || ust->base == "Battery" || ust->base == "AirTank" || ust->base == "ControlBoard")) ||
+            ((ust && (ust->hiddenLevel == 1 || ust->base == "Battery" || ust->base == "AirTank" || ust->base == "ControlBoard")) ||
              comp.type == "Battery" || comp.type == "AirTank" || comp.type == "ControlBoard" ||
              compFileLow.find("ballast") != std::string::npos);
+        const bool isCannonComp = (comp.type == "Cannon") || (ust && ust->base == "Cannon");
         for (size_t k = before; k < gpu.size(); ++k) {
             partLocalWorlds.push_back(Mat4{});  // already baked into g.model.transform
             if (hideInternal && gpu[k].kind == 0) gpu[k].isInternalHidden = true;
+            if (isCannonComp && ieqName(gpu[k].name, "ball")) gpu[k].isCannonBall = true;
         }
         if (isSmartZone) {
             BotZoneDef zd;
@@ -2378,6 +2537,12 @@ static void playUiClick(float vol = 0.60f, float pitch = 1.0f) {
         gUiAudio->play2D("sounds\\button_click.wav", vol, pitch, ra2::audio::AudioBus::Sfx);
     }
 }
+static void playWorkshopSfx(const char* clip, float vol = 0.68f) {
+    if (!clip) { playUiClick(vol); return; }
+    if (gUiAudio && gUiAudio->isEnabled() && gUiAudio->effectiveSfxGain() > 1e-4f) {
+        gUiAudio->play2D(clip, vol, 1.0f, ra2::audio::AudioBus::Sfx);
+    }
+}
 
 static bool uiButton(Rectangle r, const char* label, bool selected = false, bool enabled = true, int fontSize = 18) {
     const bool hov = !gUiInputBlocked && enabled && CheckCollisionPointRec(GetMousePosition(), r);
@@ -2437,7 +2602,8 @@ static int uiPickList(Rectangle r, const char* title, const std::vector<BotEntry
 
 // Bot picker grouped by team: logo, team name and catchphrase headers, then one row per robot.
 static int uiBotList(Rectangle r, const char* title, const std::vector<BotEntry>& items, float& scroll, const std::string& current,
-                     const std::string& assets, int anchorClass, bool useWeight7 = true) {
+                     const std::string& assets, int anchorClass, bool useWeight7 = true,
+                     const std::function<void(int, std::string&, std::string&, Texture2D&)>& groupHeaderFn = nullptr) {
     const Vector2 mouse = GetMousePosition();
     DrawRectangleRec(r, Color{18, 22, 28, 240});
     DrawRectangleLinesEx(r, 1.f, Color{90, 105, 130, 255});
@@ -2450,19 +2616,31 @@ static int uiBotList(Rectangle r, const char* title, const std::vector<BotEntry>
         scroll = std::clamp(scroll - GetMouseWheelMove() * 48.f, 0.f, std::max(0.f, total - view.height));
     int clicked = -1;
     BeginScissorMode(static_cast<int>(view.x), static_cast<int>(view.y), static_cast<int>(view.width), static_cast<int>(view.height));
+    if (items.empty()) {
+        drawTextOutlined("No matching robots for this filter.",
+                         static_cast<int>(view.x) + 14, static_cast<int>(view.y) + 16, 15, LIGHTGRAY);
+    }
     float y = view.y - scroll;
     for (size_t i = 0; i < items.size(); ++i) {
         const BotEntry& e = items[i];
         if (i == 0 || e.team != items[i - 1].team) {
             if (y + hdrH >= view.y && y <= view.y + view.height) {
                 DrawRectangle(static_cast<int>(view.x), static_cast<int>(y) + 4, static_cast<int>(view.width), static_cast<int>(hdrH) - 6, Color{30, 40, 58, 255});
-                const TeamInfo* ti = gAi.team(e.team);
-                Texture2D lg = e.team >= 0 ? logoFor(e.team, assets) : Texture2D{};
+                std::string hdrName, hdrMotto;
+                Texture2D lg{};
+                if (groupHeaderFn) {
+                    groupHeaderFn(e.team, hdrName, hdrMotto, lg);
+                } else {
+                    const TeamInfo* ti = gAi.team(e.team);
+                    lg = e.team >= 0 ? logoFor(e.team, assets) : Texture2D{};
+                    hdrName = ti ? ti->name : "Other";
+                    if (ti && !ti->catchphrase.empty()) hdrMotto = "\"" + ti->catchphrase + "\"";
+                }
                 if (lg.id) DrawTexturePro(lg, {0, 0, static_cast<float>(lg.width), static_cast<float>(lg.height)},
                                           {view.x + 8, y + 6, 44, 44}, {0, 0}, 0.f, WHITE);
                 const int tx = static_cast<int>(view.x) + 62, tw = static_cast<int>(view.width) - 72;
-                drawTextOutlined(fitText(ti ? ti->name : "Other", tw, 18).c_str(), tx, static_cast<int>(y) + 9, 18, GOLD);
-                if (ti) drawTextOutlined(fitText("\"" + ti->catchphrase + "\"", tw, 14).c_str(), tx, static_cast<int>(y) + 33, 14, LIGHTGRAY);
+                drawTextOutlined(fitText(hdrName, tw, 18).c_str(), tx, static_cast<int>(y) + 9, 18, GOLD);
+                if (!hdrMotto.empty()) drawTextOutlined(fitText(hdrMotto, tw, 14).c_str(), tx, static_cast<int>(y) + 33, 14, LIGHTGRAY);
             }
             y += hdrH;
         }
@@ -2531,6 +2709,30 @@ static std::string findUiFile(const fs::path& exeDir, const std::string& assets,
 static Texture2D uiTex(const fs::path& exeDir, const std::string& assets, const std::string& rel) {
     const std::string p = findUiFile(exeDir, assets, rel);
     return p.empty() ? Texture2D{} : loadTex(p).tex;
+}
+
+struct UiTexBg {
+    Texture2D tex{};
+    Color bg{103, 102, 102, 255};
+};
+
+static UiTexBg uiTexWithBg(const fs::path& exeDir, const std::string& assets, const std::string& rel, Color fallbackBg) {
+    UiTexBg out{};
+    out.bg = fallbackBg;
+    const std::string p = findUiFile(exeDir, assets, rel);
+    if (p.empty()) return out;
+    Image img = LoadImage(p.c_str());
+    if (img.data) {
+        if (img.width > 0 && img.height > 0) {
+            out.bg = GetImageColor(img, 0, 0);
+            out.bg.a = 255;
+        }
+        out.tex = LoadTextureFromImage(img);
+        UnloadImage(img);
+    } else {
+        out.tex = loadTex(p).tex;
+    }
+    return out;
 }
 
 static std::vector<BotEntry> filteredBots(const std::vector<BotEntry>& src, int weightFilter, bool useWeight7 = true) {
@@ -2799,6 +3001,109 @@ static int drawBottomNav(float sw, float sh, Texture2D gearTex, const char* b0, 
     if (uiRa2Button({bx + bw + gap, by, bw, bh}, b1, false, e1, 15)) return 1;
     if (uiRa2Button({bx + 2.f * (bw + gap), by, bw, bh}, b2, false, e2, 15)) return 2;
     return -1;
+}
+
+static bool uiTextInput(Rectangle r, std::string& text, int& activeId, int myId, int maxLen,
+                        const char* placeholder, bool multiLine, Color textCol, int fontSize,
+                        bool inputAllowed = true) {
+    static float sBkspTimer = 0.f;
+    static int sBkspOwner = -1;
+    const Vector2 mouse = GetMousePosition();
+    const bool hov = inputAllowed && CheckCollisionPointRec(mouse, r);
+    if (inputAllowed && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        if (hov) {
+            activeId = myId;
+            playUiClick();
+        } else if (activeId == myId) {
+            activeId = -1;
+        }
+    }
+    const bool focused = inputAllowed && (activeId == myId);
+    bool changed = false;
+    if (focused) {
+        int ch = GetCharPressed();
+        while (ch > 0) {
+            if (ch >= 32 && ch <= 126 && static_cast<int>(text.size()) < maxLen) {
+                text.push_back(static_cast<char>(ch));
+                changed = true;
+            }
+            ch = GetCharPressed();
+        }
+        if (IsKeyPressed(KEY_BACKSPACE)) {
+            if (!text.empty()) { text.pop_back(); changed = true; }
+            sBkspOwner = myId;
+            sBkspTimer = 0.42f;
+        } else if (IsKeyDown(KEY_BACKSPACE) && sBkspOwner == myId) {
+            sBkspTimer -= GetFrameTime();
+            if (sBkspTimer <= 0.f) {
+                if (!text.empty()) { text.pop_back(); changed = true; }
+                sBkspTimer = 0.045f;
+            }
+        } else if (sBkspOwner == myId) {
+            sBkspOwner = -1;
+        }
+        if (!multiLine && IsKeyPressed(KEY_ENTER)) {
+            activeId = -1;
+        }
+    }
+    DrawRectangleRec(r, Color{8, 10, 12, 250});
+    DrawRectangleLinesEx(r, focused ? 2.f : 1.f,
+                         focused ? Color{150, 138, 235, 255} : (hov ? Color{190, 195, 205, 255} : Color{130, 134, 142, 255}));
+    const bool showCursor = focused && (std::fmod(GetTime(), 1.0) < 0.55);
+    BeginScissorMode(static_cast<int>(r.x) + 4, static_cast<int>(r.y) + 2,
+                     std::max(1, static_cast<int>(r.width) - 8), std::max(1, static_cast<int>(r.height) - 4));
+    if (text.empty() && !focused && placeholder && placeholder[0] != '\0') {
+        DrawText(placeholder, static_cast<int>(r.x) + 8,
+                 static_cast<int>(r.y + (multiLine ? 8.f : (r.height - fontSize) * 0.5f)),
+                 fontSize, Color{110, 114, 122, 220});
+    } else if (!multiLine) {
+        std::string disp = text + (showCursor ? "|" : "");
+        const int maxW = std::max(10, static_cast<int>(r.width) - 14);
+        while (!disp.empty() && MeasureText(disp.c_str(), fontSize) > maxW) disp.erase(disp.begin());
+        DrawText(disp.c_str(), static_cast<int>(r.x) + 8,
+                 static_cast<int>(r.y + (r.height - fontSize) * 0.5f), fontSize, textCol);
+    } else {
+        const std::string disp = text + (showCursor ? "|" : "");
+        const int maxW = std::max(10, static_cast<int>(r.width) - 16);
+        const int lineStep = fontSize + 4;
+        int y = static_cast<int>(r.y) + 7;
+        std::istringstream iss(disp);
+        std::string word, line;
+        bool hadWord = false;
+        while (iss >> word) {
+            hadWord = true;
+            std::string cand = line.empty() ? word : (line + " " + word);
+            if (MeasureText(cand.c_str(), fontSize) > maxW && !line.empty()) {
+                DrawText(line.c_str(), static_cast<int>(r.x) + 8, y, fontSize, textCol);
+                y += lineStep;
+                line = word;
+            } else {
+                line = std::move(cand);
+            }
+        }
+        if (!line.empty()) {
+            DrawText(line.c_str(), static_cast<int>(r.x) + 8, y, fontSize, textCol);
+        } else if (!hadWord && showCursor) {
+            DrawText("|", static_cast<int>(r.x) + 8, y, fontSize, textCol);
+        }
+    }
+    EndScissorMode();
+    return changed;
+}
+
+static bool hasMusicFolderTracks(const std::string& assetsRoot, const std::string& folderName) {
+    if (assetsRoot.empty() || folderName.empty()) return false;
+    std::error_code ec;
+    const fs::path dir = fs::path(assetsRoot) / "Music" / folderName;
+    if (!fs::is_directory(dir, ec)) return false;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".flac") return true;
+    }
+    return false;
 }
 
 // Locations are discovered at run time so the same build works from any folder: the viewer can sit in the
@@ -3283,15 +3588,41 @@ int main(int argc, char** argv) {
     std::vector<BotEntry> aiBots;
     std::vector<ArenaEntry> arenaEntries;
     std::vector<BotEntry> customBots;
+    std::vector<BotEntry> teamHqBots;
+    const fs::path botCachePath = exeDir / "openra2_botcache.tsv";
+    auto rescanCustomBots = [&]() {
+        auto metaCache = loadBotMetaCache(botCachePath);
+        bool cacheDirty = false;
+        customBots.clear();
+        std::set<std::string> seen;
+        auto addFrom = [&](const fs::path& dir, int groupId, bool recursive) {
+            auto found = scanBotDir(dir, assets, &catalog, &metaCache, &cacheDirty, recursive);
+            for (BotEntry& b : found) {
+                const std::string key = normalizeBotCacheKey(b.path);
+                if (!seen.insert(key).second) continue;
+                b.team = groupId;
+                customBots.push_back(std::move(b));
+            }
+        };
+        addFrom(exeDir / "OpenRA2_Designs", -2, false);
+        addFrom(fs::path(assets) / "Robot Designs", -1, true);
+        std::sort(customBots.begin(), customBots.end(), [](const BotEntry& a, const BotEntry& b) {
+            if (a.team != b.team) return a.team < b.team;
+            std::string la = a.name.empty() ? a.label : a.name;
+            std::string lb = b.name.empty() ? b.label : b.name;
+            std::transform(la.begin(), la.end(), la.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            std::transform(lb.begin(), lb.end(), lb.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return la < lb;
+        });
+        if (cacheDirty) saveBotMetaCache(botCachePath, metaCache);
+    };
     runWithSplash([&]() {
-        const fs::path botCachePath = exeDir / "openra2_botcache.tsv";
         auto metaCache = loadBotMetaCache(botCachePath);
         bool cacheDirty = false;
         aiBots = scanAiBots(assets, "AI", &catalog, &metaCache, &cacheDirty);
         arenaEntries = scanArenaEntries(arenaPath, assets);
-        customBots = scanAiBots(assets, "Robot Designs", &catalog, &metaCache, &cacheDirty);
-        for (BotEntry& b : customBots) b.team = -1;
         if (cacheDirty) saveBotMetaCache(botCachePath, metaCache);
+        rescanCustomBots();
     });
 
     enum class MatchType { Deathmatch, BattleRoyal, TeamMatch, Tabletop, KingOfTheHill, Rumble };
@@ -3591,6 +3922,15 @@ int main(int argc, char** argv) {
                 return;
             }
         }
+        for (const auto& b : teamHqBots) {
+            if (b.path == s.path) {
+                s.displayName = b.name.empty() ? b.label : b.name;
+                s.displayCls = b.cls;
+                s.displayTier7 = b.tier7;
+                s.displayMassKg = b.massKg;
+                return;
+            }
+        }
         s.displayName = readBotName(s.path);
         if (s.displayName.empty()) s.displayName = fs::path(s.path).stem().string();
         s.displayCls = classOf(s.path);
@@ -3637,6 +3977,7 @@ int main(int argc, char** argv) {
     auto botClassKeyByPath = [&](const std::string& p) {
         for (const BotEntry& b : aiBots) if (b.path == p) return entryClassKey(b, useWeight7);
         for (const BotEntry& b : customBots) if (b.path == p) return entryClassKey(b, useWeight7);
+        for (const BotEntry& b : teamHqBots) if (b.path == p) return entryClassKey(b, useWeight7);
         const int sc = classOf(p);
         if (!useWeight7) return sc;
         return (sc == 0) ? 2 : (sc == 1) ? 3 : (sc == 2) ? 4 : -1;
@@ -3683,8 +4024,8 @@ int main(int argc, char** argv) {
     };
     for (size_t i = 0; i < slots.size(); ++i) slots[i].spawn = static_cast<int>(i);
 
-    enum class Scr { Main, Setup, Match } screen = Scr::Main;
-    enum class PickMode { None, Arena, Bot, Custom } pick = PickMode::None;
+    enum class Scr { Main, Setup, Match, TeamSelect, TeamHQ, Workshop } screen = Scr::Main;
+    enum class PickMode { None, Arena, Bot, Custom, Teams } pick = PickMode::None;
     int pickSlot = 0;
     float botScroll = 0.f, arenaScroll = 0.f, robotListScroll = 0.f;
     int activeSliderId = -1;
@@ -4118,6 +4459,7 @@ int main(int argc, char** argv) {
         };
         std::vector<AiFireLink> aiFireLinks;
         std::vector<float> cmdSignals;
+        std::map<int, bool> switchStates;
         std::uint32_t aiRngState = 1u;
         // Precomputed render grouping & per-frame body transforms (M3/M4-safe: parts stay independent)
         std::vector<int> partBodyIdx;
@@ -4125,6 +4467,70 @@ int main(int argc, char** argv) {
         std::vector<std::array<float, 16>> bodyMatrices;
         std::vector<bool> bodyValid;
         bool visible = true;
+        // Cheatbot2 runtime actuator states (Cannon, Flamethrower, Hovercraft, Magnet)
+        struct CannonState {
+            int comp = -1;
+            int bodyIdx = 0;
+            int ballGpuIdx = -1;
+            ra2::sim::V3 localMuzzle{};
+            ra2::sim::V3 localDir{0.f, 0.f, 1.f};
+            float airRate = 100.f;
+            std::string fireSound;
+            std::vector<Drive::CompiledLink> compiledLinks;
+            ra2::sim::BodyId projBody = ra2::sim::kInvalidBody;
+            float projAge = 0.f;
+            float cooldown = 0.f;
+            float airDrainT = 0.f;
+            bool fireCmd = false;
+            bool prevFire = false;
+            bool detached = false;
+        };
+        struct FlamerState {
+            int comp = -1;
+            int bodyIdx = 0;
+            ra2::sim::V3 localNozzle{};
+            ra2::sim::V3 localDir{0.f, 0.f, 1.f};
+            float airRate = 100.f;
+            float elecRate = 100.f;
+            std::string fireSound;
+            std::vector<Drive::CompiledLink> compiledLinks;
+            float cmdMag = 0.f;
+            float emitAcc = 0.f;
+            float dmgAcc = 0.f;
+            ra2::audio::AudioEngine::LoopId loopId = ra2::audio::AudioEngine::kInvalidLoop;
+            bool detached = false;
+        };
+        struct HoverState {
+            int comp = -1;
+            int bodyIdx = 0;
+            ra2::sim::PhysicsWorld::HovercraftId hoverId = -1;
+            std::string fireSound;
+            std::vector<Drive::CompiledLink> compiledLinks;
+            float fwd = 0.f;
+            float turn = 0.f;
+            ra2::audio::AudioEngine::LoopId loopId = ra2::audio::AudioEngine::kInvalidLoop;
+            bool detached = false;
+        };
+        struct MagnetState {
+            int comp = -1;
+            int bodyIdx = 0;
+            ra2::sim::V3 localPos{};
+            ra2::sim::V3 localAxis{0.f, 0.f, 1.f};
+            ra2::sim::PhysicsWorld::MagnetId magnetId = -1;
+            std::string fireSound;
+            std::vector<Drive::CompiledLink> compiledLinks;
+            float strength = 0.f;
+            float sparkAcc = 0.f;
+            ra2::audio::AudioEngine::LoopId loopId = ra2::audio::AudioEngine::kInvalidLoop;
+            bool detached = false;
+        };
+        std::vector<CannonState> cannons;
+        std::vector<FlamerState> flamers;
+        std::vector<HoverState> hovers;
+        std::vector<MagnetState> magnets;
+        bool hasAnyCheatbotActuator() const {
+            return !cannons.empty() || !flamers.empty() || !hovers.empty() || !magnets.empty();
+        }
     };
     std::vector<BotSimState> sim;
     struct DebrisPartRef {
@@ -4648,6 +5054,59 @@ int main(int argc, char** argv) {
     Texture2D texRadioOn = headless ? Texture2D{} : uiTex(exeDir, assets, "common/radio_checked.tga");
     Texture2D texRadioOff = headless ? Texture2D{} : uiTex(exeDir, assets, "common/radio_unchecked.tga");
     Texture2D texDownArrow = headless ? Texture2D{} : uiTex(exeDir, assets, "common/downarrow.bmp");
+    Texture2D texMetalDots = headless ? Texture2D{} : uiTex(exeDir, assets, "common/metaldots_pattern.bmp");
+    Texture2D texTeamIcon = headless ? Texture2D{} : uiTex(exeDir, assets, "teamhq/roboticsteam.tga");
+    Texture2D texNoBot = headless ? Texture2D{} : uiTex(exeDir, assets, "teamhq/nobot.bmp");
+    Texture2D texCrossingWires = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/crossing_wires.tga");
+    if (texCrossingWires.id) SetTextureWrap(texCrossingWires, TEXTURE_WRAP_CLAMP);
+    Texture2D texTipIcon = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/tip.bmp");
+    Texture2D texAlertIcon = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/alert.tga");
+    Texture2D texMouseZr = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/mouse_zr.tga");
+    Texture2D texMouseAzr = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/mouse_azr.tga");
+    Texture2D texShiftRotate = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/shift_rotate.tga");
+    Texture2D texAttachBtn = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/attach_button_s.bmp");
+    Texture2D texRemoveBtn = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/remove_button_s.bmp");
+    Texture2D texBaseplateGrid = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/baseplate_grid.bmp");
+    if (texBaseplateGrid.id) {
+        SetTextureWrap(texBaseplateGrid, TEXTURE_WRAP_REPEAT);
+        SetTextureFilter(texBaseplateGrid, TEXTURE_FILTER_POINT);
+    }
+    UiTexBg texCompCatN[6] = {};
+    UiTexBg texCompCatS[6] = {};
+    if (!headless) {
+        static constexpr const char* kCatStem[6] = {
+            "co_power", "co_extender", "co_mechanics", "co_mobility", "co_weapons", "co_extras"
+        };
+        for (int ci = 0; ci < 6; ++ci) {
+            texCompCatN[ci] = uiTexWithBg(exeDir, assets, std::string("botlab/") + kCatStem[ci] + "_n.bmp", Color{103, 102, 102, 255});
+            texCompCatS[ci] = uiTexWithBg(exeDir, assets, std::string("botlab/") + kCatStem[ci] + "_s.bmp", Color{90, 76, 135, 255});
+        }
+    }
+    std::map<std::string, Texture2D> compPreviewIconCache;
+    auto getCompPreviewIcon = [&](const std::string& relImg) -> Texture2D {
+        if (headless || relImg.empty() || assets.empty()) return {};
+        auto it = compPreviewIconCache.find(relImg);
+        if (it != compPreviewIconCache.end()) return it->second;
+        const std::string full = (fs::path(assets) / "Components" / relImg).string();
+        Texture2D tex = loadTex(full).tex;
+        compPreviewIconCache[relImg] = tex;
+        return tex;
+    };
+    Texture2D texChStructure = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/ch_structure_n.bmp");
+    Texture2D texChStructureS = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/ch_structure_s.bmp");
+    Texture2D texChArmor = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/ch_armor_n.bmp");
+    Texture2D texChArmorS = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/ch_armor_s.bmp");
+    Texture2D texBlueprint = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/blueprint.bmp");
+    Texture2D texSnapOn = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/snap_checked.bmp");
+    Texture2D texSnapOff = headless ? Texture2D{} : uiTex(exeDir, assets, "botlab/snap_unchecked.bmp");
+    Texture2D texSliderV = headless ? Texture2D{} : uiTex(exeDir, assets, "common/slider_v.tga");
+    Texture2D texArmorImg[4] = {};
+    if (!headless) {
+        texArmorImg[0] = uiTex(exeDir, assets, "botlab/armor_plastic.tga");
+        texArmorImg[1] = uiTex(exeDir, assets, "botlab/armor_aluminum.tga");
+        texArmorImg[2] = uiTex(exeDir, assets, "botlab/armor_steel.tga");
+        texArmorImg[3] = uiTex(exeDir, assets, "botlab/armor_titanium.tga");
+    }
     Texture2D texWashers = headless ? Texture2D{} : uiTex(exeDir, assets, "common/junk_washers.tga");
     Texture2D texBolt = headless ? Texture2D{} : uiTex(exeDir, assets, "common/junk_bolt.tga");
     Texture2D texSampleArena = headless ? Texture2D{} : uiTex(exeDir, assets, "exhibition/sample_arena.bmp");
@@ -4663,6 +5122,8 @@ int main(int argc, char** argv) {
     drawSplashFrame(false);
     Texture2D texWeightBtn[4] = {};
     Texture2D texCtrlBg{}, texCtrlAnalog{}, texCtrlSwitch{}, texCtrlButton{};
+    UiTexBg texCtrlIconSwitch{}, texCtrlIconButton{}, texCtrlIconAnalog{};
+    Texture2D texGamepad{}, texKeyboard{};
     if (!headless) {
         texWeightBtn[0] = uiTex(exeDir, assets, "exhibition/allclasses_button.bmp");
         texWeightBtn[1] = uiTex(exeDir, assets, "exhibition/lightweight_button.bmp");
@@ -4672,6 +5133,23 @@ int main(int argc, char** argv) {
         texCtrlAnalog = uiTex(exeDir, assets, "botlab/ctrl_analog.bmp");
         texCtrlSwitch = uiTex(exeDir, assets, "botlab/ctrl_switch.bmp");
         texCtrlButton = uiTex(exeDir, assets, "botlab/ctrl_button.bmp");
+        texCtrlIconSwitch = uiTexWithBg(exeDir, assets, "botlab/ctrl_icon_switch.bmp", Color{59, 59, 59, 255});
+        texCtrlIconButton = uiTexWithBg(exeDir, assets, "botlab/ctrl_icon_button.bmp", Color{56, 56, 56, 255});
+        texCtrlIconAnalog = uiTexWithBg(exeDir, assets, "botlab/ctrl_icon_analog.bmp", Color{63, 63, 63, 255});
+        texGamepad = uiTex(exeDir, assets, "botlab/gamepad.tga");
+        texKeyboard = uiTex(exeDir, assets, "botlab/keyboard.tga");
+    }
+    Texture2D texColorPicker{}, texColorLum{}, texColorTarget{}, texTransPattern{}, texSliderMini{};
+    ra2::paint::RgbaImage colorPickerCpu;
+    ra2::paint::PaintLibrary paintLib = ra2::paint::scanPaintLibrary(assets);
+    if (!headless) {
+        texColorPicker = uiTex(exeDir, assets, "botlab/colorpicker.bmp");
+        const std::string cpPath = findUiFile(exeDir, assets, "botlab/colorpicker.bmp");
+        if (!cpPath.empty()) ra2::paint::loadImageFile(cpPath, colorPickerCpu);
+        texColorLum = uiTex(exeDir, assets, "botlab/color_lum.bmp");
+        texColorTarget = uiTex(exeDir, assets, "botlab/colorpicker_target.tga");
+        texTransPattern = uiTex(exeDir, assets, "botlab/trans_pattern.bmp");
+        texSliderMini = uiTex(exeDir, assets, "common/slider_hmini.tga");
     }
     drawSplashFrame(false);
     Texture2D texParticles[static_cast<size_t>(ra2fx::ParticleTex::Count)] = {};
@@ -4709,6 +5187,1031 @@ int main(int argc, char** argv) {
         UnloadTexture(texSplash);
         texSplash = {};
     }
+
+    // --- Menu fade-to-black transition state ---
+    enum class MenuFadePhase { None, Out, In };
+    MenuFadePhase menuFadePhase = MenuFadePhase::None;
+    float menuFadeAlpha = 0.f;
+    std::function<void()> menuFadeAction;
+    constexpr float kMenuFadeDuration = 0.14f;
+    auto beginMenuTransition = [&](std::function<void()> action) {
+        if (headless || !shot.empty()) {
+            if (action) action();
+            return;
+        }
+        if (menuFadePhase != MenuFadePhase::None) return;
+        menuFadeAction = std::move(action);
+        menuFadePhase = MenuFadePhase::Out;
+        menuFadeAlpha = 0.f;
+    };
+
+    // --- Milestone 6: Team HQ & Robot Workshop (no-physics preview) state ---
+    ra2::TeamHqStore teamHqStore;
+    bool teamHqInit = false;
+    std::vector<ra2::TeamLogoEntry> teamLogos;
+    int selectedTeamIdx = 0;
+    float teamListScroll = 0.f;
+    double lastTeamClickT = -10.0;
+    int lastTeamClickIdx = -1;
+    int hqSelectedSlot = 0;
+    double lastHqSlotClickT = -10.0;
+    int lastHqSlotClickIdx = -1;
+    int activeTextInputId = -1;
+    std::string hqToastText;
+    float hqToastT = 0.f;
+    auto showHqToast = [&](const std::string& msg) {
+        hqToastText = msg;
+        hqToastT = 3.0f;
+    };
+
+    enum class TeamModalMode { None, NewTeam, EditTeam, DeleteTeam, ScrapBot, ImportBot } teamModal = TeamModalMode::None;
+    std::string modalTeamName, modalTeamMotto, modalTeamLogo;
+    float modalLogoScroll = 0.f;
+    struct ImportBotCandidate { std::string label; std::string source; std::string path; };
+    std::vector<ImportBotCandidate> importCandidates;
+    int importSelIdx = 0;
+    float importListScroll = 0.f;
+    Texture2D importPreviewTex{};
+    std::string importPreviewPath;
+    std::string importPreviewName;
+    int importPreviewCls = -1;
+    double lastImportClickT = -10.0;
+    int lastImportClickIdx = -1;
+    auto clearImportPreview = [&]() {
+        if (importPreviewTex.id) { UnloadTexture(importPreviewTex); importPreviewTex = {}; }
+        importPreviewPath.clear();
+        importPreviewName.clear();
+        importPreviewCls = -1;
+    };
+    auto refreshImportPreview = [&]() {
+        if (importSelIdx < 0 || importSelIdx >= static_cast<int>(importCandidates.size())) {
+            clearImportPreview();
+            return;
+        }
+        const std::string& targetPath = importCandidates[importSelIdx].path;
+        if (targetPath == importPreviewPath) return;
+        clearImportPreview();
+        importPreviewPath = targetPath;
+        std::vector<uint8_t> thumb;
+        if (ra2::loadBotHeaderAndThumb(targetPath, importPreviewName, importPreviewCls, thumb)) {
+            if (!headless && thumb.size() >= 18) {
+                importPreviewTex = textureFromTga(thumb, true);
+            }
+        }
+        if (importPreviewName.empty()) importPreviewName = importCandidates[importSelIdx].label;
+    };
+
+    struct HqBotSlotView {
+        bool occupied = false;
+        std::string name;
+        int stockClass = 0;
+        float massKg = 0.f;
+        int tier7 = 0;
+        bool hasChassisMesh = false;
+        Texture2D thumbTex{};
+    };
+    std::array<HqBotSlotView, 6> hqSlotViews{};
+    auto unloadHqSlotThumbs = [&]() {
+        for (auto& sv : hqSlotViews) {
+            if (sv.thumbTex.id) { UnloadTexture(sv.thumbTex); sv.thumbTex = {}; }
+        }
+    };
+    std::map<std::string, float> wsGmfMassCache;
+    auto refreshHqSlotViews = [&]() {
+        unloadHqSlotThumbs();
+        for (auto& sv : hqSlotViews) sv = {};
+        if (selectedTeamIdx < 0 || selectedTeamIdx >= static_cast<int>(teamHqStore.teams().size())) return;
+        teamHqStore.refreshSlotFlags(selectedTeamIdx);
+        for (int s = 0; s < 6; ++s) {
+            const fs::path bp = teamHqStore.botSlotPath(selectedTeamIdx, s);
+            std::error_code ec;
+            if (bp.empty() || !fs::is_regular_file(bp, ec)) continue;
+            auto& sv = hqSlotViews[s];
+            sv.occupied = true;
+            try {
+                const Bot b = loadBotFile(bp.string());
+                sv.name = b.name;
+                sv.stockClass = b.weightClass;
+                sv.hasChassisMesh = ra2::botHasChassisMesh(b);
+                if (sv.hasChassisMesh) {
+                    sv.massKg = computeBotMassKg(bp, catalog, assets, wsGmfMassCache);
+                    sv.tier7 = ra2::classifyMass7(sv.massKg);
+                } else {
+                    sv.massKg = 0.f;
+                    sv.tier7 = 0;
+                }
+                if (!headless && !b.thumbTga.empty() && b.thumbTga.size() >= 18) {
+                    sv.thumbTex = textureFromTga(b.thumbTga, true);
+                }
+            } catch (const std::exception&) {
+                sv.name = "(Unreadable Bot)";
+            }
+        }
+    };
+    auto ensureTeamHqInit = [&]() {
+        if (!teamHqInit) {
+            teamHqStore.init(exeDir / "OpenRA2_Teams", assets);
+            teamLogos = ra2::TeamHqStore::scanLogos(exeDir / "OpenRA2_Teams", assets);
+            teamHqInit = true;
+        }
+        if (teamHqStore.teams().empty()) selectedTeamIdx = 0;
+        else selectedTeamIdx = std::clamp(selectedTeamIdx, 0, static_cast<int>(teamHqStore.teams().size()) - 1);
+    };
+    auto refreshTeamHqBots = [&]() {
+        ensureTeamHqInit();
+        teamHqBots.clear();
+        auto metaCache = loadBotMetaCache(botCachePath);
+        bool cacheDirty = false;
+        std::map<std::string, float> gmfMassCache;
+        const auto& teams = teamHqStore.teams();
+        for (int ti = 0; ti < static_cast<int>(teams.size()); ++ti) {
+            teamHqStore.refreshSlotFlags(ti);
+            for (int sl = 0; sl < 6; ++sl) {
+                if (!teamHqStore.teams()[ti].hasSlot[sl]) continue;
+                const fs::path bp = teamHqStore.botSlotPath(ti, sl);
+                std::error_code ec;
+                if (!fs::is_regular_file(bp, ec)) continue;
+                const std::string fullPath = bp.string();
+                const std::uint64_t fsize = static_cast<std::uint64_t>(fs::file_size(bp, ec));
+                const auto ftime = fs::last_write_time(bp, ec);
+                const std::int64_t mtimeSec = ec ? 0 : static_cast<std::int64_t>(ftime.time_since_epoch().count() / 10000000);
+                const std::string key = normalizeBotCacheKey(fullPath);
+
+                std::string name;
+                int stockCls = -1;
+                float massKg = 0.f;
+                int tier7 = -1;
+                bool cacheHit = false;
+                auto it = metaCache.find(key);
+                if (it != metaCache.end() && it->second.fileSize == fsize && it->second.mtimeSec == mtimeSec &&
+                    it->second.tier7 >= 0) {
+                    name = it->second.name;
+                    stockCls = it->second.stockClass;
+                    massKg = it->second.massKg;
+                    tier7 = it->second.tier7;
+                    cacheHit = true;
+                }
+                if (!cacheHit) {
+                    name = readBotName(bp);
+                    stockCls = readBotClass(bp);
+                    massKg = computeBotMassKg(bp, catalog, assets, gmfMassCache);
+                    if (massKg > 0.f) tier7 = classifyMass7(massKg);
+                    if (tier7 < 0) tier7 = (stockCls == 0) ? 2 : (stockCls == 1) ? 3 : (stockCls == 2) ? 4 : -1;
+                    metaCache[key] = {fsize, mtimeSec, name, stockCls, massKg, tier7};
+                    cacheDirty = true;
+                }
+                // Skip blank/unbuilt Team HQ slots so players cannot launch empty bots in Exhibition.
+                if (massKg <= 0.f) {
+                    try {
+                        if (!ra2::botHasChassisMesh(ra2::loadBotFile(fullPath))) continue;
+                    } catch (const std::exception&) {
+                        continue;
+                    }
+                }
+                if (name.empty()) name = "Slot #" + std::to_string(sl + 1);
+                teamHqBots.push_back({fullPath, name, name, stockCls, ti, sl, massKg, tier7});
+            }
+        }
+        if (cacheDirty) saveBotMetaCache(botCachePath, metaCache);
+    };
+    auto refreshExhibitionRosters = [&]() {
+        rescanCustomBots();
+        refreshTeamHqBots();
+        for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
+            if (slots[i].mode != 0 && !slots[i].path.empty()) syncSlotMeta(i);
+        }
+    };
+    refreshTeamHqBots();
+    auto scanImportCandidates = [&]() {
+        importCandidates.clear();
+        auto scanDir = [&](const fs::path& dir, const char* srcTag, bool recursive) {
+            std::error_code ec;
+            if (dir.empty() || !fs::is_directory(dir, ec)) return;
+            auto addFile = [&](const fs::path& p) {
+                std::string ext = p.extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (ext != ".bot") return;
+                std::string bn = readBotName(p.string());
+                if (bn.empty()) bn = p.stem().string();
+                importCandidates.push_back({bn, srcTag, p.string()});
+            };
+            if (recursive) {
+                for (const auto& e : fs::recursive_directory_iterator(dir, ec)) {
+                    if (e.is_regular_file(ec)) addFile(e.path());
+                }
+            } else {
+                for (const auto& e : fs::directory_iterator(dir, ec)) {
+                    if (e.is_regular_file(ec)) addFile(e.path());
+                }
+            }
+        };
+        scanDir(exeDir / "OpenRA2_Designs", "Exported", false);
+        scanDir(fs::path(assets) / "Robot Designs", "Designs", true);
+        std::sort(importCandidates.begin(), importCandidates.end(),
+                  [](const ImportBotCandidate& a, const ImportBotCandidate& b) {
+                      std::string la = a.label, lb = b.label;
+                      std::transform(la.begin(), la.end(), la.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                      std::transform(lb.begin(), lb.end(), lb.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                      return la < lb;
+                  });
+        importSelIdx = 0;
+        importListScroll = 0.f;
+        clearImportPreview();
+        refreshImportPreview();
+    };
+
+    struct WorkshopState {
+        enum class Tab { Overview, Chassis, Components, Wiring, PaintShop, TestRobot };
+        enum class ChassisSub { Main, Structure1, Structure2, Armor };
+        enum class OutlineTool { Freeform, Circle, Rectangle };
+        Tab tab = Tab::Overview;
+        ChassisSub chassisSub = ChassisSub::Main;
+        std::string botPath;
+        int teamIdx = -1;
+        int slotIdx = -1;
+        std::string name;
+        int stockClass = 0;
+        float weightKg = 0.f;
+        float orientation = 0.f;
+        int armorId = 1;
+        float armorWeight = 12.f;
+        float armorStrength = 200.f;
+        float chassisSurfaceArea = 0.f;
+        float nonChassisMassKg = 0.f;
+        bool armorDirty = false;
+        bool applyArmorAppearance = true;
+        bool chassisSkinDirty = false;
+        bool confirmClearCompsModal = false;
+        bool confirmAutoWireModal = false;
+        bool angleLock10 = true;  // ON = 10 deg stock lock, OFF = 1 deg free rotation.
+        bool mirrorX = false;
+        bool mirrorZ = false;
+        ra2::placer::MirroredPlacementGroup placeGroup{};
+        bool hasGeometry = false;
+        bool dirty = false;
+        bool dragging = false;
+        bool draggingRight = false;
+        Vector2 pressPos{0.f, 0.f};
+        bool pressMoved = false;
+        float yaw = 35.f;
+        float pitch = 22.f;
+        float dist = 3.2f;
+        Vector3 center{0.f, 0.25f, 0.f};
+        float radius = 1.0f;
+        std::vector<GpuPart> gpu;
+        std::vector<uint8_t> thumbTga;
+        Texture2D thumbTex{};
+        RenderTexture2D viewportRt{};
+        int vpW = 0, vpH = 0;
+        // Cached bot & assembly for interactive component editing.
+        ra2::Bot loadedBot;
+        ra2::AssembledBot assembled;
+        // Cached blueprint geometry from loaded bot (for editing).
+        std::vector<ra2::BotPoint2> loadedBottomBp, loadedTopBp;
+        float loadedChassisHeightM = ra2::chassis::kDefaultHeightM;
+        // Structure Design editor state.
+        OutlineTool sdTool = OutlineTool::Freeform;
+        bool sdClosed = false;
+        bool sdSnap = true;
+        float sdCircleRadius = 200.f;
+        float sdRectLength = 300.f;
+        float sdRectWidth = 250.f;
+        float sdHeightM = ra2::chassis::kDefaultHeightM;
+        std::vector<ra2::BotPoint2> sdBottom, sdTop;
+        int sdDragVert = -1;
+        int sdSelVert = -1;
+        std::string sdEditX, sdEditZ;
+        std::string sdCoordError;
+        bool sdPreviewDirty = true;
+        bool sdDragHeight = false, sdDragRadius = false, sdDragLen = false, sdDragWid = false;
+        std::vector<GpuPart> sdPreviewGpu;
+        RenderTexture2D sdPreviewRt{};
+        int sdRtW = 0, sdRtH = 0;
+        float sdYaw = 35.f, sdPitch = 22.f, sdDist = 3.0f;
+        Vector3 sdCenter{0.f, 0.25f, 0.f};
+        float sdRadius = 1.0f;
+        bool sdDraggingCam = false;
+        double sdLastEdgeClickT = -10.0;
+        // Components tab state.
+        int compCat = 1;  // 1..6 (Power, Extenders, Mechanics, Wheels, Weapons, Extras)
+        int compStripSel = -1;
+        float compStripScroll = 0.f;
+        bool compStripDragging = false;
+        float compStripDragOffX = 0.f;
+        int compStyleIdx = 0;
+        bool compStyleDropdownOpen = false;
+        std::string compActiveFile;
+        std::shared_ptr<const ra2::GmfModel> compPreviewModel;
+        std::vector<GpuPart> compPreviewGpu;
+        std::vector<ra2::placer::AttachPointInfo> compPreviewAps;
+        int compSelectedMountId = 1;
+        float compPreviewMassKg = 0.f;
+        RenderTexture2D compPreviewRt{};
+        int cpRtW = 0, cpRtH = 0;
+        float cpYaw = 35.f, cpPitch = 22.f, cpDist = 1.4f;
+        Vector3 cpCenter{0.f, 0.f, 0.f};
+        float cpRadius = 0.35f;
+        bool cpDragging = false;
+        Vector2 cpPressPos{0.f, 0.f};
+        bool cpPressMoved = false;
+        // Active placement ghost state.
+        bool placingActive = false;
+        float placeAngleDeg = 0.f;
+        float placeAngleAccumDeg = 0.f;
+        float placeHeightM = 0.f;
+        float placeHeightAccumM = 0.f;
+        ra2::Vec3 placePosXZ{0.f, 0.f, 0.f};
+        bool placeHasPos = false;
+        bool placeHasCandidate = false;
+        ra2::BotComponent placeCandidate;
+        ra2::Mat4 placeCandidateWorld{};
+        ra2::placer::PlacementValidation placeValidation{};
+        int placeSnapHostSlot = -1;
+        // Selected already-placed component & adjustments state.
+        int selPlacedComp = -1;
+        bool dragBurstStart = false;
+        bool dragBurstEnd = false;
+        bool burstPreviewEnd = false;
+        // Superstructure / subtree transform editor & 3D gizmo state.
+        enum class GizmoAxis { None, MoveX, MoveY, MoveZ, MoveXZ, Rotate };
+        GizmoAxis gizmoHoverAxis = GizmoAxis::None;
+        GizmoAxis gizmoActiveAxis = GizmoAxis::None;
+        ra2::placer::ComponentGizmoFrame gizmoFrame{};
+        ra2::Vec3 gizmoOrigPosXZ{};
+        float gizmoOrigHeight = 0.f;
+        float gizmoOrigAngleDeg = 0.f;
+        float gizmoStartParam = 0.f;
+        ra2::Vec3 gizmoStartPlanePt{};
+        ra2::Vec3 gizmoStartRotVec{};
+        float gizmoStartMouseX = 0.f;
+        ra2::placer::SubtreeTransformPreview gizmoPreview{};
+        std::string compEditX, compEditY, compEditZ, compEditAng;
+        int compEditSyncedIdx = -1;
+        std::string compAlertMsg;
+        float compAlertT = 0.f;
+        // Wiring tab state.
+        int wireSelCtrl = -1;
+        int wireHoverComp = -1;
+        bool wireDragging = false;
+        int wireDragCtrlType = 0;
+        int wireDragFromIdx = -1;
+        Vector2 wireDragStartPos{0.f, 0.f};
+        bool wireCtrlModalOpen = false;
+        bool wireCtrlModalIsNew = false;
+        int wireCtrlModalIdx = -1;
+        int wireCtrlModalCol = 0;
+        int wireCtrlModalRow = 0;
+        int wireCtrlModalType = 2;
+        std::string wireCtrlModalName;
+        int wireCtrlModalKey0 = 0;
+        int wireCtrlModalKey1 = 0;
+        int wireCtrlCaptureSlot = -1;
+        bool wireConnModalOpen = false;
+        int wireConnCompIdx = -1;
+        int wireConnCtrlIdx = -1;
+        std::string wireConnAct0;
+        std::string wireConnAct1;
+        int wireConnDropOpen = -1;
+        std::map<int, bool> wirePreviewSwitch;
+        std::map<int, float> wirePreviewSignals;
+        ra2::wiring::WiringPreviewPose wirePreviewPose;
+        struct WireMotorVoice {
+            bool isWeapon = false;
+            std::string clip;
+            ra2::audio::AudioEngine::LoopId loopId = ra2::audio::AudioEngine::kInvalidLoop;
+            float curVol = 0.f;
+            float curPitch = 1.f;
+        };
+        std::vector<WireMotorVoice> wireMotorVoices;
+        // Paint Shop tab state.
+        ra2::paint::PaintEffect paintEffect = ra2::paint::PaintEffect::ColorFill;
+        bool paintEffectDropOpen = false;
+        float paintHueU = 0.14f, paintSatV = 0.15f, paintLum = 0.5f;
+        bool paintDraggingColor = false, paintDraggingLum = false, paintDraggingDecalSize = false;
+        int paintTexSel = 0, paintSurfSel = 0, paintEdgeSel = 0, paintDecalSel = 0;
+        float paintListScroll = 0.f;
+        float paintDecalSize = 0.75f, paintDecalAngleDeg = 0.f;
+        ra2::paint::ChassisPanelInfo paintPanels;
+        ra2::paint::RgbaImage paintCanvas, paintPreviewCanvas;
+        bool paintPreviewActive = false;
+        int paintHoverPanel = -1;
+        std::vector<ra2::paint::RgbaImage> paintUndoStack;
+        std::string paintSelImgPath;
+        ra2::paint::RgbaImage paintSelCpu;
+        Texture2D paintSelTex{};
+        std::string paintEdgePrevPath;
+        Texture2D paintEdgePrevTex{};
+        bool paintExportModalOpen = false;
+        std::string paintExportName;
+        bool paintExportCurrent = false;
+        bool paintImportModalOpen = false;
+        std::vector<ra2::paint::LibraryItem> paintCustomList;
+        int paintImportSel = 0;
+        float paintImportScroll = 0.f;
+        std::string paintImportPrevPath;
+        Texture2D paintImportPrevTex{};
+        std::string paintStatusMsg;
+        float paintStatusT = 0.f;
+        // Test Robot tab state.
+        bool testActive = false;
+        int testObstacleIdx = 0; // 0=None, 1=Crates, 2=Blocks, 3=Barrels, 4=Cones, 5=Ramps
+        RenderTexture2D testRt{};
+        int testRtW = 0, testRtH = 0;
+        bool testDraggingCam = false;
+        struct SavedSlotRef {
+            std::string path;
+            int mode = 0;
+            int team = 0;
+            bool isAi = true;
+            int spawn = 0;
+            bool loaded = false;
+        };
+        std::string testSavedArenaPath;
+        MatchType testSavedMatchType = MatchType::Deathmatch;
+        bool testSavedHazards = true;
+        CamMode testSavedCamMode = CamMode::Orbit;
+        int testSavedFocus = -1;
+        float testSavedYaw = 35.f, testSavedPitch = 25.f, testSavedDist = 8.f;
+        bool testSavedAutoOrbit = false;
+        int testSavedTimeScaleIdx = 2;
+        std::vector<SavedSlotRef> testSavedSlots;
+        // Cheatbot2 & Component Freedom easter egg session state.
+        bool cheatbotUnlocked = false;
+        bool componentFreedomUnlocked = false;
+        bool componentFreedom = false;
+        float cheatFlashT = 0.f;
+        std::string nameBeforeEdit;
+    } ws;
+    std::function<void()> exitTestRobotFn;
+    auto stopWorkshopWiringAudio = [&]() {
+        for (auto& v : ws.wireMotorVoices) {
+            if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.destroyLoop(v.loopId);
+            }
+        }
+        ws.wireMotorVoices.clear();
+    };
+    auto clearWorkshopGpu = [&]() {
+        unloadGpuParts(ws.gpu);
+        unloadGpuParts(ws.sdPreviewGpu);
+        unloadGpuParts(ws.compPreviewGpu);
+        ws.compPreviewModel.reset();
+        ws.compPreviewAps.clear();
+        ws.compActiveFile.clear();
+        ws.placingActive = false;
+        ws.placeHasPos = false;
+        ws.placeSnapHostSlot = -1;
+        ws.placeHasCandidate = false;
+        ws.placeGroup = {};
+        ws.selPlacedComp = -1;
+        ws.burstPreviewEnd = false;
+        ws.gizmoHoverAxis = WorkshopState::GizmoAxis::None;
+        ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+        ws.gizmoFrame = {};
+        ws.gizmoPreview = {};
+        ws.compEditX.clear();
+        ws.compEditY.clear();
+        ws.compEditZ.clear();
+        ws.compEditAng.clear();
+        ws.compEditSyncedIdx = -1;
+        ws.confirmClearCompsModal = false;
+        ws.confirmAutoWireModal = false;
+        ws.compStyleDropdownOpen = false;
+        ws.compStripDragging = false;
+        ws.wireSelCtrl = -1;
+        ws.wireHoverComp = -1;
+        ws.wireDragging = false;
+        ws.wireDragCtrlType = 0;
+        ws.wireDragFromIdx = -1;
+        ws.wireCtrlModalOpen = false;
+        ws.wireCtrlCaptureSlot = -1;
+        ws.wireConnModalOpen = false;
+        ws.sdSelVert = -1;
+        ws.sdEditX.clear();
+        ws.sdEditZ.clear();
+        ws.sdCoordError.clear();
+        ws.paintEffectDropOpen = false;
+        ws.paintDraggingColor = false;
+        ws.paintDraggingLum = false;
+        ws.paintDraggingDecalSize = false;
+        ws.paintPreviewActive = false;
+        ws.paintHoverPanel = -1;
+        ws.paintPanels = {};
+        ws.paintCanvas = {};
+        ws.paintPreviewCanvas = {};
+        ws.paintUndoStack.clear();
+        ws.paintSelImgPath.clear();
+        ws.paintSelCpu = {};
+        if (ws.paintSelTex.id) { UnloadTexture(ws.paintSelTex); ws.paintSelTex = {}; }
+        ws.paintEdgePrevPath.clear();
+        if (ws.paintEdgePrevTex.id) { UnloadTexture(ws.paintEdgePrevTex); ws.paintEdgePrevTex = {}; }
+        ws.paintExportModalOpen = false;
+        ws.paintImportModalOpen = false;
+        ws.paintCustomList.clear();
+        ws.paintImportPrevPath.clear();
+        if (ws.paintImportPrevTex.id) { UnloadTexture(ws.paintImportPrevTex); ws.paintImportPrevTex = {}; }
+        ws.paintStatusMsg.clear();
+        ws.paintStatusT = 0.f;
+        ws.wireConnDropOpen = -1;
+        ws.wirePreviewSwitch.clear();
+        ws.wirePreviewSignals.clear();
+        ws.wirePreviewPose.reset();
+        stopWorkshopWiringAudio();
+        if (ws.thumbTex.id) { UnloadTexture(ws.thumbTex); ws.thumbTex = {}; }
+        if (ws.testRt.id) { UnloadRenderTexture(ws.testRt); ws.testRt = {}; ws.testRtW = ws.testRtH = 0; }
+        ws.thumbTga.clear();
+        ws.hasGeometry = false;
+    };
+    auto showCompAlert = [&](const std::string& msg) {
+        ws.compAlertMsg = msg;
+        ws.compAlertT = 3.0f;
+    };
+    auto loadComponentPreview = [&](const std::string& canonicalFile, bool preserveOrbit = false) {
+        unloadGpuParts(ws.compPreviewGpu);
+        ws.compPreviewModel.reset();
+        ws.compPreviewAps.clear();
+        ws.compPreviewMassKg = 0.f;
+        ws.compActiveFile = canonicalFile;
+        if (canonicalFile.empty() || assets.empty()) return;
+        const std::string relGmf = catalog.modelFor(canonicalFile);
+        if (relGmf.empty()) return;
+        const std::string fullPath = (fs::path(assets) / "Components" / relGmf).string();
+        try {
+            auto mdl = std::make_shared<ra2::GmfModel>(loadGmfFile(fullPath));
+            ws.compPreviewModel = mdl;
+            ws.compPreviewAps = ra2::placer::listAttachPoints(*mdl);
+            ws.compSelectedMountId = ra2::placer::defaultMountId(*mdl);
+            const ComponentStats* cst = catalog.statsFor(canonicalFile);
+            ws.compPreviewMassKg = ra2::placer::computeGmfComponentMassKg(*mdl, cst);
+            wsGmfMassCache[fullPath] = ws.compPreviewMassKg;
+
+            Vec3 bbMin{1e9f, 1e9f, 1e9f}, bbMax{-1e9f, -1e9f, -1e9f};
+            for (const GmfObject& o : mdl->objects) {
+                if ((o.type != 2 && o.type != 24) || o.mesh.verts.empty()) continue;
+                for (const Vec3& v : o.mesh.verts) {
+                    const Vec3 wp = transformPt(o.tm, v);
+                    bbMin = {std::min(bbMin.x, wp.x), std::min(bbMin.y, wp.y), std::min(bbMin.z, wp.z)};
+                    bbMax = {std::max(bbMax.x, wp.x), std::max(bbMax.y, wp.y), std::max(bbMax.z, wp.z)};
+                }
+            }
+            if (bbMin.x < bbMax.x) {
+                ws.cpCenter = {(bbMin.x + bbMax.x) * 0.5f, (bbMin.y + bbMax.y) * 0.5f, -(bbMin.z + bbMax.z) * 0.5f};
+                const float hx = (bbMax.x - bbMin.x) * 0.5f;
+                const float hy = (bbMax.y - bbMin.y) * 0.5f;
+                const float hz = (bbMax.z - bbMin.z) * 0.5f;
+                ws.cpRadius = std::max(0.12f, std::sqrt(hx * hx + hy * hy + hz * hz));
+                if (!preserveOrbit) {
+                    ws.cpYaw = 35.f;
+                    ws.cpPitch = 22.f;
+                    ws.cpDist = std::max(0.45f, ws.cpRadius * 2.9f);
+                }
+            }
+            if (shader.id != 0) {
+                PlacedPart idPart;
+                idPart.componentIndex = 0;
+                idPart.modelPath = fullPath;
+                idPart.model = mdl;
+                idPart.world = Mat4{};
+                const std::string modelDir = fs::path(fullPath).parent_path().string();
+                uploadGmfModel(*mdl, modelDir, assets, shader, idPart.world, ws.compPreviewGpu,
+                               nullptr, &idPart, nullptr, nullptr, nullptr, false,
+                               nullptr, nullptr, cst ? cst->prismaticBody : std::string(),
+                               nullptr, cst ? cst->attachingMesh : std::string(),
+                               cst ? cst->contactMesh : std::string());
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "component preview load failed for %s: %s\n", canonicalFile.c_str(), e.what());
+        }
+    };
+    auto rebuildWorkshopGpuFromBot = [&](bool recenterCamera) {
+        unloadGpuParts(ws.gpu);
+        ws.assembled = {};
+        ws.wirePreviewPose.reset();
+        ws.hasGeometry = ra2::botHasChassisMesh(ws.loadedBot);
+        if (!ws.hasGeometry) {
+            ws.weightKg = 0.f;
+            ws.nonChassisMassKg = 0.f;
+            return;
+        }
+        float totalMass = 0.f;
+        float chassisMass = 0.f;
+        for (const BotComponent& bc : ws.loadedBot.components) {
+            if (bc.type == "Chassis") {
+                const float cm = (bc.armorWeight > 0.f && bc.surfaceArea > 0.f) ? (bc.armorWeight * bc.surfaceArea) : 30.f;
+                chassisMass += cm;
+                totalMass += cm;
+                continue;
+            }
+            const std::string relGmf = catalog.modelFor(bc.file);
+            if (!relGmf.empty()) {
+                totalMass += gmfBodyMassCached((fs::path(assets) / "Components" / relGmf).string(), wsGmfMassCache);
+            }
+        }
+        ws.weightKg = totalMass;
+        ws.nonChassisMassKg = std::max(0.f, totalMass - chassisMass);
+        ws.stockClass = (ws.weightKg < 249.f) ? 0 : (ws.weightKg < 399.f) ? 1 : 2;
+
+        // When previewing a BurstMotor's "Range of motion end", assemble from a temp copy rotated to burstStart + burstEnd.
+        if (ws.burstPreviewEnd && ws.selPlacedComp >= 1 &&
+            ws.selPlacedComp < static_cast<int>(ws.loadedBot.components.size()) &&
+            ws.loadedBot.components[ws.selPlacedComp].type == "BurstMotor") {
+            ra2::Bot previewBot = ws.loadedBot;
+            previewBot.components[ws.selPlacedComp].burstStart += previewBot.components[ws.selPlacedComp].burstEnd;
+            ws.assembled = assembleBot(previewBot, catalog, assets + "/Components");
+        } else {
+            ws.assembled = assembleBot(ws.loadedBot, catalog, assets + "/Components");
+        }
+        Vec3 bbMin{1e9f, 1e9f, 1e9f}, bbMax{-1e9f, -1e9f, -1e9f};
+        for (const PlacedPart& p : ws.assembled.parts) {
+            const BotComponent& comp = ws.loadedBot.components[p.componentIndex];
+            if (!p.model) {
+                if (!comp.hasMesh || comp.mesh.points.empty()) continue;
+                const BotMesh& bm = comp.mesh;
+                for (const Vec3& v : bm.points) {
+                    bbMin = {std::min(bbMin.x, v.x), std::min(bbMin.y, v.y), std::min(bbMin.z, v.z)};
+                    bbMax = {std::max(bbMax.x, v.x), std::max(bbMax.y, v.y), std::max(bbMax.z, v.z)};
+                }
+                if (shader.id == 0) continue;
+                const int rawTriCount = static_cast<int>(bm.indices.size() / 3);
+                Mesh m = newMesh(rawTriCount);
+                for (size_t tri = 0; tri + 2 < bm.indices.size(); tri += 3) {
+                    int idx[3] = {bm.indices[tri], bm.indices[tri + 1], bm.indices[tri + 2]};
+                    const Vec3 &p0 = bm.points[idx[0]], &p1 = bm.points[idx[1]], &p2 = bm.points[idx[2]];
+                    const Vec3 e1{p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
+                    const Vec3 e2{p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
+                    const Vec3 cr{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+                    const Vec3 &n0 = bm.normals[idx[0]], &n1 = bm.normals[idx[1]], &n2 = bm.normals[idx[2]];
+                    const Vec3 navg{n0.x + n1.x + n2.x, n0.y + n1.y + n2.y, n0.z + n1.z + n2.z};
+                    if (cr.x * navg.x + cr.y * navg.y + cr.z * navg.z > 0.f) std::swap(idx[1], idx[2]);
+                    for (int c = 0; c < 3; ++c) {
+                        const size_t k = tri + c;
+                        const int v = idx[c];
+                        m.vertices[k * 3] = bm.points[v].x;
+                        m.vertices[k * 3 + 1] = bm.points[v].y;
+                        m.vertices[k * 3 + 2] = bm.points[v].z;
+                        m.normals[k * 3] = bm.normals[v].x;
+                        m.normals[k * 3 + 1] = bm.normals[v].y;
+                        m.normals[k * 3 + 2] = bm.normals[v].z;
+                        m.texcoords[k * 2] = bm.uvs[v * 2];
+                        m.texcoords[k * 2 + 1] = bm.uvs[v * 2 + 1];
+                    }
+                }
+                UploadMesh(&m, false);
+                GpuPart g;
+                g.model = LoadModelFromMesh(m);
+                g.model.materials[0].shader = shader;
+                if (!comp.chassisTga.empty()) {
+                    g.tex = textureFromTga(comp.chassisTga, true);
+                    g.ownsTex = true;
+                    g.model.materials[0].maps[MATERIAL_MAP_DIFFUSE].texture = g.tex;
+                }
+                g.isChassis = true;
+                g.comp = p.componentIndex;
+                ws.gpu.push_back(g);
+                continue;
+            }
+            const ComponentStats* ust = catalog.statsFor(comp.file);
+            const bool isSmartZone = comp.type == "SmartZone" || (ust && ust->base == "SmartZone");
+            if (isSmartZone) continue;
+            const std::string modelDir = fs::path(p.modelPath).parent_path().string();
+            const size_t before = ws.gpu.size();
+            uploadGmfModel(*p.model, modelDir, assets, shader, p.world, ws.gpu,
+                           nullptr, &p, nullptr, nullptr, nullptr, false,
+                           nullptr, nullptr, ust ? ust->prismaticBody : std::string(),
+                           nullptr, ust ? ust->attachingMesh : std::string(),
+                           ust ? ust->contactMesh : std::string());
+            for (size_t gi = before; gi < ws.gpu.size(); ++gi) {
+                ws.gpu[gi].comp = p.componentIndex;
+            }
+            for (const GmfObject& o : p.model->objects) {
+                if (o.type != 2 || o.mesh.verts.empty()) continue;
+                const Mat4 ow = p.objectWorld(o);
+                for (const Vec3& v : o.mesh.verts) {
+                    const Vec3 wp = transformPt(ow, v);
+                    bbMin = {std::min(bbMin.x, wp.x), std::min(bbMin.y, wp.y), std::min(bbMin.z, wp.z)};
+                    bbMax = {std::max(bbMax.x, wp.x), std::max(bbMax.y, wp.y), std::max(bbMax.z, wp.z)};
+                }
+            }
+        }
+        if (recenterCamera && bbMin.x < bbMax.x) {
+            ws.center = {(bbMin.x + bbMax.x) * 0.5f, (bbMin.y + bbMax.y) * 0.5f, -(bbMin.z + bbMax.z) * 0.5f};
+            const float hx = (bbMax.x - bbMin.x) * 0.5f;
+            const float hy = (bbMax.y - bbMin.y) * 0.5f;
+            const float hz = (bbMax.z - bbMin.z) * 0.5f;
+            ws.radius = std::max(0.6f, std::sqrt(hx * hx + hy * hy + hz * hz));
+            ws.dist = std::max(2.6f, ws.radius * 2.8f);
+        }
+    };
+    auto saveWorkshopOverviewIfDirty = [&]() {
+        if (!ws.dirty || ws.botPath.empty()) return;
+        const std::vector<uint8_t>* thumbPtr = ws.thumbTga.empty() ? nullptr : &ws.thumbTga;
+        const ra2::BotArmorSpec armorSpec{ws.armorId, ws.armorWeight, ws.armorStrength};
+        const ra2::BotArmorSpec* armorPtr = ws.armorDirty ? &armorSpec : nullptr;
+        const std::vector<uint8_t>* skinPtr =
+            (ws.chassisSkinDirty && !ws.loadedBot.components.empty() && !ws.loadedBot.components[0].chassisTga.empty())
+                ? &ws.loadedBot.components[0].chassisTga
+                : nullptr;
+        if (ra2::updateBotOverviewFile(ws.botPath, ws.name, ws.stockClass, ws.orientation, thumbPtr, armorPtr, skinPtr)) {
+            ws.dirty = false;
+            ws.armorDirty = false;
+            ws.chassisSkinDirty = false;
+        }
+    };
+    auto showPaintStatus = [&](const std::string& msg) {
+        ws.paintStatusMsg = msg;
+        ws.paintStatusT = 3.5f;
+    };
+    auto uploadPaintCanvasToGpu = [&](const ra2::paint::RgbaImage& img) {
+        if (headless || img.empty()) return;
+        for (GpuPart& g : ws.gpu) {
+            if (!g.isChassis) continue;
+            if (g.tex.id != 0 && g.ownsTex && g.tex.width == img.w && g.tex.height == img.h) {
+                UpdateTexture(g.tex, img.px.data());
+            } else {
+                if (g.ownsTex && g.tex.id != 0) UnloadTexture(g.tex);
+                void* copyPx = MemAlloc(img.px.size());
+                std::memcpy(copyPx, img.px.data(), img.px.size());
+                Image rimg{copyPx, img.w, img.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+                g.tex = LoadTextureFromImage(rimg);
+                UnloadImage(rimg);
+                if (g.tex.id) SetTextureFilter(g.tex, TEXTURE_FILTER_BILINEAR);
+                g.ownsTex = true;
+                g.model.materials[0].maps[MATERIAL_MAP_DIFFUSE].texture = g.tex;
+            }
+            break;
+        }
+    };
+    auto initWorkshopPaintState = [&](bool clearUndo) {
+        if (ws.loadedBot.components.empty() || ws.loadedBot.components[0].type != "Chassis") {
+            ws.paintPanels = {};
+            ws.paintCanvas = {};
+            ws.paintPreviewActive = false;
+            ws.paintHoverPanel = -1;
+            if (clearUndo) ws.paintUndoStack.clear();
+            return;
+        }
+        ws.paintPanels = ra2::paint::buildChassisPanels(ws.loadedBot.components[0]);
+        ws.paintCanvas = ra2::paint::loadChassisCanvas(ws.loadedBot.components[0].chassisTga);
+        ws.paintPreviewActive = false;
+        ws.paintHoverPanel = -1;
+        if (clearUndo) ws.paintUndoStack.clear();
+    };
+    auto pushPaintUndo = [&]() {
+        if (ws.paintCanvas.empty()) return;
+        if (ws.paintUndoStack.size() >= 20u) {
+            ws.paintUndoStack.erase(ws.paintUndoStack.begin());
+        }
+        ws.paintUndoStack.push_back(ws.paintCanvas);
+    };
+    auto commitPaintCanvasToBot = [&]() {
+        if (ws.loadedBot.components.empty() || ws.loadedBot.components[0].type != "Chassis") return;
+        ws.loadedBot.components[0].chassisTga = ra2::paint::encodeChassisTga(ws.paintCanvas);
+        ws.paintPreviewActive = false;
+        ws.chassisSkinDirty = true;
+        ws.dirty = true;
+        uploadPaintCanvasToGpu(ws.paintCanvas);
+        saveWorkshopOverviewIfDirty();
+    };
+    auto loadPaintSelTexture = [&](const std::string& path) {
+        if (ws.paintSelImgPath == path) return;
+        ws.paintSelImgPath = path;
+        ws.paintSelCpu = {};
+        if (ws.paintSelTex.id) { UnloadTexture(ws.paintSelTex); ws.paintSelTex = {}; }
+        if (path.empty()) return;
+        if (ra2::paint::loadImageFile(path, ws.paintSelCpu) && !ws.paintSelCpu.empty() && !headless) {
+            void* copyPx = MemAlloc(ws.paintSelCpu.px.size());
+            std::memcpy(copyPx, ws.paintSelCpu.px.data(), ws.paintSelCpu.px.size());
+            Image rimg{copyPx, ws.paintSelCpu.w, ws.paintSelCpu.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            ws.paintSelTex = LoadTextureFromImage(rimg);
+            UnloadImage(rimg);
+            if (ws.paintSelTex.id) SetTextureFilter(ws.paintSelTex, TEXTURE_FILTER_BILINEAR);
+        }
+    };
+    auto loadPaintEdgePreview = [&](const std::string& path) {
+        if (ws.paintEdgePrevPath == path) return;
+        ws.paintEdgePrevPath = path;
+        if (ws.paintEdgePrevTex.id) { UnloadTexture(ws.paintEdgePrevTex); ws.paintEdgePrevTex = {}; }
+        if (path.empty() || headless) return;
+        ra2::paint::RgbaImage img;
+        if (ra2::paint::loadImageFile(path, img) && !img.empty()) {
+            void* copyPx = MemAlloc(img.px.size());
+            std::memcpy(copyPx, img.px.data(), img.px.size());
+            Image rimg{copyPx, img.w, img.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            ws.paintEdgePrevTex = LoadTextureFromImage(rimg);
+            UnloadImage(rimg);
+            if (ws.paintEdgePrevTex.id) SetTextureFilter(ws.paintEdgePrevTex, TEXTURE_FILTER_BILINEAR);
+        }
+    };
+    auto loadPaintImportPreview = [&](const std::string& path) {
+        if (ws.paintImportPrevPath == path) return;
+        ws.paintImportPrevPath = path;
+        if (ws.paintImportPrevTex.id) { UnloadTexture(ws.paintImportPrevTex); ws.paintImportPrevTex = {}; }
+        if (path.empty() || headless) return;
+        ra2::paint::RgbaImage img;
+        if (ra2::paint::loadImageFile(path, img) && !img.empty()) {
+            void* copyPx = MemAlloc(img.px.size());
+            std::memcpy(copyPx, img.px.data(), img.px.size());
+            Image rimg{copyPx, img.w, img.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            ws.paintImportPrevTex = LoadTextureFromImage(rimg);
+            UnloadImage(rimg);
+            if (ws.paintImportPrevTex.id) SetTextureFilter(ws.paintImportPrevTex, TEXTURE_FILTER_BILINEAR);
+        }
+    };
+    auto loadWorkshopBot = [&](const std::string& path, int tIdx, int sIdx) {
+        if (ws.testActive && exitTestRobotFn) exitTestRobotFn();
+        clearWorkshopGpu();
+        ws.tab = WorkshopState::Tab::Overview;
+        ws.chassisSub = WorkshopState::ChassisSub::Main;
+        ws.botPath = path;
+        ws.teamIdx = tIdx;
+        ws.slotIdx = sIdx;
+        ws.name.clear();
+        ws.stockClass = 0;
+        ws.weightKg = 0.f;
+        ws.orientation = 0.f;
+        ws.armorId = 1;
+        ws.armorWeight = 12.f;
+        ws.armorStrength = 200.f;
+        ws.chassisSurfaceArea = 0.f;
+        ws.nonChassisMassKg = 0.f;
+        ws.armorDirty = false;
+        ws.chassisSkinDirty = false;
+        ws.dirty = false;
+        ws.dragging = false;
+        ws.draggingRight = false;
+        ws.yaw = 35.f;
+        ws.pitch = 22.f;
+        ws.dist = 3.2f;
+        ws.center = {0.f, 0.25f, 0.f};
+        ws.radius = 1.0f;
+        ws.loadedBot = {};
+        ws.assembled = {};
+        ws.compCat = 1;
+        ws.compStripSel = -1;
+        ws.compStripScroll = 0.f;
+        ws.compStripDragging = false;
+        ws.compStyleIdx = 0;
+        ws.compStyleDropdownOpen = false;
+        ws.compStripDragging = false;
+        ws.placingActive = false;
+        ws.placeHasPos = false;
+        ws.placeSnapHostSlot = -1;
+        ws.placeHasCandidate = false;
+        ws.placeGroup = {};
+        ws.selPlacedComp = -1;
+        ws.burstPreviewEnd = false;
+        ws.gizmoHoverAxis = WorkshopState::GizmoAxis::None;
+        ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+        ws.gizmoFrame = {};
+        ws.gizmoPreview = {};
+        ws.compEditX.clear();
+        ws.compEditY.clear();
+        ws.compEditZ.clear();
+        ws.compEditAng.clear();
+        ws.compEditSyncedIdx = -1;
+        ws.confirmClearCompsModal = false;
+        ws.confirmAutoWireModal = false;
+        try {
+            ws.loadedBot = loadBotFile(path);
+            ws.name = ws.loadedBot.name;
+            ws.nameBeforeEdit = ws.name;
+            ws.stockClass = ws.loadedBot.weightClass;
+            ws.orientation = ws.loadedBot.orientation;
+            ws.thumbTga = ws.loadedBot.thumbTga;
+            for (const BotComponent& bc : ws.loadedBot.components) {
+                if (bc.type == "Chassis") {
+                    ws.armorId = bc.armorId;
+                    ws.armorWeight = bc.armorWeight > 0.f ? bc.armorWeight : 12.f;
+                    ws.armorStrength = bc.armorStrength > 0.f ? bc.armorStrength : 200.f;
+                    ws.chassisSurfaceArea = bc.surfaceArea;
+                    ws.loadedBottomBp = bc.bottomPlate;
+                    ws.loadedTopBp = bc.topPlate;
+                    ws.loadedChassisHeightM = bc.chassisHeight > 0.f ? bc.chassisHeight : ra2::chassis::kDefaultHeightM;
+                    break;
+                }
+            }
+            if (!headless && !ws.thumbTga.empty() && ws.thumbTga.size() >= 18) {
+                ws.thumbTex = textureFromTga(ws.thumbTga, true);
+            }
+            rebuildWorkshopGpuFromBot(true);
+            initWorkshopPaintState(true);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "workshop load failed for %s: %s\n", path.c_str(), e.what());
+        }
+    };
+    auto openStructureDesign = [&]() {
+        ws.sdTool = WorkshopState::OutlineTool::Freeform;
+        ws.sdDragVert = -1;
+        ws.sdCoordError.clear();
+        ws.sdDragHeight = ws.sdDragRadius = ws.sdDragLen = ws.sdDragWid = false;
+        ws.sdDraggingCam = false;
+        ws.sdYaw = 35.f;
+        ws.sdPitch = 22.f;
+        if (ws.hasGeometry && ws.loadedBottomBp.size() >= 3) {
+            ws.sdBottom = ws.loadedBottomBp;
+            ws.sdTop = (ws.loadedTopBp.size() == ws.loadedBottomBp.size()) ? ws.loadedTopBp : ws.loadedBottomBp;
+            ws.sdHeightM = std::clamp(ws.loadedChassisHeightM, ra2::chassis::kMinHeightM, ra2::chassis::kMaxHeightM);
+            ws.sdClosed = true;
+            ws.sdSelVert = 0;
+            ws.sdEditX = TextFormat("%.0f", ws.sdBottom[0].x);
+            ws.sdEditZ = TextFormat("%.0f", ws.sdBottom[0].y);
+        } else {
+            ws.sdBottom.clear();
+            ws.sdTop.clear();
+            ws.sdHeightM = ra2::chassis::kDefaultHeightM;
+            ws.sdCircleRadius = 200.f;
+            ws.sdRectLength = 300.f;
+            ws.sdRectWidth = 250.f;
+            ws.sdClosed = false;
+            ws.sdSelVert = -1;
+            ws.sdEditX.clear();
+            ws.sdEditZ.clear();
+        }
+        ws.sdPreviewDirty = true;
+        ws.chassisSub = WorkshopState::ChassisSub::Structure1;
+    };
+    auto rebuildStructurePreviewGpu = [&]() {
+        unloadGpuParts(ws.sdPreviewGpu);
+        ws.sdPreviewDirty = false;
+        if (!ws.sdClosed || ws.sdBottom.size() < 3 || ws.sdTop.size() != ws.sdBottom.size()) return;
+        ra2::chassis::BuiltChassis built;
+        if (!ra2::chassis::buildChassisGeometry(ws.sdBottom, ws.sdTop, ws.sdHeightM, built)) return;
+        if (shader.id == 0 || built.mesh.indices.size() < 3) return;
+        const int triCount = static_cast<int>(built.mesh.indices.size() / 3);
+        Mesh m = newMesh(triCount);
+        Vec3 bbMin{1e9f, 1e9f, 1e9f}, bbMax{-1e9f, -1e9f, -1e9f};
+        for (size_t tri = 0; tri + 2 < built.mesh.indices.size(); tri += 3) {
+            int idx[3] = {built.mesh.indices[tri], built.mesh.indices[tri + 1], built.mesh.indices[tri + 2]};
+            const Vec3 &p0 = built.mesh.points[idx[0]], &p1 = built.mesh.points[idx[1]], &p2 = built.mesh.points[idx[2]];
+            const Vec3 e1{p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
+            const Vec3 e2{p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
+            const Vec3 cr{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+            const Vec3 &n0 = built.mesh.normals[idx[0]], &n1 = built.mesh.normals[idx[1]], &n2 = built.mesh.normals[idx[2]];
+            const Vec3 navg{n0.x + n1.x + n2.x, n0.y + n1.y + n2.y, n0.z + n1.z + n2.z};
+            if (cr.x * navg.x + cr.y * navg.y + cr.z * navg.z > 0.f) std::swap(idx[1], idx[2]);
+            for (int c = 0; c < 3; ++c) {
+                const size_t k = tri + c;
+                const int v = idx[c];
+                const Vec3& pt = built.mesh.points[v];
+                m.vertices[k * 3] = pt.x;
+                m.vertices[k * 3 + 1] = pt.y;
+                m.vertices[k * 3 + 2] = pt.z;
+                m.normals[k * 3] = built.mesh.normals[v].x;
+                m.normals[k * 3 + 1] = built.mesh.normals[v].y;
+                m.normals[k * 3 + 2] = built.mesh.normals[v].z;
+                m.texcoords[k * 2] = built.mesh.uvs[v * 2];
+                m.texcoords[k * 2 + 1] = built.mesh.uvs[v * 2 + 1];
+                bbMin = {std::min(bbMin.x, pt.x), std::min(bbMin.y, pt.y), std::min(bbMin.z, pt.z)};
+                bbMax = {std::max(bbMax.x, pt.x), std::max(bbMax.y, pt.y), std::max(bbMax.z, pt.z)};
+            }
+        }
+        UploadMesh(&m, false);
+        GpuPart g;
+        g.model = LoadModelFromMesh(m);
+        g.model.materials[0].shader = shader;
+        g.model.materials[0].maps[MATERIAL_MAP_DIFFUSE].texture =
+            Texture2D{rlGetTextureIdDefault(), 1, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+        g.model.materials[0].maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
+        g.isChassis = true;
+        ws.sdPreviewGpu.push_back(g);
+        if (bbMin.x < bbMax.x) {
+            ws.sdCenter = {(bbMin.x + bbMax.x) * 0.5f, (bbMin.y + bbMax.y) * 0.5f, -(bbMin.z + bbMax.z) * 0.5f};
+            const float hx = (bbMax.x - bbMin.x) * 0.5f;
+            const float hy = (bbMax.y - bbMin.y) * 0.5f;
+            const float hz = (bbMax.z - bbMin.z) * 0.5f;
+            ws.sdRadius = std::max(0.25f, std::sqrt(hx * hx + hy * hy + hz * hz));
+            if (ws.sdDist < ws.sdRadius * 1.1f || ws.sdDist > ws.sdRadius * 7.f) {
+                ws.sdDist = std::max(1.2f, ws.sdRadius * 3.0f);
+            }
+        }
+    };
+    auto commitStructureDesign = [&]() -> bool {
+        if (!ws.sdClosed) return false;
+        std::string err;
+        ra2::chassis::BuiltChassis built;
+        if (!ra2::chassis::buildChassisGeometry(ws.sdBottom, ws.sdTop, ws.sdHeightM, built, &err)) {
+            showHqToast(err.empty() ? "Invalid chassis outline" : err);
+            return false;
+        }
+        saveWorkshopOverviewIfDirty();
+        const float estWeight = ws.nonChassisMassKg + ws.armorWeight * built.surfaceArea;
+        const int newCls = (estWeight < 249.f) ? 0 : (estWeight < 399.f) ? 1 : 2;
+        const ra2::BotArmorSpec armorSpec{ws.armorId, ws.armorWeight, ws.armorStrength};
+        if (!ra2::saveBotChassisStructureFile(ws.botPath, ws.sdBottom, ws.sdTop, ws.sdHeightM, armorSpec, newCls)) {
+            showHqToast("Failed to save chassis");
+            return false;
+        }
+        const int keepTeam = ws.teamIdx;
+        const int keepSlot = ws.slotIdx;
+        const std::string keepPath = ws.botPath;
+        loadWorkshopBot(keepPath, keepTeam, keepSlot);
+        ws.tab = WorkshopState::Tab::Chassis;
+        ws.chassisSub = WorkshopState::ChassisSub::Main;
+        refreshHqSlotViews();
+        showHqToast("Chassis saved");
+        return true;
+    };
     auto lower = [](std::string s) {
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return s;
@@ -5167,6 +6670,7 @@ int main(int argc, char** argv) {
     } crowdAudio;
     std::uint32_t audioRngState = 0x5A17BEEFu;
     float lastCritSfxT = -1.f;
+    float lastPropClatterT = -1.f;
     auto nextAudioRand01 = [&]() -> float {
         audioRngState ^= audioRngState << 13;
         audioRngState ^= audioRngState >> 17;
@@ -5177,16 +6681,40 @@ int main(int argc, char** argv) {
         const size_t idx = static_cast<size_t>(nextAudioRand01() * static_cast<float>(list.size())) % list.size();
         return list[idx];
     };
+    auto stopAllCheatbotAudio = [&]() {
+        for (auto& st : sim) {
+            for (auto& fl : st.flamers) {
+                if (fl.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(fl.loopId);
+                    fl.loopId = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+            }
+            for (auto& hv : st.hovers) {
+                if (hv.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(hv.loopId);
+                    hv.loopId = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+            }
+            for (auto& mg : st.magnets) {
+                if (mg.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(mg.loopId);
+                    mg.loopId = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+            }
+        }
+    };
     auto startDrop = [&]() {
         setCrashStage("startDrop");
         showPauseMenu = false;
         shutdownArenaScript();
+        stopAllCheatbotAudio();
         motorAudio.destroyAll(audio);
         crowdAudio.destroyAll(audio);
         announcerQueue.clear();
         audio.stopAnnouncer();
         matchEndAnnounced = false;
         lastCritSfxT = -1.f;
+        lastPropClatterT = -1.f;
         physics = std::make_unique<ra2::sim::PhysicsWorld>();
         const int nSlots = static_cast<int>(slots.size());
         decalFlushCursor = 0;
@@ -5249,6 +6777,17 @@ int main(int argc, char** argv) {
                 if (bid != ra2::sim::kInvalidBody && d.dashpotStiffness > 0.f)
                     physics->addAngularDashpot(bid, d.dashpotStiffness, d.dashpotDampingRatio,
                                                d.dashpotStiffness * 1.25f, 0.38f);
+                if (bid != ra2::sim::kInvalidBody && !d.obstacleSoundPath.empty()) {
+                    const int tag = arenaScriptHost.registerSoundTag(d.obstacleSoundPath);
+                    if (tag >= 0) {
+                        ra2::sim::PhysicsWorld::ArenaSubMaterial sub;
+                        sub.hasOverride = true;
+                        sub.materialKind = 0;
+                        sub.damageScale = 0.f;
+                        sub.soundTag = tag;
+                        physics->setArenaBodySubMaterial(bid, sub);
+                    }
+                }
                 arenaDynBodies.push_back(bid);
             }
             for (const auto& dp : arena.disabledPairs) {
@@ -5565,6 +7104,114 @@ int main(int argc, char** argv) {
                              static_cast<int>(st.drives.size()));
             }
             // Precompile drive links & body draw grouping for zero-alloc simulation + rendering.
+            {
+                bool needsCheatAsm = false;
+                for (int ci = 1; ci < n; ++ci) {
+                    const std::string& ty = s.bot.components[ci].type;
+                    if (ty == "Cannon" || ty == "Flamethrower" || ty == "Hovercraft" || ty == "Magnet") {
+                        needsCheatAsm = true;
+                        break;
+                    }
+                }
+                if (needsCheatAsm) {
+                    const AssembledBot cAsm = assembleBot(s.bot, catalog, assets + "/Components");
+                    auto ra2ToJoltLocal = [&](Vec3 v) -> ra2::sim::V3 {
+                        const Vec3 r = transformPt(s.chassisRot, v);
+                        return {r.x, r.y, -r.z};
+                    };
+                    auto compileLinksForComp = [&](int compIdx, std::vector<Drive::CompiledLink>& outLinks) {
+                        std::vector<std::pair<int, int>> pairs;
+                        for (const BotLink& l : s.bot.links) {
+                            if (l.component != compIdx || l.control < 0) continue;
+                            const int idx = (l.control << 4) | (l.axis & 0xF);
+                            if (idx < 0) continue;
+                            int pid = -1;
+                            for (size_t pi = 0; pi < pairs.size(); ++pi) {
+                                if (pairs[pi].first == l.control && pairs[pi].second == l.axis) { pid = static_cast<int>(pi); break; }
+                            }
+                            if (pid < 0) { pid = static_cast<int>(pairs.size()); pairs.push_back({l.control, l.axis}); }
+                            const float sg = l.invert ? -1.f : 1.f;
+                            auto addRole = [&](std::uint8_t role) {
+                                outLinks.push_back({idx, sg, static_cast<std::uint8_t>(pid), role});
+                            };
+                            if (l.function.find("Fire") != std::string::npos) addRole(2);
+                            if (l.function.find("Backward") != std::string::npos) addRole(4);
+                            else if (l.function.find("Forward") != std::string::npos) addRole(3);
+                            if (l.function.find("Right") != std::string::npos) addRole(6);
+                            else if (l.function.find("Left") != std::string::npos) addRole(5);
+                            if (l.function.find("Attract") != std::string::npos) addRole(0);
+                            else if (l.function.find("Repel") != std::string::npos) addRole(1);
+                        }
+                    };
+                    for (const PlacedPart& pp : cAsm.parts) {
+                        if (pp.componentIndex < 1 || pp.componentIndex >= n) continue;
+                        const BotComponent& bc = s.bot.components[pp.componentIndex];
+                        const ComponentStats* cst = catalog.statsFor(bc.file);
+                        Mat4 rotOnly = pp.world;
+                        rotOnly.m[3][0] = rotOnly.m[3][1] = rotOnly.m[3][2] = 0.f;
+                        const int bIdx = (pp.componentIndex < static_cast<int>(st.bodyOfComp.size()) &&
+                                          st.bodyOfComp[pp.componentIndex] >= 0 &&
+                                          st.bodyOfComp[pp.componentIndex] < static_cast<int>(st.simBodies.size()) &&
+                                          st.simBodies[st.bodyOfComp[pp.componentIndex]] != ra2::sim::kInvalidBody)
+                                             ? st.bodyOfComp[pp.componentIndex]
+                                             : 0;
+                        const ra2::sim::BodyId hostBid = st.simBodies[bIdx];
+                        if (bc.type == "Cannon" || (cst && cst->base == "Cannon")) {
+                            BotSimState::CannonState cs;
+                            cs.comp = pp.componentIndex;
+                            cs.bodyIdx = bIdx;
+                            cs.localMuzzle = ra2ToJoltLocal(transformPt(pp.world, {0.f, 0.40f, -0.50f}));
+                            const Vec3 dirR = transformPt(rotOnly, {0.f, 0.f, -1.f});
+                            cs.localDir = ra2ToJoltLocal(dirR);
+                            cs.airRate = (cst && std::fabs(cst->airRate) > 0.f) ? std::fabs(cst->airRate) : 100.f;
+                            cs.fireSound = (cst && !cst->fireSound.empty()) ? cst->fireSound : "sounds\\cannon_fire.wav";
+                            for (int gi = 0; gi < static_cast<int>(s.gpu.size()); ++gi) {
+                                if (s.gpu[gi].comp == pp.componentIndex && s.gpu[gi].isCannonBall) {
+                                    cs.ballGpuIdx = gi;
+                                    break;
+                                }
+                            }
+                            compileLinksForComp(pp.componentIndex, cs.compiledLinks);
+                            st.cannons.push_back(std::move(cs));
+                        } else if (bc.type == "Flamethrower" || (cst && cst->base == "Flamethrower")) {
+                            BotSimState::FlamerState fs;
+                            fs.comp = pp.componentIndex;
+                            fs.bodyIdx = bIdx;
+                            fs.localNozzle = ra2ToJoltLocal(transformPt(pp.world, {0.f, 0.176f, -0.90f}));
+                            fs.localDir = ra2ToJoltLocal(transformPt(rotOnly, {0.f, 0.f, -1.f}));
+                            fs.airRate = (cst && std::fabs(cst->airRate) > 0.f) ? std::fabs(cst->airRate) : 100.f;
+                            fs.elecRate = (cst && std::fabs(cst->elecRate) > 0.f) ? std::fabs(cst->elecRate) : 100.f;
+                            fs.fireSound = (cst && !cst->fireSound.empty()) ? cst->fireSound : "sounds\\flame_thrower.wav";
+                            compileLinksForComp(pp.componentIndex, fs.compiledLinks);
+                            st.flamers.push_back(std::move(fs));
+                        } else if (bc.type == "Hovercraft" || (cst && cst->base == "Hovercraft")) {
+                            BotSimState::HoverState hs;
+                            hs.comp = pp.componentIndex;
+                            hs.bodyIdx = bIdx;
+                            hs.fireSound = (cst && !cst->fireSound.empty()) ? cst->fireSound : "sounds\\hovercraft.wav";
+                            const float hPower = (cst && cst->speed > 0.f) ? cst->speed : 14.f;
+                            const float hAir = (cst && std::fabs(cst->airRate) > 0.f) ? std::fabs(cst->airRate) : 20.f;
+                            const ra2::sim::V3 lPos = ra2ToJoltLocal(transformPt(pp.world, {0.f, 0.f, 0.f}));
+                            const ra2::sim::V3 lFwd = ra2ToJoltLocal(transformPt(rotOnly, {0.f, 0.f, -1.f}));
+                            const ra2::sim::V3 lUp = ra2ToJoltLocal(transformPt(rotOnly, {0.f, 1.f, 0.f}));
+                            hs.hoverId = physics->addHovercraft(hostBid, lPos, lFwd, lUp, hPower, i, hAir);
+                            compileLinksForComp(pp.componentIndex, hs.compiledLinks);
+                            st.hovers.push_back(std::move(hs));
+                        } else if (bc.type == "Magnet" || (cst && cst->base == "Magnet")) {
+                            BotSimState::MagnetState ms;
+                            ms.comp = pp.componentIndex;
+                            ms.bodyIdx = bIdx;
+                            ms.localPos = ra2ToJoltLocal(transformPt(pp.world, {0.f, 0.f, -0.20f}));
+                            ms.localAxis = ra2ToJoltLocal(transformPt(rotOnly, {0.f, 0.f, -1.f}));
+                            ms.fireSound = (cst && !cst->fireSound.empty()) ? cst->fireSound : "sounds\\magnet.wav";
+                            const float mElec = (cst && std::fabs(cst->elecRate) > 0.f) ? std::fabs(cst->elecRate) : 600.f;
+                            ms.magnetId = physics->addMagnet(hostBid, ms.localPos, ms.localAxis, i, mElec);
+                            compileLinksForComp(pp.componentIndex, ms.compiledLinks);
+                            st.magnets.push_back(std::move(ms));
+                        }
+                    }
+                }
+            }
             for (Drive& d : st.drives) {
                 std::vector<std::pair<int, int>> pairs;
                 for (const BotLink& l : s.bot.links) {
@@ -5615,7 +7262,7 @@ int main(int argc, char** argv) {
                     if (rit != steerBodyToRoll.end() && g.comp != st.steerRolls[rit->second].steerComp)
                         st.partSteerRoll[gi] = rit->second;
                 }
-                if (g.kind == 0 && !g.translucent && !g.isInternalHidden) st.opaqueByBody[bIdx].push_back(gi);
+                if (g.kind == 0 && !g.translucent && !g.isInternalHidden && !g.isCannonBall) st.opaqueByBody[bIdx].push_back(gi);
             }
             auto texIdOf = [](const GpuPart& g) -> unsigned int {
                 return g.model.materialCount > 0 ? g.model.materials[0].maps[MATERIAL_MAP_DIFFUSE].texture.id : 0u;
@@ -5967,6 +7614,41 @@ int main(int argc, char** argv) {
                 physics->setHingeMotor(d.hinge, motorSign * t * d.speed, t == 0.f && d.freewheel ? power * 0.5f : power, throttleFrac);
             }
         }
+        auto evalCheatPair = [&](const std::vector<Drive::CompiledLink>& links, std::uint8_t rPos, std::uint8_t rNeg) {
+            float total = 0.f;
+            for (const auto& cl : links) {
+                if (cl.role != rPos && cl.role != rNeg) continue;
+                if (cl.sigIdx < 0 || cl.sigIdx >= static_cast<int>(signal.size())) continue;
+                const float mag = std::max(0.f, signal[cl.sigIdx] * cl.sign);
+                total += (cl.role == rNeg) ? -mag : mag;
+            }
+            return std::clamp(total, -1.f, 1.f);
+        };
+        auto evalCheatFire = [&](const std::vector<Drive::CompiledLink>& links) {
+            for (const auto& cl : links) {
+                if (cl.role != 2) continue;
+                if (cl.sigIdx >= 0 && cl.sigIdx < static_cast<int>(signal.size()) && std::fabs(signal[cl.sigIdx]) > 0.25f)
+                    return std::clamp(std::fabs(signal[cl.sigIdx]), 0.f, 1.f);
+            }
+            return 0.f;
+        };
+        for (auto& cs : sim[slot].cannons) {
+            cs.fireCmd = !cs.detached && (evalCheatFire(cs.compiledLinks) > 0.5f);
+        }
+        for (auto& fl : sim[slot].flamers) {
+            fl.cmdMag = fl.detached ? 0.f : evalCheatFire(fl.compiledLinks);
+        }
+        for (auto& hv : sim[slot].hovers) {
+            if (hv.detached || hv.hoverId < 0) continue;
+            hv.fwd = evalCheatPair(hv.compiledLinks, 3, 4);
+            hv.turn = evalCheatPair(hv.compiledLinks, 5, 6);
+            physics->setHovercraftInput(hv.hoverId, hv.fwd, hv.turn);
+        }
+        for (auto& mg : sim[slot].magnets) {
+            if (mg.detached || mg.magnetId < 0) continue;
+            mg.strength = evalCheatPair(mg.compiledLinks, 0, 1);
+            physics->setMagnetInput(mg.magnetId, mg.strength);
+        }
     };
     const bool dbgBurst = std::getenv("RA2_DBGBURST") != nullptr;
     auto logBurstTransitions = [&]() {
@@ -6012,7 +7694,9 @@ int main(int argc, char** argv) {
         }
     };
     auto pollWeaponFireAudio = [&]() {
-        if (!audio.isEnabled() || !physics || screen != Scr::Match || showControls) return;
+        const bool liveArenaSim = (screen == Scr::Match ||
+                                   (screen == Scr::Workshop && ws.tab == WorkshopState::Tab::TestRobot && ws.testActive));
+        if (!audio.isEnabled() || !physics || !liveArenaSim || showControls) return;
         const float slowPitch = (kTimeScales[timeScaleIdx] < 1.f) ? std::max(0.60f, kTimeScales[timeScaleIdx]) : 1.f;
         for (size_t s = 0; s < sim.size(); ++s) {
             if (sim[s].eliminated) continue;
@@ -6071,8 +7755,18 @@ int main(int argc, char** argv) {
         return sig;
     };
     auto keySignals = [&](int slot) {
+        std::map<int, bool>& swState = sim[slot].switchStates;
         return makeSignals(slot, [&](const BotControl& c) {
-            auto down = [&](size_t k) { return k < c.keys.size() && IsKeyDown(diToRaylib(c.keys[k])); };
+            const int id = c.kind[0], ax = c.kind[1] & 0xF;
+            const int idx = (id << 4) | ax;
+            if (c.kind[2] == ra2::wiring::kCtrlSwitch) {
+                if (!c.keys.empty() && c.keys[0] > 0) {
+                    const int rk = diToRaylib(c.keys[0]);
+                    if (rk != KEY_NULL && IsKeyPressed(rk)) swState[idx] = !swState[idx];
+                }
+                return swState[idx] ? 1.f : 0.f;
+            }
+            auto down = [&](size_t k) { return k < c.keys.size() && c.keys[k] > 0 && IsKeyDown(diToRaylib(c.keys[k])); };
             return c.keys.size() >= 2 ? (down(0) ? 1.f : 0.f) - (down(1) ? 1.f : 0.f) : (down(0) ? 1.f : 0.f);
         });
     };
@@ -6319,7 +8013,7 @@ int main(int argc, char** argv) {
         frameRepathBudget.store(headless ? 16 : 8, std::memory_order_relaxed);
         activeAiSlots.clear();
         for (size_t k = 0; k < sim.size(); ++k) {
-            if (sim[k].drives.empty()) continue;
+            if (sim[k].drives.empty() && !sim[k].hasAnyCheatbotActuator()) continue;
             if (sim[k].eliminated || (matchOver && static_cast<int>(k) != winnerSlot)) continue;
             if (allowSlot0Player && k == 0 && !autoDrive && !slots[0].isAi) continue;
             activeAiSlots.push_back(static_cast<int>(k));
@@ -6333,7 +8027,7 @@ int main(int argc, char** argv) {
             for (int ai = 0; ai < nAi; ++ai) computeAiSignalsForSlot(activeAiSlots[ai], dt);
         }
         for (size_t k = 0; k < sim.size(); ++k) {
-            if (sim[k].drives.empty()) continue;
+            if (sim[k].drives.empty() && !sim[k].hasAnyCheatbotActuator()) continue;
             if (sim[k].eliminated || (matchOver && static_cast<int>(k) != winnerSlot)) {
                 applyDrive(static_cast<int>(k), kZeroSignals);
             } else if (allowSlot0Player && k == 0 && !autoDrive && !slots[0].isAi) {
@@ -6454,6 +8148,12 @@ int main(int argc, char** argv) {
             if (d.burst >= 0) physics->setBurstMotorHpScale(d.burst, sc);
             if (d.wheel >= 0) physics->setWheelHpScale(d.wheel, sc);
             if (d.hinge >= 0 && d.burst < 0 && d.wheel < 0) physics->setHingeHpScale(d.hinge, sc);
+        }
+        for (const auto& hv : st.hovers) {
+            if (!hv.detached && hv.hoverId >= 0) physics->setHovercraftHpScale(hv.hoverId, st.combat.compHpScale(hv.comp));
+        }
+        for (const auto& mg : st.magnets) {
+            if (!mg.detached && mg.magnetId >= 0) physics->setMagnetHpScale(mg.magnetId, st.combat.compHpScale(mg.comp));
         }
     };
     auto compWorldPos = [&](int botIdx, int compIdx) -> Vec3 {
@@ -6590,6 +8290,42 @@ int main(int argc, char** argv) {
             const int zc = s.zones[zi].comp;
             if (zc >= 0 && zc < nComps && st.combat.comps[zc].detachState != 0) {
                 physics->disableZone(st.botZoneIds[zi]);
+            }
+        }
+        for (auto& cs : st.cannons) {
+            if (!cs.detached && cs.comp >= 0 && cs.comp < nComps && st.combat.comps[cs.comp].detachState != 0) {
+                cs.detached = true;
+                cs.fireCmd = false;
+            }
+        }
+        for (auto& fl : st.flamers) {
+            if (!fl.detached && fl.comp >= 0 && fl.comp < nComps && st.combat.comps[fl.comp].detachState != 0) {
+                fl.detached = true;
+                fl.cmdMag = 0.f;
+                if (fl.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(fl.loopId);
+                    fl.loopId = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+            }
+        }
+        for (auto& hv : st.hovers) {
+            if (!hv.detached && hv.comp >= 0 && hv.comp < nComps && st.combat.comps[hv.comp].detachState != 0) {
+                hv.detached = true;
+                if (hv.hoverId >= 0) physics->disableHovercraft(hv.hoverId);
+                if (hv.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(hv.loopId);
+                    hv.loopId = ra2::audio::AudioEngine::kInvalidLoop;
+                }
+            }
+        }
+        for (auto& mg : st.magnets) {
+            if (!mg.detached && mg.comp >= 0 && mg.comp < nComps && st.combat.comps[mg.comp].detachState != 0) {
+                mg.detached = true;
+                if (mg.magnetId >= 0) physics->disableMagnet(mg.magnetId);
+                if (mg.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                    audio.destroyLoop(mg.loopId);
+                    mg.loopId = ra2::audio::AudioEngine::kInvalidLoop;
+                }
             }
         }
 
@@ -6821,7 +8557,9 @@ int main(int argc, char** argv) {
             float priority = 0.f;
         };
         std::vector<PendingImpactSfx> pendingImpactSfx;
-        const bool playCombatAudio = audio.isEnabled() && screen == Scr::Match && !showControls;
+        const bool liveArenaSim = (screen == Scr::Match ||
+                                   (screen == Scr::Workshop && ws.tab == WorkshopState::Tab::TestRobot && ws.testActive));
+        const bool playCombatAudio = audio.isEnabled() && liveArenaSim && !showControls;
         const float slowPitch = (kTimeScales[timeScaleIdx] < 1.f) ? std::max(0.60f, kTimeScales[timeScaleIdx]) : 1.f;
         const Vec3 lisPos = audio.listenerPos();
         const Vec3 lisRight = audio.listenerRight();
@@ -6836,7 +8574,7 @@ int main(int argc, char** argv) {
         auto applyOneDir = [&](int atkBot, int atkComp, ra2::sim::BodyId atkBody, bool atkStatic,
                                int atkArenaMatKind, float atkArenaDmgScale, int atkArenaSoundTag,
                                int tgtBot, int tgtComp, float closingSpeed, float impulseJ,
-                               Vec3 impactPt, Vec3 normalAtkToTgt) {
+                               Vec3 impactPt, Vec3 normalAtkToTgt, bool atkIsCannonBall = false) {
             if (tgtBot < 0 || tgtBot >= static_cast<int>(sim.size())) return;
             auto& tgtState = sim[tgtBot];
             const bool tgtEliminated = tgtState.eliminated;
@@ -6864,19 +8602,32 @@ int main(int argc, char** argv) {
             // Arena::vt[6] sub-material override (e.g. SetSubMaterial/SetSubMaterialSound): dmg = impulseJ * scale, bypasses Rubber immunity.
             const bool hasArenaSubOverride = (atkBot < 0 && atkArenaDmgScale >= 0.f);
             float dmg = 0.f;
-            if (hasArenaSubOverride) {
+            if (atkIsCannonBall) {
+                // Ghidra-verified Cannon::vt[6] (0x00503c30): J_calibrated * 0.8 + 2.0 * relSpeed.
+                dmg = impulseJ * 0.8f + 2.0f * closingSpeed;
+                if (playCombatAudio && closingSpeed >= 1.2f && (matchElapsed - tgtState.lastImpactSfxT) >= 0.08f) {
+                    const auto da = ra2::audio::computeDamageAudio(std::max(25.f, dmg), closingSpeed, true, false, nextAudioRand01());
+                    queueImpactSfx("sounds\\cannon_ball.wav", impactPt, std::max(0.65f, da.volume),
+                                   da.pitch * slowPitch, 9.0f, 70.f, 0.35f);
+                    tgtState.lastImpactSfxT = matchElapsed;
+                }
+            } else if (hasArenaSubOverride) {
                 (void)atkArenaMatKind;
                 dmg = impulseJ * atkArenaDmgScale;
             } else {
                 dmg = ra2::combat::computeImpactDamage(
                     atkSpec, tgtMat, closingSpeed, impulseJ, normalAtkToTgt, atkQuat);
             }
-            if (hasArenaSubOverride && dmg > 0.5f && playCombatAudio &&
+            const bool wantObstaclePropSfx = (hasArenaSubOverride && atkArenaDmgScale == 0.f && closingSpeed >= 1.2f);
+            if (hasArenaSubOverride && (dmg > 0.5f || wantObstaclePropSfx) && playCombatAudio &&
                 atkArenaSoundTag >= 0 && atkArenaSoundTag < static_cast<int>(arenaScriptHost.soundTags.size()) &&
                 (matchElapsed - tgtState.lastImpactSfxT) >= 0.14f) {
                 const auto da = ra2::audio::computeDamageAudio(std::max(15.f, dmg), closingSpeed, true, false, nextAudioRand01());
+                const float vol = (dmg > 0.5f)
+                    ? std::max(0.45f, da.volume)
+                    : std::clamp(0.24f + closingSpeed * 0.12f, 0.25f, 0.85f);
                 queueImpactSfx(arenaScriptHost.soundTags[atkArenaSoundTag], impactPt,
-                               std::max(0.45f, da.volume), da.pitch * slowPitch, 8.0f, 65.f, 0.2f);
+                               vol, da.pitch * slowPitch, 8.0f, 65.f, 0.2f);
                 tgtState.lastImpactSfxT = matchElapsed;
             }
             if (dmg < ra2::combat::kMinDamageThreshold) {
@@ -7039,17 +8790,30 @@ int main(int argc, char** argv) {
         };
 
         for (const auto& ev : impacts) {
+            if (ev.botA < 0 && ev.botB < 0) {
+                if (playCombatAudio && ev.closingSpeed >= 1.6f && (matchElapsed - lastPropClatterT) >= 0.12f) {
+                    const int sTag = (ev.arenaSoundTagA >= 0) ? ev.arenaSoundTagA : ev.arenaSoundTagB;
+                    if (sTag >= 0 && sTag < static_cast<int>(arenaScriptHost.soundTags.size())) {
+                        const auto da = ra2::audio::computeDamageAudio(0.f, ev.closingSpeed, true, false, nextAudioRand01());
+                        const float vol = std::clamp(0.18f + ev.closingSpeed * 0.10f, 0.18f, 0.72f);
+                        queueImpactSfx(arenaScriptHost.soundTags[sTag], {ev.point.x, ev.point.y, ev.point.z},
+                                       vol, da.pitch * slowPitch, 8.0f, 55.f, 0.05f);
+                        lastPropClatterT = matchElapsed;
+                    }
+                }
+                continue;
+            }
             if (ev.staticA && ev.staticB) continue;
-            if (ev.botA >= 0 && ev.botA == ev.botB) continue;
+            if (!(ev.isCannonBallA || ev.isCannonBallB) && ev.botA >= 0 && ev.botA == ev.botB) continue;
             const Vec3 pt{ev.point.x, ev.point.y, ev.point.z};
             const Vec3 nAB{ev.normal.x, ev.normal.y, ev.normal.z};
             const Vec3 nBA{-ev.normal.x, -ev.normal.y, -ev.normal.z};
             applyOneDir(ev.botA, ev.compA, ev.bodyA, ev.staticA,
                         ev.arenaMatKindA, ev.arenaDamageScaleA, ev.arenaSoundTagA,
-                        ev.botB, ev.compB, ev.closingSpeed, ev.impulseJ, pt, nAB);
+                        ev.botB, ev.compB, ev.closingSpeed, ev.impulseJ, pt, nAB, ev.isCannonBallA);
             applyOneDir(ev.botB, ev.compB, ev.bodyB, ev.staticB,
                         ev.arenaMatKindB, ev.arenaDamageScaleB, ev.arenaSoundTagB,
-                        ev.botA, ev.compA, ev.closingSpeed, ev.impulseJ, pt, nBA);
+                        ev.botA, ev.compA, ev.closingSpeed, ev.impulseJ, pt, nBA, ev.isCannonBallB);
         }
         for (const auto& [bIdx, cIdx] : pendingFractures) {
             detachBotComponent(bIdx, cIdx);
@@ -7451,6 +9215,344 @@ int main(int argc, char** argv) {
         } else startDrop();
         if (headless) return 0;
     }
+    struct TestObstacleDef {
+        const char* label;
+        const char* relGmf;
+        const char* soundPath;
+    };
+    static constexpr TestObstacleDef kTestObstacles[6] = {
+        {"None",    "",                                 ""},
+        {"Crates",  "Arenas/crates/crates.gmf",         "Sounds\\crate.wav"},
+        {"Blocks",  "Arenas/cinderblocks/blocks.gmf",   "Sounds\\cinderblock2.wav"},
+        {"Barrels", "Arenas/barrels/barrels.gmf",       "Sounds\\barrel_collision2.wav"},
+        {"Cones",   "Arenas/cones/cones.gmf",           "Sounds\\cone.wav"},
+        {"Ramps",   "Arenas/ramps/ramps.gmf",           ""},
+    };
+    auto enterTestRobot = [&](int obstacleIdx) -> bool {
+        if (!ws.hasGeometry || ws.botPath.empty()) return false;
+        saveWorkshopOverviewIfDirty();
+        stopWorkshopWiringAudio();
+        if (!musicPreviewActive && audio.isEnabled() && !audio.currentMusicKey().empty()) {
+            audio.stopMusic();
+        }
+        if (!ws.testActive) {
+            ws.testSavedArenaPath = arena.sourcePath;
+            ws.testSavedMatchType = matchType;
+            ws.testSavedHazards = hazardsEnabled;
+            ws.testSavedCamMode = camMode;
+            ws.testSavedFocus = focus;
+            ws.testSavedYaw = yaw;
+            ws.testSavedPitch = pitch;
+            ws.testSavedDist = dist;
+            ws.testSavedAutoOrbit = autoOrbit;
+            ws.testSavedTimeScaleIdx = timeScaleIdx;
+            ws.testSavedSlots.clear();
+            ws.testSavedSlots.reserve(slots.size());
+            for (const Slot& s : slots) {
+                ws.testSavedSlots.push_back({s.path, s.mode, s.team, s.isAi, s.spawn, s.loaded});
+            }
+        }
+        ws.testActive = true;
+        ws.testObstacleIdx = std::clamp(obstacleIdx, 0, 5);
+        matchType = MatchType::Deathmatch;
+        hazardsEnabled = true;
+        timeScaleIdx = 2;
+        showControls = false;
+        showPauseMenu = false;
+
+        const fs::path practicePath = fs::path(assets) / "Arenas" / "practice arena" / "practice_arena.gmf";
+        if (!loadArenaScene(practicePath.string(), assets, shader, arena)) {
+            showCompAlert("Failed to load Practice Arena.");
+            return false;
+        }
+        if (ws.testObstacleIdx > 0) {
+            const fs::path obsPath = fs::path(assets) / kTestObstacles[ws.testObstacleIdx].relGmf;
+            appendArenaObstacleGmf(obsPath.string(), kTestObstacles[ws.testObstacleIdx].soundPath, assets, shader, arena);
+        }
+
+        unloadAllSlots();
+        slots.resize(1);
+        slots[0].mode = 3;
+        slots[0].path = ws.botPath;
+        slots[0].team = 0;
+        slots[0].isAi = false;
+        slots[0].spawn = 0;
+        buildArenaNavAndSpawns();
+        loadSlot(0);
+        computeOverview();
+
+        startDrop();
+        matchPhase = MatchPhase::Fighting;
+        matchOver = false;
+        timeUp = false;
+        camMode = CamMode::Orbit;
+        focus = 0;
+        yaw = -24.f;
+        pitch = 16.f;
+        dist = 5.4f;
+        camDistSmooth = dist;
+        autoOrbit = false;
+        driverCam.reset();
+        return true;
+    };
+    auto stepCheatbotActuators = [&](float simDt, bool allowLiveAudio, bool paused, float timeScale) {
+        if (!physics) return;
+        const bool playFxAudio = allowLiveAudio && audio.isEnabled() && !paused && !showControls;
+        const float slowPitch = (timeScale < 1.f) ? std::max(0.60f, timeScale) : 1.f;
+        const Vec3 lisPos = audio.listenerPos();
+        const Vec3 lisRight = audio.listenerRight();
+
+        auto ensureLoop = [&](ra2::audio::AudioEngine::LoopId& loopId, const std::string& clip) {
+            if (loopId == ra2::audio::AudioEngine::kInvalidLoop && !clip.empty()) {
+                loopId = audio.createLoop(clip, 1.f, ra2::audio::AudioBus::Sfx);
+            }
+        };
+        auto stopLoop = [&](ra2::audio::AudioEngine::LoopId& loopId) {
+            if (loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.setLoopState(loopId, false, 0.f, 1.f, 0.f);
+            }
+        };
+        auto hostBodyFor = [&](const BotSimState& st, int bodyIdx) -> ra2::sim::BodyId {
+            if (bodyIdx >= 0 && bodyIdx < static_cast<int>(st.simBodies.size()) &&
+                st.simBodies[bodyIdx] != ra2::sim::kInvalidBody) {
+                return st.simBodies[bodyIdx];
+            }
+            return st.dropBody;
+        };
+        auto bodyPointWorld = [&](ra2::sim::BodyId bid, ra2::sim::V3 lp) -> ra2::sim::V3 {
+            const auto org = physics->origin(bid);
+            const auto q = physics->orientation(bid);
+            const float q4[4] = {q.x, q.y, q.z, q.w};
+            const Vec3 r = ra2::combat::rotateByQuat(q4, {lp.x, lp.y, lp.z});
+            return {org.x + r.x, org.y + r.y, org.z + r.z};
+        };
+        auto bodyDirWorld = [&](ra2::sim::BodyId bid, ra2::sim::V3 ld) -> ra2::sim::V3 {
+            const auto q = physics->orientation(bid);
+            const float q4[4] = {q.x, q.y, q.z, q.w};
+            const Vec3 r = ra2::combat::rotateByQuat(q4, {ld.x, ld.y, ld.z});
+            const float len = std::max(1e-5f, std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z));
+            return {r.x / len, r.y / len, r.z / len};
+        };
+
+        for (size_t sIdx = 0; sIdx < sim.size() && sIdx < slots.size(); ++sIdx) {
+            auto& st = sim[sIdx];
+            if (!slots[sIdx].loaded || !st.hasAnyCheatbotActuator()) continue;
+            const auto pwr = physics->botPowerStatus(static_cast<int>(sIdx));
+            float extraElec = 0.f;
+            float extraAir = 0.f;
+            const bool botCanAct = !st.eliminated && (!matchOver || static_cast<int>(sIdx) == winnerSlot);
+
+            // 1. Cannons
+            for (auto& cs : st.cannons) {
+                if (cs.cooldown > 0.f) cs.cooldown = std::max(0.f, cs.cooldown - simDt);
+                if (cs.airDrainT > 0.f) {
+                    cs.airDrainT = std::max(0.f, cs.airDrainT - simDt);
+                    extraAir += cs.airRate;
+                }
+                if (cs.projBody != ra2::sim::kInvalidBody) {
+                    cs.projAge += simDt;
+                    if (cs.projAge > 6.0f) {
+                        physics->removeBody(cs.projBody);
+                        cs.projBody = ra2::sim::kInvalidBody;
+                        cs.projAge = 0.f;
+                    }
+                }
+                const bool rising = cs.fireCmd && !cs.prevFire;
+                cs.prevFire = cs.fireCmd;
+                if (!botCanAct || cs.detached || !rising || cs.cooldown > 0.f) continue;
+                if (!pwr.hasAirTank || pwr.airCharge <= 0.f || pwr.airScale <= 0.05f) continue;
+                const ra2::sim::BodyId hbid = hostBodyFor(st, cs.bodyIdx);
+                if (hbid == ra2::sim::kInvalidBody) continue;
+                const ra2::sim::V3 muzzleW = bodyPointWorld(hbid, cs.localMuzzle);
+                const ra2::sim::V3 dirW = bodyDirWorld(hbid, cs.localDir);
+                const auto hVel = physics->linearVelocity(hbid);
+                const float hpSc = st.combat.compHpScale(cs.comp);
+                const float spd = 26.f * std::max(0.35f, pwr.airScale) * hpSc;
+                const ra2::sim::V3 launchVel{hVel.x + dirW.x * spd, hVel.y + dirW.y * spd + 1.2f, hVel.z + dirW.z * spd};
+                if (cs.projBody == ra2::sim::kInvalidBody) {
+                    cs.projBody = physics->addProjectileSphere(0.24f, muzzleW, 25.f, launchVel, static_cast<int>(sIdx), cs.comp, 0.30f);
+                } else {
+                    physics->resetProjectileSphere(cs.projBody, muzzleW, launchVel, static_cast<int>(sIdx), 0.30f);
+                }
+                cs.projAge = 0.f;
+                cs.cooldown = 1.25f;
+                cs.airDrainT = 0.60f;
+                extraAir += cs.airRate;
+                physics->applyBodyWorldImpulse(hbid, {-dirW.x * 225.f, -dirW.y * 225.f, -dirW.z * 225.f});
+                if (!headless && ra2Cfg.graphicEffects) {
+                    particles.emitFlameJet(muzzleW.x, muzzleW.y, muzzleW.z, dirW.x * 8.f, dirW.y * 8.f, dirW.z * 8.f, 0.25f, 0.25f, 0.25f);
+                    particles.emitSmokePuff(muzzleW.x, muzzleW.y, muzzleW.z, dirW.x * 4.f, dirW.y * 4.f + 1.f, dirW.z * 4.f, false);
+                }
+                if (playFxAudio) {
+                    audio.play3D(cs.fireSound, {muzzleW.x, muzzleW.y, muzzleW.z}, 0.92f, slowPitch, 10.0f, 80.f);
+                }
+            }
+
+            // 2. Flamethrowers
+            for (auto& fl : st.flamers) {
+                const bool active = botCanAct && !fl.detached && fl.cmdMag > 0.05f &&
+                                    pwr.hasAirTank && pwr.hasBattery && pwr.airCharge > 0.f && pwr.elecCharge > 0.f &&
+                                    pwr.airScale > 0.05f && pwr.elecScale > 0.05f;
+                if (!active) {
+                    fl.emitAcc = 0.f;
+                    fl.dmgAcc = 0.f;
+                    stopLoop(fl.loopId);
+                    continue;
+                }
+                extraAir += fl.airRate * fl.cmdMag;
+                extraElec += fl.elecRate * fl.cmdMag;
+                const ra2::sim::BodyId hbid = hostBodyFor(st, fl.bodyIdx);
+                if (hbid == ra2::sim::kInvalidBody) { stopLoop(fl.loopId); continue; }
+                const ra2::sim::V3 nozW = bodyPointWorld(hbid, fl.localNozzle);
+                const ra2::sim::V3 dirW = bodyDirWorld(hbid, fl.localDir);
+                const auto hVel = physics->linearVelocity(hbid);
+                const float rangeScale = std::min(pwr.airScale, pwr.elecScale) * st.combat.compHpScale(fl.comp);
+                if (!headless && ra2Cfg.graphicEffects) {
+                    fl.emitAcc = std::min(fl.emitAcc + simDt, 0.12f);
+                    while (fl.emitAcc >= 0.022f) {
+                        fl.emitAcc -= 0.022f;
+                        const float jSpd = 7.5f * fl.cmdMag * std::max(0.4f, rangeScale);
+                        particles.emitFlameJet(nozW.x, nozW.y, nozW.z,
+                                               hVel.x + dirW.x * jSpd, hVel.y + dirW.y * jSpd, hVel.z + dirW.z * jSpd,
+                                               0.35f, 0.25f, 0.35f);
+                    }
+                }
+                fl.dmgAcc = std::min(fl.dmgAcc + simDt, 0.50f);
+                while (fl.dmgAcc >= 0.25f) {
+                    fl.dmgAcc -= 0.25f;
+                    const float len = 3.6f * std::max(0.4f, rangeScale);
+                    const ra2::sim::V3 tipW{nozW.x + dirW.x * len, nozW.y + dirW.y * len, nozW.z + dirW.z * len};
+                    const auto hit = physics->raycastBots(nozW, tipW, true);
+                    if (hit.botSlot >= 0 && hit.botSlot != static_cast<int>(sIdx) && hit.botSlot < static_cast<int>(sim.size())) {
+                        auto& tgt = sim[hit.botSlot];
+                        if (!tgt.combat.comps.empty()) {
+                            const bool wasElim = tgt.eliminated;
+                            const auto res = ra2::combat::applyDamageToBot(
+                                tgt.combat, 0, 25.f * fl.cmdMag, {hit.point.x, hit.point.y, hit.point.z},
+                                [&](int ci) { return compWorldPos(hit.botSlot, ci); }, false);
+                            if (res.appliedDmg > 0.f) {
+                                syncBotCombatDegradation(hit.botSlot);
+                                if (!wasElim && matchType != MatchType::KingOfTheHill &&
+                                    (matchType != MatchType::TeamMatch || slots[sIdx].team != slots[hit.botSlot].team)) {
+                                    st.combat.matchPointsAccum += res.appliedDmg;
+                                }
+                                if (!headless && !wasElim && ra2Cfg.statusMessages) {
+                                    dmgPopups.addHit(hit.botSlot, hit.point.x, hit.point.y, hit.point.z,
+                                                     res.appliedDmg, res.critTriggered, false, false);
+                                }
+                                if (screen == Scr::Match && !wasElim && res.destroyedNow) {
+                                    markBotEliminated(static_cast<size_t>(hit.botSlot), ElimReason::Destroyed);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (playFxAudio) {
+                    ensureLoop(fl.loopId, fl.fireSound);
+                    if (fl.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                        const auto sp = ra2::audio::computeSpatial({nozW.x, nozW.y, nozW.z}, lisPos, lisRight, 0.72f * fl.cmdMag, 8.f, 55.f);
+                        audio.setLoopState(fl.loopId, sp.audible, sp.volume, (0.95f + 0.15f * fl.cmdMag) * slowPitch, sp.pan);
+                    }
+                } else {
+                    stopLoop(fl.loopId);
+                }
+            }
+
+            // 3. Hovercraft audio
+            for (auto& hv : st.hovers) {
+                const bool active = botCanAct && !hv.detached && pwr.hasAirTank && pwr.airCharge > 0.f && pwr.airScale > 0.05f;
+                if (active && playFxAudio) {
+                    ensureLoop(hv.loopId, hv.fireSound);
+                    if (hv.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                        const float mag = std::clamp(std::max(std::fabs(hv.fwd), std::fabs(hv.turn)), 0.f, 1.f);
+                        const auto pos = physics->position(hostBodyFor(st, hv.bodyIdx));
+                        const auto sp = ra2::audio::computeSpatial({pos.x, pos.y, pos.z}, lisPos, lisRight, 0.28f + 0.34f * mag, 9.f, 65.f);
+                        audio.setLoopState(hv.loopId, sp.audible, sp.volume, (0.85f + 0.35f * mag) * slowPitch, sp.pan);
+                    }
+                } else {
+                    stopLoop(hv.loopId);
+                }
+            }
+
+            // 4. Magnet audio & sparks
+            for (auto& mg : st.magnets) {
+                const float strAbs = std::fabs(mg.strength);
+                const bool active = botCanAct && !mg.detached && strAbs > 0.05f &&
+                                    pwr.hasBattery && pwr.elecCharge > 0.f && pwr.elecScale > 0.05f;
+                if (active) {
+                    const ra2::sim::BodyId hbid = hostBodyFor(st, mg.bodyIdx);
+                    const ra2::sim::V3 mPos = bodyPointWorld(hbid, mg.localPos);
+                    if (!headless && ra2Cfg.graphicEffects) {
+                        mg.sparkAcc += simDt;
+                        if (mg.sparkAcc >= 0.14f) {
+                            mg.sparkAcc = 0.f;
+                            const ra2::sim::V3 mDir = bodyDirWorld(hbid, mg.localAxis);
+                            particles.emitImpactSparks(mPos.x + mDir.x * 0.25f, mPos.y + mDir.y * 0.25f, mPos.z + mDir.z * 0.25f,
+                                                       mDir.x, mDir.y, mDir.z, 25.f, false);
+                        }
+                    }
+                    if (playFxAudio) {
+                        ensureLoop(mg.loopId, mg.fireSound);
+                        if (mg.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                            const auto sp = ra2::audio::computeSpatial({mPos.x, mPos.y, mPos.z}, lisPos, lisRight, 0.45f * strAbs, 8.f, 60.f);
+                            audio.setLoopState(mg.loopId, sp.audible, sp.volume, (mg.strength > 0.f ? 1.05f : 0.85f) * slowPitch, sp.pan);
+                        }
+                    } else {
+                        stopLoop(mg.loopId);
+                    }
+                } else {
+                    mg.sparkAcc = 0.f;
+                    stopLoop(mg.loopId);
+                }
+            }
+            physics->setBotExtraPowerDemand(static_cast<int>(sIdx), extraElec, extraAir);
+        }
+    };
+    auto exitTestRobot = [&]() {
+        if (!ws.testActive) return;
+        shutdownArenaScript();
+        stopAllCheatbotAudio();
+        motorAudio.destroyAll(audio);
+        crowdAudio.destroyAll(audio);
+        announcerQueue.clear();
+        audio.stopAnnouncer();
+        physics.reset();
+        debrisBodies.clear();
+        particles.clear();
+        dmgPopups.clear();
+        electricArcs.clear();
+
+        matchType = ws.testSavedMatchType;
+        hazardsEnabled = ws.testSavedHazards;
+        camMode = ws.testSavedCamMode;
+        focus = ws.testSavedFocus;
+        yaw = ws.testSavedYaw;
+        pitch = ws.testSavedPitch;
+        dist = ws.testSavedDist;
+        camDistSmooth = dist;
+        autoOrbit = ws.testSavedAutoOrbit;
+        timeScaleIdx = ws.testSavedTimeScaleIdx;
+
+        loadArenaScene(ws.testSavedArenaPath, assets, shader, arena);
+        unloadAllSlots();
+        slots.resize(ws.testSavedSlots.size());
+        for (size_t i = 0; i < ws.testSavedSlots.size(); ++i) {
+            const auto& sr = ws.testSavedSlots[i];
+            slots[i].path = sr.path;
+            slots[i].mode = sr.mode;
+            slots[i].team = sr.team;
+            slots[i].isAi = sr.isAi;
+            slots[i].spawn = sr.spawn;
+            if (sr.loaded && !sr.path.empty()) loadSlot(static_cast<int>(i));
+        }
+        buildArenaNavAndSpawns();
+        computeOverview();
+        ws.testSavedSlots.clear();
+        ws.testActive = false;
+        ws.testDraggingCam = false;
+    };
+    exitTestRobotFn = exitTestRobot;
+
     int frame = 0;
     std::vector<Vector3> camPtsScratch;
     struct TransRenderItem {
@@ -7470,6 +9572,9 @@ int main(int argc, char** argv) {
         const float sh = static_cast<float>(GetScreenHeight());
         const float wheel = GetMouseWheelMove();
         camToastT = std::max(0.f, camToastT - dt);
+        const bool inTestRobot = (screen == Scr::Workshop && ws.tab == WorkshopState::Tab::TestRobot && ws.testActive);
+        const bool liveArenaSim = (screen == Scr::Match || inTestRobot);
+        const Rectangle testVpRect{18.f, 114.f, sw - 36.f, std::max(320.f, sh - 186.f)};
         const bool playerControlled = !slots.empty() && slots[0].loaded && !slots[0].isAi && !autoDrive;
         const bool playerActive = playerControlled && (sim.empty() || !sim[0].eliminated);
         if (screen == Scr::Match && !showControls && !showPauseMenu && !showOptions) {
@@ -7489,6 +9594,31 @@ int main(int argc, char** argv) {
                     driverCam.applyOrbitDrag(d.x, d.y);
                 }
             }
+        } else if (inTestRobot && !showOptions && !gUiInputBlocked) {
+            camMode = CamMode::Orbit;
+            focus = 0;
+            const Rectangle obsExcludeRect{testVpRect.x + 8.f, testVpRect.y + 8.f, 116.f, 252.f};
+            const bool overTestVp = CheckCollisionPointRec(mouse, testVpRect);
+            const bool overObsPanel = CheckCollisionPointRec(mouse, obsExcludeRect);
+            if (overTestVp && std::abs(wheel) > 1e-6f) {
+                dist = std::clamp(dist - wheel * 0.35f, 1.2f, 22.f);
+            }
+            if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && overTestVp) ws.testDraggingCam = true;
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && overTestVp && !overObsPanel) ws.testDraggingCam = true;
+            if (!IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ws.testDraggingCam = false;
+            if (ws.testDraggingCam) {
+                const Vector2 d = GetMouseDelta();
+                yaw -= d.x * 0.4f;
+                pitch = std::clamp(pitch + d.y * 0.4f, -10.f, 89.f);
+                autoOrbit = false;
+            }
+            if (IsKeyPressed(KEY_F2)) {
+                dist = 5.4f;
+                camDistSmooth = dist;
+                autoOrbit = false;
+            }
+        } else {
+            ws.testDraggingCam = false;
         }
         auto isPlayerBoundKey = [&](int rk) -> bool {
             if (!playerControlled || rk == KEY_NULL) return false;
@@ -7619,7 +9749,77 @@ int main(int argc, char** argv) {
             showControls = false;
             showPauseMenu = false;
             if (screen == Scr::Setup && IsKeyPressed(KEY_ESCAPE)) {
-                if (pick != PickMode::None) pick = PickMode::None; else screen = Scr::Main;
+                if (pick != PickMode::None) pick = PickMode::None;
+                else beginMenuTransition([&]() { screen = Scr::Main; });
+            } else if (screen == Scr::TeamSelect && IsKeyPressed(KEY_ESCAPE)) {
+                if (teamModal != TeamModalMode::None) { teamModal = TeamModalMode::None; activeTextInputId = -1; }
+                else beginMenuTransition([&]() { screen = Scr::Main; });
+            } else if (screen == Scr::TeamHQ && IsKeyPressed(KEY_ESCAPE)) {
+                if (teamModal != TeamModalMode::None) { teamModal = TeamModalMode::None; activeTextInputId = -1; }
+                else beginMenuTransition([&]() { screen = Scr::TeamSelect; });
+            } else if (screen == Scr::Workshop && IsKeyPressed(KEY_ESCAPE)) {
+                if (!showOptions) {
+                    if (ws.confirmClearCompsModal) {
+                        ws.confirmClearCompsModal = false;
+                    } else if (ws.confirmAutoWireModal) {
+                        ws.confirmAutoWireModal = false;
+                    } else if (ws.paintExportModalOpen) {
+                        ws.paintExportModalOpen = false;
+                        if (activeTextInputId == 75) activeTextInputId = -1;
+                    } else if (ws.paintImportModalOpen) {
+                        ws.paintImportModalOpen = false;
+                    } else if (ws.wireConnModalOpen) {
+                        if (ws.wireConnDropOpen >= 0) ws.wireConnDropOpen = -1;
+                        else ws.wireConnModalOpen = false;
+                    } else if (ws.wireCtrlModalOpen) {
+                        if (ws.wireCtrlCaptureSlot >= 0) {
+                            ws.wireCtrlCaptureSlot = -1;
+                        } else {
+                            ws.wireCtrlModalOpen = false;
+                            activeTextInputId = -1;
+                        }
+                    } else if (ws.tab == WorkshopState::Tab::PaintShop && ws.paintEffectDropOpen) {
+                        ws.paintEffectDropOpen = false;
+                    } else if (ws.tab == WorkshopState::Tab::Components && ws.gizmoActiveAxis != WorkshopState::GizmoAxis::None) {
+                        ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+                        ws.gizmoPreview = {};
+                        ws.compEditSyncedIdx = -1;
+                    } else if (ws.tab == WorkshopState::Tab::Components &&
+                               activeTextInputId >= 76 && activeTextInputId <= 79) {
+                        activeTextInputId = -1;
+                        ws.compEditSyncedIdx = -1;
+                    } else if (ws.tab == WorkshopState::Tab::Components && ws.compStyleDropdownOpen) {
+                        ws.compStyleDropdownOpen = false;
+        ws.compStripDragging = false;
+                    } else if (ws.tab == WorkshopState::Tab::Components && ws.placingActive) {
+                        ws.placingActive = false;
+                        ws.placeHasCandidate = false;
+                    } else if (ws.tab == WorkshopState::Tab::Chassis &&
+                               (ws.chassisSub == WorkshopState::ChassisSub::Structure1 ||
+                                ws.chassisSub == WorkshopState::ChassisSub::Structure2) &&
+                               (activeTextInputId == 73 || activeTextInputId == 74)) {
+                        activeTextInputId = -1;
+                        ws.sdCoordError.clear();
+                        const auto& poly = (ws.chassisSub == WorkshopState::ChassisSub::Structure2) ? ws.sdTop : ws.sdBottom;
+                        if (ws.sdSelVert >= 0 && ws.sdSelVert < static_cast<int>(poly.size())) {
+                            ws.sdEditX = TextFormat("%.0f", poly[ws.sdSelVert].x);
+                            ws.sdEditZ = TextFormat("%.0f", poly[ws.sdSelVert].y);
+                        } else {
+                            ws.sdEditX.clear();
+                            ws.sdEditZ.clear();
+                        }
+                    } else if (ws.tab == WorkshopState::Tab::Chassis && ws.chassisSub != WorkshopState::ChassisSub::Main) {
+                        ws.chassisSub = WorkshopState::ChassisSub::Main;
+                    } else {
+                        beginMenuTransition([&]() {
+                            if (ws.testActive) exitTestRobot();
+                            activeTextInputId = -1;
+                            saveWorkshopOverviewIfDirty();
+                            refreshHqSlotViews();
+                            screen = Scr::TeamHQ;
+                        });
+                    }
+                }
             }
         }
         const bool matchPaused = (showControls || showPauseMenu || showOptions);
@@ -7643,8 +9843,9 @@ int main(int argc, char** argv) {
         const bool winnerOrbit = (screen == Scr::Match && matchOver && focus == -2 && winnerSlot >= 0);
         if ((autoOrbit || winnerOrbit) && !matchPaused) yaw += dt * 25.f;
 
-        if (physics && screen != Scr::Match && !dropShot) {
+        if (physics && !liveArenaSim && !dropShot) {
             shutdownArenaScript();
+            stopAllCheatbotAudio();
             motorAudio.destroyAll(audio);
             crowdAudio.destroyAll(audio);
             announcerQueue.clear();
@@ -7698,11 +9899,15 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                if (screen == Scr::Match) {
-                    for (size_t k = 0; k < sim.size(); ++k) {
-                        if (sim[k].eliminated) sim[k].elimAge += dt;
+                if (liveArenaSim) {
+                    if (screen == Scr::Match) {
+                        for (size_t k = 0; k < sim.size(); ++k) {
+                            if (sim[k].eliminated) sim[k].elimAge += dt;
+                        }
                     }
-                    if (autoDrive) {
+                    if (inTestRobot) {
+                        stepAiBatch(simDt, true);
+                    } else if (autoDrive) {
                         for (size_t k = 0; k < sim.size(); ++k) {
                             if (sim[k].drives.empty()) continue;
                             if (sim[k].eliminated || (matchOver && static_cast<int>(k) != winnerSlot)) {
@@ -7717,6 +9922,9 @@ int main(int argc, char** argv) {
                 }
                 physics->advance(simDt);
                 processCombatImpacts();
+                if (liveArenaSim && matchPhase == MatchPhase::Fighting) {
+                    stepCheatbotActuators(simDt, true, matchPaused, kTimeScales[timeScaleIdx]);
+                }
                 if (!headless) {
                     for (Slot& s : slots) {
                         if (s.loaded && s.chassisDeform.dirty) flushChassisMesh(s);
@@ -7826,6 +10034,10 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                if (inTestRobot) {
+                    matchElapsed += simDt;
+                    if (!sim.empty() && !sim[0].eliminated) sim[0].combat.trafficBlinkT += simDt;
+                }
                 if (screen == Scr::Match && !matchOver) {
                     stepMatchRules(simDt);
                     if (matchOver && !matchEndAnnounced && !headless && audio.isEnabled()) {
@@ -7866,7 +10078,7 @@ int main(int argc, char** argv) {
             }
         };
         auto arenaCamRaycast = [&](ra2::cam::Vec3 origin, ra2::cam::Vec3 dir, float maxDist) -> float {
-            if (screen != Scr::Match || arena.camTris.empty()) return maxDist;
+            if (!liveArenaSim || arena.camTris.empty()) return maxDist;
             const Vector3 o{origin.x, origin.y, origin.z};
             const Vector3 d{dir.x, dir.y, dir.z};
             float hitDist = raycastCamMeshes(arena, o, d, maxDist);
@@ -7890,7 +10102,7 @@ int main(int argc, char** argv) {
 
         Camera3D cam{};
         cam.projection = CAMERA_PERSPECTIVE;
-        if (screen == Scr::Match && camMode == CamMode::Static &&
+        if (liveArenaSim && camMode == CamMode::Static &&
             staticCamIdx >= 0 && staticCamIdx < static_cast<int>(arena.staticCams.size())) {
             const auto& sc = arena.staticCams[staticCamIdx];
             cam.position = {sc.pos.x, sc.pos.y, sc.pos.z};
@@ -7900,7 +10112,7 @@ int main(int argc, char** argv) {
             cam.target = {cam.position.x + fwd.x, cam.position.y + fwd.y, cam.position.z + fwd.z};
             cam.up = {sp * sy, cp, -sp * cy};
             cam.fovy = sc.fovDeg;
-        } else if (screen == Scr::Match && camMode == CamMode::Watch &&
+        } else if (liveArenaSim && camMode == CamMode::Watch &&
                    watchCamIdx >= 0 && watchCamIdx < static_cast<int>(arena.watchCams.size())) {
             const auto& wc = arena.watchCams[watchCamIdx];
             cam.position = {wc.pos.x, wc.pos.y, wc.pos.z};
@@ -7964,7 +10176,7 @@ int main(int argc, char** argv) {
             cam.fovy = watchFovSmooth;
             cam.up = (std::abs(dir.y) > 0.995f) ? Vector3{0, 0, -1} : Vector3{0, 1, 0};
             watchInit = true;
-        } else if (screen == Scr::Match && camMode == CamMode::Driver) {
+        } else if (liveArenaSim && camMode == CamMode::Driver) {
             fillCamBotsScratch();
             const auto pose = driverCam.update(camBotsScratch, playerControlled, focus, matchPaused ? 0.f : dt,
                                                arena.hasFloorY, arena.floorY, arenaCamRaycast);
@@ -7972,7 +10184,7 @@ int main(int argc, char** argv) {
             cam.target = {pose.target.x, pose.target.y, pose.target.z};
             cam.up = {pose.up.x, pose.up.y, pose.up.z};
             cam.fovy = pose.fovy;
-        } else if (screen == Scr::Match && camMode == CamMode::Cinematic) {
+        } else if (liveArenaSim && camMode == CamMode::Cinematic) {
             fillCamBotsScratch();
             const float cinDt = matchPaused ? 0.f : (dt * kTimeScales[timeScaleIdx]);
             const auto pose = cinematicCam.update(
@@ -7982,7 +10194,7 @@ int main(int argc, char** argv) {
             cam.target = {pose.target.x, pose.target.y, pose.target.z};
             cam.up = {pose.up.x, pose.up.y, pose.up.z};
             cam.fovy = pose.fovy;
-        } else if (screen == Scr::Match && camMode == CamMode::Free) {
+        } else if (liveArenaSim && camMode == CamMode::Free) {
             const auto pose = freeCam.pose();
             cam.position = {pose.pos.x, pose.pos.y, pose.pos.z};
             cam.target = {pose.target.x, pose.target.y, pose.target.z};
@@ -8047,11 +10259,11 @@ int main(int argc, char** argv) {
             } else {
                 frameInit = false;
             }
-            const float shift = screen == Scr::Match ? 0.f : dist * 0.3f;
+            const float shift = liveArenaSim ? 0.f : dist * 0.3f;
             float yr = yaw * DEG2RAD, pr = pitch * DEG2RAD;
             Vector3 camTarget = {target.x - std::cos(yr) * shift, target.y, target.z + std::sin(yr) * shift};
             const Vector3 rayDir{std::cos(pr) * std::sin(yr), std::sin(pr), std::cos(pr) * std::cos(yr)};
-            const bool useSpringArm = screen == Scr::Match && !arena.camTris.empty() &&
+            const bool useSpringArm = liveArenaSim && !arena.camTris.empty() &&
                                       (focus != -2 || arena.hasExplicitCamBlockers || arena.isEnclosedArena);
             if (useSpringArm) {
                 const Vector3 camRight{std::cos(yr), 0.f, -std::sin(yr)};
@@ -8114,7 +10326,7 @@ int main(int argc, char** argv) {
             }
         } frustum;
         int frameDrawCalls = 0, frameCulledBots = 0;
-        if (screen == Scr::Match) {
+        if (liveArenaSim) {
             auto norm3 = [](Vector3 v) {
                 const float l = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
                 return l > 1e-6f ? Vector3{v.x / l, v.y / l, v.z / l} : Vector3{0, 0, -1};
@@ -8126,7 +10338,9 @@ int main(int argc, char** argv) {
             frustum.fwd = norm3({cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z});
             frustum.right = norm3(cross3(frustum.fwd, cam.up));
             frustum.up = cross3(frustum.right, frustum.fwd);
-            const float aspect = sw / std::max(1.f, sh);
+            const float aspect = inTestRobot
+                ? (testVpRect.width / std::max(1.f, testVpRect.height))
+                : (sw / std::max(1.f, sh));
             frustum.tanHalfV = std::tan(cam.fovy * 0.5f * DEG2RAD);
             frustum.tanHalfH = frustum.tanHalfV * aspect;
             frustum.invCosV = std::sqrt(1.f + frustum.tanHalfV * frustum.tanHalfV);
@@ -8235,7 +10449,7 @@ int main(int argc, char** argv) {
                     sim[slotIdx].partBodyIdx[gi] < 0)
                     continue;
                 const GpuPart& g = list[gi];
-                if (g.translucent == translucent && (g.kind == 0 || showMeshes) &&
+                if (g.translucent == translucent && !g.isCannonBall && (g.kind == 0 || showMeshes) &&
                     (!filterChassis || ((showChassis || !g.isChassis) && (!showChassis || !g.isInternalHidden)))) {
                     setPartUniforms(g);
                     drawPartIdx(g, gi, slotIdx, WHITE);
@@ -8248,7 +10462,10 @@ int main(int argc, char** argv) {
             {cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z},
             {cam.up.x, cam.up.y, cam.up.z});
         motorAudio.update(dt, kTimeScales[timeScaleIdx], audio, physics.get(), sim,
-                          screen == Scr::Match && matchPhase == MatchPhase::Fighting, matchPaused);
+                          liveArenaSim && matchPhase == MatchPhase::Fighting, matchPaused);
+        if (!liveArenaSim || matchPaused || matchPhase != MatchPhase::Fighting) {
+            stopAllCheatbotAudio();
+        }
         arenaScriptHost.updateLoops(screen == Scr::Match && matchPhase == MatchPhase::Fighting,
                                     matchPaused, kTimeScales[timeScaleIdx]);
         crowdAudio.update(dt, audio,
@@ -8276,11 +10493,21 @@ int main(int argc, char** argv) {
                 }
             }
         } else if (!headless && audio.isEnabled()) {
-            const bool wantMenuMusic = (screen == Scr::Main || screen == Scr::Setup) &&
-                                       !(showOptions && optionsTab == 1) && !ra2Cfg.musicMuted;
+            const bool isMenuScr = (screen == Scr::Main || screen == Scr::Setup ||
+                                    screen == Scr::TeamSelect || screen == Scr::TeamHQ ||
+                                    (screen == Scr::Workshop && !inTestRobot));
+            const bool wantMenuMusic = isMenuScr && !(showOptions && optionsTab == 1) && !ra2Cfg.musicMuted;
             if (wantMenuMusic) {
-                if (!audio.isMusicFolderActive("Main UI")) {
-                    audio.playMusicFolder("Main UI", 0.42f);
+                static const std::string kMainUi = "Main UI";
+                static const std::string kTeamHq = "Team HQ";
+                static const std::string kWorkshop = "Workshop";
+                const std::string desired =
+                    (screen == Scr::Workshop && hasMusicFolderTracks(assets, kWorkshop)) ? kWorkshop
+                    : ((screen == Scr::TeamSelect || screen == Scr::TeamHQ || screen == Scr::Workshop) &&
+                       hasMusicFolderTracks(assets, kTeamHq)) ? kTeamHq
+                    : kMainUi;
+                if (!audio.isMusicFolderActive(desired)) {
+                    audio.playMusicFolder(desired, 0.42f);
                 }
             } else if (!(screen == Scr::Match && matchPhase == MatchPhase::Intro && !ra2Cfg.musicMuted)) {
                 if (!audio.currentMusicKey().empty()) audio.stopMusic();
@@ -8288,8 +10515,7 @@ int main(int argc, char** argv) {
         }
         audio.update(dt);
 
-        BeginDrawing();
-        if (screen == Scr::Match) {
+        auto renderLiveArena3D = [&](const Camera3D& activeCam) {
             if (physics && !arenaDynBodies.empty()) {
                 arenaDynMats.resize(arenaDynBodies.size());
                 for (size_t di = 0; di < arenaDynBodies.size(); ++di) {
@@ -8298,7 +10524,7 @@ int main(int argc, char** argv) {
                 }
             }
             ClearBackground(Color{28, 32, 40, 255});
-            BeginMode3D(cam);
+            BeginMode3D(activeCam);
             rlEnableBackfaceCulling();
             rlSetCullFace(RL_CULL_FACE_BACK);
             curEv = curLm = curVc = -1;
@@ -8344,6 +10570,28 @@ int main(int argc, char** argv) {
                 drawList(slots[i].gpu, false, true, static_cast<int>(i));
             }
             if (physics) {
+                for (size_t i = 0; i < slots.size() && i < sim.size(); ++i) {
+                    if (!slots[i].loaded) continue;
+                    for (const auto& cs : sim[i].cannons) {
+                        if (cs.projBody == ra2::sim::kInvalidBody) continue;
+                        const auto bp = physics->position(cs.projBody);
+                        if (!frustum.visible({bp.x, bp.y, bp.z}, 0.5f)) continue;
+                        float bMf[16];
+                        bodyPose(cs.projBody, bMf);
+                        if (cs.ballGpuIdx >= 0 && cs.ballGpuIdx < static_cast<int>(slots[i].gpu.size())) {
+                            const GpuPart& bg = slots[i].gpu[cs.ballGpuIdx];
+                            setPartUniforms(bg);
+                            rlPushMatrix();
+                            rlMultMatrixf(bMf);
+                            rlTranslatef(-bg.drawCenter.x, -bg.drawCenter.y, -bg.drawCenter.z);
+                            DrawModelEx(bg.model, {0, 0, 0}, {0, 1, 0}, 0.f, {1, 1, -1}, WHITE);
+                            rlPopMatrix();
+                            ++frameDrawCalls;
+                        } else {
+                            DrawSphere({bp.x, bp.y, bp.z}, 0.24f, Color{40, 44, 52, 255});
+                        }
+                    }
+                }
                 for (const DebrisBody& db : debrisBodies) {
                     if (db.body == ra2::sim::kInvalidBody) continue;
                     const auto dp = physics->position(db.body);
@@ -8403,7 +10651,7 @@ int main(int argc, char** argv) {
                 for (int gi = 0; gi < static_cast<int>(slots[i].gpu.size()); ++gi) {
                     if (i < sim.size() && gi < static_cast<int>(sim[i].partBodyIdx.size()) && sim[i].partBodyIdx[gi] < 0) continue;
                     const GpuPart& g = slots[i].gpu[gi];
-                    if (g.translucent && (g.kind == 0 || showMeshes) && (showChassis || !g.isChassis) &&
+                    if (g.translucent && !g.isCannonBall && (g.kind == 0 || showMeshes) && (showChassis || !g.isChassis) &&
                         (!showChassis || !g.isInternalHidden))
                         transScratch.push_back({&g, static_cast<int>(i), -1, -1});
                 }
@@ -8490,9 +10738,9 @@ int main(int argc, char** argv) {
             std::sort(transScratch.begin(), transScratch.end(), [&](const auto& a, const auto& b) {
                 auto distSq = [&](const TransRenderItem& it) {
                     const Vec3 wc = worldCenter(it);
-                    const float dx = wc.x - cam.position.x;
-                    const float dy = wc.y - cam.position.y;
-                    const float dz = wc.z - cam.position.z;
+                    const float dx = wc.x - activeCam.position.x;
+                    const float dy = wc.y - activeCam.position.y;
+                    const float dz = wc.z - activeCam.position.z;
                     return dx * dx + dy * dy + dz * dz;
                 };
                 return distSq(a) > distSq(b);
@@ -8519,13 +10767,13 @@ int main(int argc, char** argv) {
             if (!headless && ra2Cfg.graphicEffects &&
                 (particles.count() > 0 || electricArcs.count() > 0 ||
                  (arenaScript.isLoaded() && !arenaScript.lightnings().empty()))) {
-                const Vector3 cDiff{cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
+                const Vector3 cDiff{activeCam.target.x - activeCam.position.x, activeCam.target.y - activeCam.position.y, activeCam.target.z - activeCam.position.z};
                 const float cLen = std::max(1e-5f, std::sqrt(cDiff.x * cDiff.x + cDiff.y * cDiff.y + cDiff.z * cDiff.z));
                 const Vec3 camFwd{cDiff.x / cLen, cDiff.y / cLen, cDiff.z / cLen};
                 const Vec3 cRight{
-                    camFwd.y * cam.up.z - camFwd.z * cam.up.y,
-                    camFwd.z * cam.up.x - camFwd.x * cam.up.z,
-                    camFwd.x * cam.up.y - camFwd.y * cam.up.x
+                    camFwd.y * activeCam.up.z - camFwd.z * activeCam.up.y,
+                    camFwd.z * activeCam.up.x - camFwd.x * activeCam.up.z,
+                    camFwd.x * activeCam.up.y - camFwd.y * activeCam.up.x
                 };
                 const float rLen = std::max(1e-5f, std::sqrt(cRight.x * cRight.x + cRight.y * cRight.y + cRight.z * cRight.z));
                 const Vec3 camRight{cRight.x / rLen, cRight.y / rLen, cRight.z / rLen};
@@ -8630,9 +10878,9 @@ int main(int argc, char** argv) {
                         const std::uint8_t glowA = static_cast<std::uint8_t>(std::clamp(env * 135.f, 0.f, 255.f));
                         const std::uint8_t coreA = static_cast<std::uint8_t>(std::clamp(env * 255.f, 0.f, 255.f));
                         if (glowA == 0 && coreA == 0) return;
-                        const float camDist = std::sqrt((midX - cam.position.x) * (midX - cam.position.x) +
-                                                        (midY - cam.position.y) * (midY - cam.position.y) +
-                                                        (midZ - cam.position.z) * (midZ - cam.position.z));
+                        const float camDist = std::sqrt((midX - activeCam.position.x) * (midX - activeCam.position.x) +
+                                                        (midY - activeCam.position.y) * (midY - activeCam.position.y) +
+                                                        (midZ - activeCam.position.z) * (midZ - activeCam.position.z));
                         const float distScale = std::clamp(camDist * 0.045f, 1.0f, 3.0f);
                         auto emitRibbonPass = [&](float halfW, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
                             if (a == 0) return;
@@ -8748,9 +10996,9 @@ int main(int argc, char** argv) {
                         const std::uint8_t coreA = static_cast<std::uint8_t>(std::clamp(env * 255.f, 0.f, 255.f));
                         if (glowA == 0 && coreA == 0) continue;
 
-                        const float camDist = std::sqrt((midX - cam.position.x) * (midX - cam.position.x) +
-                                                        (midY - cam.position.y) * (midY - cam.position.y) +
-                                                        (midZ - cam.position.z) * (midZ - cam.position.z));
+                        const float camDist = std::sqrt((midX - activeCam.position.x) * (midX - activeCam.position.x) +
+                                                        (midY - activeCam.position.y) * (midY - activeCam.position.y) +
+                                                        (midZ - activeCam.position.z) * (midZ - activeCam.position.z));
                         const float distScale = std::clamp(camDist * 0.045f, 1.0f, 3.0f);
 
                         auto emitRibbonPass = [&](float halfW, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
@@ -8802,6 +11050,11 @@ int main(int argc, char** argv) {
                 }
             }
             EndMode3D();
+        };
+
+        BeginDrawing();
+        if (screen == Scr::Match) {
+            renderLiveArena3D(cam);
             if (!headless && ra2Cfg.statusMessages && !dmgPopups.popups.empty()) {
                 const bool isRumbleScale = (matchType == MatchType::Rumble || slots.size() > 8);
                 const Vector3 cDiff{cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
@@ -8846,7 +11099,24 @@ int main(int argc, char** argv) {
         } else {
             drawCementBg(texCement, sw, sh);
         }
-        gUiInputBlocked = (showOptions || showPauseMenu);
+        if (menuFadePhase == MenuFadePhase::Out) {
+            menuFadeAlpha += dt / kMenuFadeDuration;
+            if (menuFadeAlpha >= 1.f) {
+                menuFadeAlpha = 1.f;
+                auto act = std::move(menuFadeAction);
+                menuFadeAction = nullptr;
+                if (act) act();
+                menuFadePhase = MenuFadePhase::In;
+            }
+        } else if (menuFadePhase == MenuFadePhase::In) {
+            menuFadeAlpha -= dt / kMenuFadeDuration;
+            if (menuFadeAlpha <= 0.f) {
+                menuFadeAlpha = 0.f;
+                menuFadePhase = MenuFadePhase::None;
+            }
+        }
+        gUiInputBlocked = (showOptions || showPauseMenu || teamModal != TeamModalMode::None || menuFadePhase != MenuFadePhase::None);
+        hqToastT = std::max(0.f, hqToastT - dt);
 
         if (screen == Scr::Main) {
             const float s = std::min(1.f, std::min((sw - 40.f) / 1160.f, (sh - 120.f) / 520.f));
@@ -8881,9 +11151,19 @@ int main(int argc, char** argv) {
             drawPartTex(texBarLR, lrLeft, gy + 265.f * s, std::max(190.f * s, sw + 4.f - lrLeft), 48.f * s);
             const float bw = 167.f * s, bh = 28.f * s, bx = gx + 236.f * s;
             if (uiRa2Button({bx, gy + 190.f * s, bw, bh}, "EXHIBITION", false, true, static_cast<int>(18 * s))) {
-                screen = Scr::Setup; setupTab = SetupTab::GameSettings; pick = PickMode::None;
+                beginMenuTransition([&]() {
+                    refreshExhibitionRosters();
+                    screen = Scr::Setup; setupTab = SetupTab::GameSettings; pick = PickMode::None;
+                });
             }
-            uiRa2Button({bx, gy + 268.f * s, bw, bh}, "TEAM HQ", false, false, static_cast<int>(18 * s));
+            if (uiRa2Button({bx, gy + 268.f * s, bw, bh}, "TEAM HQ", false, true, static_cast<int>(18 * s))) {
+                beginMenuTransition([&]() {
+                    ensureTeamHqInit();
+                    teamModal = TeamModalMode::None;
+                    activeTextInputId = -1;
+                    screen = Scr::TeamSelect;
+                });
+            }
             uiRa2Button({bx, gy + 346.f * s, bw, bh}, "MULTIPLAYER", false, false, static_cast<int>(18 * s));
             const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Credits", false, "Quit", true);
             if (bnav == 0) openOptions(false);
@@ -9116,7 +11396,7 @@ int main(int argc, char** argv) {
                         if (slots[i].mode == 1) reroll(static_cast<int>(i), true);
                     }
                 }
-                const bool pickerOpen = (pick == PickMode::Bot || pick == PickMode::Custom) &&
+                const bool pickerOpen = (pick == PickMode::Bot || pick == PickMode::Custom || pick == PickMode::Teams) &&
                                         pickSlot >= 0 && pickSlot < static_cast<int>(slots.size());
                 const float listW = pickerOpen ? (box.width * 0.49f) : (box.width - padX * 2.f);
                 const Rectangle sView{box.x + padX, topBarY + 36.f, listW, box.height - 56.f};
@@ -9168,28 +11448,37 @@ int main(int argc, char** argv) {
                                      static_cast<int>(infoX), static_cast<int>(row.y + 6.f), 15, s.mode == 0 ? GRAY : RAYWHITE);
 
                     const bool canEmpty = (matchType == MatchType::BattleRoyal || matchType == MatchType::KingOfTheHill) && i >= 2;
-                    const int nBtns = canEmpty ? 4 : 3;
-                    const float btnW = (row.width - 20.f - (nBtns - 1) * 8.f) / nBtns;
+                    const int nBtns = canEmpty ? 5 : 4;
+                    const float btnGap = 6.f;
+                    const float btnW = (row.width - 20.f - (nBtns - 1) * btnGap) / nBtns;
+                    const int btnFs = (nBtns >= 5) ? 12 : 13;
                     float bx2 = row.x + 10.f;
                     const float by2 = row.y + 30.f;
                     if (canEmpty) {
-                        if (uiRa2Button({bx2, by2, btnW, 24.f}, "Empty", s.mode == 0, CheckCollisionPointRec(mouse, sView), 13)) {
+                        if (uiRa2Button({bx2, by2, btnW, 24.f}, "Empty", s.mode == 0, CheckCollisionPointRec(mouse, sView), btnFs)) {
                             s.mode = 0; s.path.clear(); syncSlotMeta(static_cast<int>(i));
                         }
-                        bx2 += btnW + 8.f;
+                        bx2 += btnW + btnGap;
                     }
-                    if (uiRa2Button({bx2, by2, btnW, 24.f}, "Random", s.mode == 1, CheckCollisionPointRec(mouse, sView) && !aiBots.empty(), 13)) {
+                    if (uiRa2Button({bx2, by2, btnW, 24.f}, "Random", s.mode == 1, CheckCollisionPointRec(mouse, sView) && !aiBots.empty(), btnFs)) {
                         s.mode = 1; reroll(static_cast<int>(i), true);
                     }
-                    bx2 += btnW + 8.f;
+                    bx2 += btnW + btnGap;
                     if (uiRa2Button({bx2, by2, btnW, 24.f}, "Choose...", s.mode == 2 || (pick == PickMode::Bot && pickSlot == static_cast<int>(i)),
-                                    CheckCollisionPointRec(mouse, sView), 13)) {
+                                    CheckCollisionPointRec(mouse, sView), btnFs)) {
                         pick = PickMode::Bot; pickSlot = static_cast<int>(i); botScroll = 0.f;
                     }
-                    bx2 += btnW + 8.f;
+                    bx2 += btnW + btnGap;
                     if (uiRa2Button({bx2, by2, btnW, 24.f}, "Custom", s.mode == 3 || (pick == PickMode::Custom && pickSlot == static_cast<int>(i)),
-                                    CheckCollisionPointRec(mouse, sView) && !customBots.empty(), 13)) {
+                                    CheckCollisionPointRec(mouse, sView) && !customBots.empty(), btnFs)) {
+                        rescanCustomBots();
                         pick = PickMode::Custom; pickSlot = static_cast<int>(i); botScroll = 0.f;
+                    }
+                    bx2 += btnW + btnGap;
+                    if (uiRa2Button({bx2, by2, btnW, 24.f}, "Teams", s.mode == 4 || (pick == PickMode::Teams && pickSlot == static_cast<int>(i)),
+                                    CheckCollisionPointRec(mouse, sView) && !teamHqBots.empty(), btnFs)) {
+                        refreshTeamHqBots();
+                        pick = PickMode::Teams; pickSlot = static_cast<int>(i); botScroll = 0.f;
                     }
                 }
                 EndScissorMode();
@@ -9214,10 +11503,36 @@ int main(int argc, char** argv) {
                         }
                     } else if (pick == PickMode::Custom) {
                         const auto fCustom = filteredBots(customBots, weightFilter, useWeight7);
+                        auto customHdr = [](int t, std::string& outName, std::string& outMotto, Texture2D& outLogo) {
+                            outName = (t == -2) ? "OpenRA2 Designs" : "Robot Designs";
+                            outMotto = (t == -2) ? "Exported from OpenRobotArena2" : "Stock & mod Robot Designs";
+                            outLogo = {};
+                        };
                         int c = uiBotList(pRect, TextFormat("Custom designs for #%d (%zu)", pickSlot + 1, fCustom.size()), fCustom, botScroll,
-                                          slots[pickSlot].path, assets, -1, useWeight7);
+                                          slots[pickSlot].path, assets, -1, useWeight7, customHdr);
                         if (c >= 0) {
                             slots[pickSlot].mode = 3; slots[pickSlot].path = fCustom[c].path; syncSlotMeta(pickSlot);
+                            pick = PickMode::None;
+                        }
+                    } else if (pick == PickMode::Teams) {
+                        const auto fTeams = filteredBots(teamHqBots, weightFilter, useWeight7);
+                        auto teamHdr = [&](int t, std::string& outName, std::string& outMotto, Texture2D& outLogo) {
+                            const auto& tms = teamHqStore.teams();
+                            if (t >= 0 && t < static_cast<int>(tms.size())) {
+                                outName = tms[t].name;
+                                outMotto = tms[t].motto;
+                                const std::string lp = teamHqStore.resolveLogoPath(tms[t].logoFile, assets);
+                                outLogo = lp.empty() ? Texture2D{} : loadTex(lp).tex;
+                            } else {
+                                outName = "Team HQ";
+                                outMotto.clear();
+                                outLogo = {};
+                            }
+                        };
+                        int c = uiBotList(pRect, TextFormat("Team HQ robots for #%d (%zu)", pickSlot + 1, fTeams.size()), fTeams, botScroll,
+                                          slots[pickSlot].path, assets, -1, useWeight7, teamHdr);
+                        if (c >= 0) {
+                            slots[pickSlot].mode = 4; slots[pickSlot].path = fTeams[c].path; syncSlotMeta(pickSlot);
                             pick = PickMode::None;
                         }
                     }
@@ -9235,7 +11550,4751 @@ int main(int argc, char** argv) {
             }
             const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Main Menu", true, "Help", false);
             if (bnav == 0) openOptions(false);
-            if (bnav == 1) { screen = Scr::Main; pick = PickMode::None; }
+            if (bnav == 1) beginMenuTransition([&]() { screen = Scr::Main; pick = PickMode::None; });
+        } else if (screen == Scr::TeamSelect) {
+            ensureTeamHqInit();
+            const float hdrW = 360.f, hdrH = 68.f;
+            const Rectangle hdrRect{(sw - hdrW) * 0.5f, std::max(44.f, sh * 0.14f), hdrW, hdrH};
+            DrawRectangleRec(hdrRect, Color{28, 30, 34, 210});
+            DrawRectangleLinesEx(hdrRect, 1.f, Color{155, 160, 168, 255});
+            if (texTeamIcon.id) {
+                DrawTexturePro(texTeamIcon, {0, 0, static_cast<float>(texTeamIcon.width), static_cast<float>(texTeamIcon.height)},
+                               {hdrRect.x + 14.f, hdrRect.y + 8.f, 52.f, 52.f}, {0, 0}, 0.f, WHITE);
+            }
+            const char* tHdr = "SELECT YOUR ROBOTICS TEAM";
+            drawTextOutlined(tHdr, static_cast<int>(hdrRect.x + 78.f), static_cast<int>(hdrRect.y + (hdrH - 18.f) * 0.5f), 18, WHITE);
+
+            const float listW = std::clamp(sw * 0.34f, 380.f, 480.f);
+            const float listY = hdrRect.y + hdrH + 34.f;
+            const float listH = std::clamp(sh - listY - 122.f, 240.f, 440.f);
+            const Rectangle listRect{(sw - listW) * 0.5f, listY, listW, listH};
+            DrawRectangleRec(listRect, Color{16, 18, 22, 185});
+            DrawRectangleLinesEx(listRect, 1.f, Color{160, 165, 174, 255});
+
+            const auto& teams = teamHqStore.teams();
+            const float rowH = 74.f;
+            const float totalH = static_cast<float>(teams.size()) * rowH;
+            if (!gUiInputBlocked && CheckCollisionPointRec(mouse, listRect)) {
+                teamListScroll = std::clamp(teamListScroll - wheel * 48.f, 0.f, std::max(0.f, totalH - listRect.height));
+            }
+            BeginScissorMode(static_cast<int>(listRect.x) + 1, static_cast<int>(listRect.y) + 1,
+                             static_cast<int>(listRect.width) - 2, static_cast<int>(listRect.height) - 2);
+            for (int ti = 0; ti < static_cast<int>(teams.size()); ++ti) {
+                const float ry = listRect.y + ti * rowH - teamListScroll;
+                if (ry + rowH < listRect.y || ry > listRect.y + listRect.height) continue;
+                const Rectangle row{listRect.x + 2.f, ry + 2.f, listRect.width - 14.f, rowH - 4.f};
+                const bool sel = (ti == selectedTeamIdx);
+                const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, row) && CheckCollisionPointRec(mouse, listRect);
+                DrawRectangleRec(row, sel ? Color{18, 20, 34, 245} : (hov ? Color{34, 38, 48, 230} : Color{22, 24, 28, 225}));
+                DrawRectangleLinesEx(row, sel ? 2.f : 1.f, sel ? Color{95, 108, 220, 255} : Color{82, 86, 94, 210});
+                const std::string lp = teamHqStore.resolveLogoPath(teams[ti].logoFile, assets);
+                if (!lp.empty()) {
+                    Texture2D lt = loadTex(lp).tex;
+                    if (lt.id) {
+                        DrawTexturePro(lt, {0, 0, static_cast<float>(lt.width), static_cast<float>(lt.height)},
+                                       {row.x + 6.f, row.y + 4.f, 62.f, 62.f}, {0, 0}, 0.f, WHITE);
+                    }
+                } else {
+                    DrawRectangle(static_cast<int>(row.x + 6.f), static_cast<int>(row.y + 4.f), 62, 62, Color{36, 38, 44, 255});
+                }
+                const int tx = static_cast<int>(row.x + 80.f);
+                const int tw = static_cast<int>(row.width - 90.f);
+                drawTextOutlined(fitText(teams[ti].name, tw, 18).c_str(), tx, static_cast<int>(row.y + 12.f), 18, WHITE);
+                if (!teams[ti].motto.empty()) {
+                    drawTextOutlined(fitText(teams[ti].motto, tw, 14).c_str(), tx, static_cast<int>(row.y + 38.f), 14, LIGHTGRAY);
+                }
+                if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    const double now = GetTime();
+                    playUiClick();
+                    if (lastTeamClickIdx == ti && (now - lastTeamClickT) < 0.35) {
+                        selectedTeamIdx = ti;
+                        lastTeamClickIdx = -1;
+                        beginMenuTransition([&]() {
+                            refreshHqSlotViews();
+                            hqSelectedSlot = 0;
+                            screen = Scr::TeamHQ;
+                        });
+                    } else {
+                        selectedTeamIdx = ti;
+                        lastTeamClickIdx = ti;
+                        lastTeamClickT = now;
+                    }
+                }
+            }
+            EndScissorMode();
+            const float maxTs = std::max(0.f, totalH - listRect.height);
+            if (maxTs > 0.f) {
+                const Rectangle track{listRect.x + listRect.width - 9.f, listRect.y + 2.f, 6.f, listRect.height - 4.f};
+                const float thumbH = std::max(26.f, track.height * listRect.height / totalH);
+                const float thumbY = track.y + (track.height - thumbH) * (teamListScroll / maxTs);
+                DrawRectangleRec(track, Color{24, 26, 32, 255});
+                DrawRectangleRec({track.x, thumbY, track.width, thumbH}, Color{110, 120, 145, 255});
+            }
+
+            const float btnY = listRect.y + listRect.height + 16.f;
+            if (uiRa2Button({listRect.x, btnY, 96.f, 26.f}, "New Team", false, true, 14)) {
+                modalTeamName.clear();
+                modalTeamMotto.clear();
+                modalTeamLogo = teamLogos.empty() ? "orange_skull.bmp" : teamLogos[0].filename;
+                modalLogoScroll = 0.f;
+                activeTextInputId = 1;
+                teamModal = TeamModalMode::NewTeam;
+            }
+            if (uiRa2Button({listRect.x + 106.f, btnY, 102.f, 26.f}, "Delete Team", false, !teams.empty(), 14)) {
+                teamModal = TeamModalMode::DeleteTeam;
+            }
+            if (uiRa2Button({listRect.x + listRect.width - 92.f, btnY, 92.f, 26.f}, "Continue", false, !teams.empty(), 14)) {
+                beginMenuTransition([&]() {
+                    refreshHqSlotViews();
+                    hqSelectedSlot = 0;
+                    screen = Scr::TeamHQ;
+                });
+            }
+            const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Main Menu", true, "Help", false);
+            if (bnav == 0) openOptions(false);
+            if (bnav == 1) beginMenuTransition([&]() { screen = Scr::Main; teamModal = TeamModalMode::None; activeTextInputId = -1; });
+        } else if (screen == Scr::TeamHQ) {
+            ensureTeamHqInit();
+            const auto& teams = teamHqStore.teams();
+            if (teams.empty()) {
+                screen = Scr::TeamSelect;
+            } else {
+                const auto& curTeam = teams[selectedTeamIdx];
+                const float marginX = 36.f;
+                const float logoSz = std::clamp(sw * 0.165f, 148.f, 184.f);
+                const float leftX = marginX + 24.f;
+                const float topY = 38.f;
+                const Rectangle logoBox{leftX, topY, logoSz, logoSz};
+                DrawRectangleRec(logoBox, Color{6, 8, 10, 255});
+                const std::string curLogoPath = teamHqStore.resolveLogoPath(curTeam.logoFile, assets);
+                if (!curLogoPath.empty()) {
+                    Texture2D lt = loadTex(curLogoPath).tex;
+                    if (lt.id) {
+                        DrawTexturePro(lt, {0, 0, static_cast<float>(lt.width), static_cast<float>(lt.height)},
+                                       logoBox, {0, 0}, 0.f, WHITE);
+                    }
+                }
+                DrawRectangleLinesEx(logoBox, 1.f, Color{180, 184, 192, 255});
+
+                const float rightX = logoBox.x + logoBox.width + 36.f;
+                const float rightW = std::max(460.f, sw - rightX - marginX);
+                const Rectangle hdrBox{rightX, topY, rightW, logoSz};
+                DrawRectangleRec(hdrBox, Color{42, 44, 48, 145});
+                DrawRectangleLinesEx(hdrBox, 1.f, Color{170, 174, 182, 240});
+                drawTextOutlined("TEAM HQ", static_cast<int>(hdrBox.x + 12.f), static_cast<int>(hdrBox.y + 10.f), 14, LIGHTGRAY);
+                if (uiRa2Button({hdrBox.x + hdrBox.width - 90.f, hdrBox.y + 6.f, 80.f, 22.f}, "Edit Team", false, true, 13)) {
+                    modalTeamName = curTeam.name;
+                    if (static_cast<int>(modalTeamName.size()) > ra2::kMaxTeamNameLen) modalTeamName.resize(ra2::kMaxTeamNameLen);
+                    modalTeamMotto = curTeam.motto;
+                    if (static_cast<int>(modalTeamMotto.size()) > ra2::kMaxTeamMottoLen) modalTeamMotto.resize(ra2::kMaxTeamMottoLen);
+                    modalTeamLogo = curTeam.logoFile;
+                    modalLogoScroll = 0.f;
+                    activeTextInputId = 1;
+                    teamModal = TeamModalMode::EditTeam;
+                }
+                drawTextOutlined(fitText(curTeam.name, static_cast<int>(hdrBox.width - 110.f), 26).c_str(),
+                                 static_cast<int>(hdrBox.x + 12.f), static_cast<int>(hdrBox.y + 34.f), 26, WHITE);
+                if (!curTeam.motto.empty()) {
+                    drawWrappedText(curTeam.motto, {hdrBox.x + 12.f, hdrBox.y + 70.f, hdrBox.width - 24.f, 62.f}, 16, Color{225, 228, 234, 255});
+                }
+                DrawRectangle(static_cast<int>(hdrBox.x + 12.f), static_cast<int>(hdrBox.y + hdrBox.height - 28.f), 54, 18, Color{155, 28, 28, 235});
+                DrawText("KILLS:", static_cast<int>(hdrBox.x + 17.f), static_cast<int>(hdrBox.y + hdrBox.height - 25.f), 12, WHITE);
+                drawTextOutlined(TextFormat("%d", curTeam.kills), static_cast<int>(hdrBox.x + 74.f),
+                                 static_cast<int>(hdrBox.y + hdrBox.height - 27.f), 16, WHITE);
+
+                const float navW = 132.f;
+                const float navX = logoBox.x + (logoBox.width - navW) * 0.5f;
+                const float navY = logoBox.y + logoBox.height + 54.f;
+                uiRa2Button({navX, navY, navW, 28.f}, "Robot Inventory", true, true, 14);
+                uiRa2Button({navX, navY + 34.f, navW, 28.f}, "League Standings", false, false, 14);
+                uiRa2Button({navX, navY + 68.f, navW, 28.f}, "Event Schedule", false, false, 14);
+                uiRa2Button({navX, navY + 102.f, navW, 28.f}, "Team History", false, false, 14);
+                if (uiRa2Button({navX - 6.f, sh - 108.f, navW + 12.f, 26.f}, "Select Different Team", false, true, 13)) {
+                    beginMenuTransition([&]() { screen = Scr::TeamSelect; teamModal = TeamModalMode::None; });
+                }
+
+                const float invY = hdrBox.y + hdrBox.height + 28.f;
+                const float invH = std::max(280.f, sh - invY - 76.f);
+                const Rectangle invBox{rightX, invY, rightW, invH};
+                DrawRectangleRec(invBox, Color{16, 18, 22, 230});
+                DrawRectangleLinesEx(invBox, 1.f, Color{170, 174, 182, 240});
+
+                const float footH = 44.f;
+                const float gridH = std::max(210.f, invH - footH - 8.f);
+                const float cellW = (rightW - 12.f) * 0.5f;
+                const float cellH = gridH / 3.f;
+                for (int s = 0; s < 6; ++s) {
+                    const int col = s / 3;
+                    const int row = s % 3;
+                    const Rectangle cell{invBox.x + 6.f + col * cellW, invBox.y + 6.f + row * cellH, cellW - 4.f, cellH - 4.f};
+                    const bool sel = (s == hqSelectedSlot);
+                    const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, cell);
+                    DrawRectangleRec(cell, sel ? Color{36, 40, 62, 240} : (hov ? Color{30, 32, 40, 235} : Color{20, 22, 26, 235}));
+                    DrawRectangleLinesEx(cell, sel ? 2.f : 1.f, sel ? Color{140, 130, 235, 255} : Color{56, 60, 68, 220});
+
+                    const float thSz = std::min(cell.height - 10.f, 118.f);
+                    const Rectangle thRect{cell.x + 6.f, cell.y + (cell.height - thSz) * 0.5f, thSz, thSz};
+                    const auto& sv = hqSlotViews[s];
+                    if (sv.occupied && sv.thumbTex.id) {
+                        DrawTexturePro(sv.thumbTex, {0, 0, static_cast<float>(sv.thumbTex.width), static_cast<float>(sv.thumbTex.height)},
+                                       thRect, {0, 0}, 0.f, WHITE);
+                    } else if (texNoBot.id) {
+                        DrawTexturePro(texNoBot, {0, 0, static_cast<float>(texNoBot.width), static_cast<float>(texNoBot.height)},
+                                       thRect, {0, 0}, 0.f, sv.occupied ? WHITE : Color{180, 180, 185, 210});
+                    } else {
+                        DrawRectangleRec(thRect, Color{10, 12, 14, 255});
+                    }
+                    DrawRectangleLinesEx(thRect, 1.f, Color{64, 68, 76, 220});
+
+                    const int tx = static_cast<int>(thRect.x + thRect.width + 16.f);
+                    const int tw = static_cast<int>(cell.x + cell.width - tx - 10.f);
+                    if (sv.occupied) {
+                        const std::string dispName = sv.name.empty() ? "Unnamed Robot" : sv.name;
+                        drawTextOutlined(fitText(dispName, tw, 17).c_str(), tx, static_cast<int>(cell.y + cell.height * 0.28f), 17, WHITE);
+                        const std::string clsLine = sv.hasChassisMesh
+                            ? (useWeight7
+                                   ? std::string(TextFormat("%s (%.1f kg)", weightTier7Name(sv.tier7), sv.massKg))
+                                   : std::string(TextFormat("%s (%.1f kg)", stockWeightName(sv.stockClass), sv.massKg)))
+                            : "Blank Robot (0.0 kg)";
+                        DrawText(fitText(clsLine, tw, 14).c_str(), tx, static_cast<int>(cell.y + cell.height * 0.56f), 14,
+                                 sv.hasChassisMesh ? Color{225, 72, 72, 255} : Color{170, 176, 186, 230});
+                    } else {
+                        DrawText("New Robot", tx, static_cast<int>(cell.y + cell.height * 0.34f), 16, Color{150, 155, 165, 235});
+                    }
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        const double now = GetTime();
+                        playUiClick();
+                        if (lastHqSlotClickIdx == s && (now - lastHqSlotClickT) < 0.35) {
+                            hqSelectedSlot = s;
+                            lastHqSlotClickIdx = -1;
+                            if (teamHqStore.ensureBlankBotInSlot(selectedTeamIdx, hqSelectedSlot)) {
+                                beginMenuTransition([&]() {
+                                    refreshHqSlotViews();
+                                    loadWorkshopBot(teamHqStore.botSlotPath(selectedTeamIdx, hqSelectedSlot).string(),
+                                                    selectedTeamIdx, hqSelectedSlot);
+                                    screen = Scr::Workshop;
+                                });
+                            }
+                        } else {
+                            hqSelectedSlot = s;
+                            lastHqSlotClickIdx = s;
+                            lastHqSlotClickT = now;
+                        }
+                    }
+                }
+
+                const bool slotOccupied = hqSlotViews[hqSelectedSlot].occupied;
+                const float fby = invBox.y + invBox.height - footH + 8.f;
+                if (uiRa2Button({invBox.x + 10.f, fby, 96.f, 28.f}, "Export Bot", false, slotOccupied, 14)) {
+                    fs::path outP;
+                    if (teamHqStore.exportBotFromSlot(selectedTeamIdx, hqSelectedSlot, exeDir / "OpenRA2_Designs", outP)) {
+                        rescanCustomBots();
+                        showHqToast("Exported: " + outP.filename().string());
+                    } else {
+                        showHqToast("Export failed");
+                    }
+                }
+                if (uiRa2Button({invBox.x + 114.f, fby, 96.f, 28.f}, "Import Bot", false, true, 14)) {
+                    scanImportCandidates();
+                    teamModal = TeamModalMode::ImportBot;
+                }
+                if (uiRa2Button({invBox.x + 218.f, fby, 96.f, 28.f}, "Scrap Bot", false, slotOccupied, 14)) {
+                    teamModal = TeamModalMode::ScrapBot;
+                }
+                if (uiRa2Button({invBox.x + invBox.width - 122.f, fby, 112.f, 28.f}, "WORKSHOP", false, true, 14)) {
+                    if (teamHqStore.ensureBlankBotInSlot(selectedTeamIdx, hqSelectedSlot)) {
+                        beginMenuTransition([&]() {
+                            refreshHqSlotViews();
+                            loadWorkshopBot(teamHqStore.botSlotPath(selectedTeamIdx, hqSelectedSlot).string(),
+                                            selectedTeamIdx, hqSelectedSlot);
+                            screen = Scr::Workshop;
+                        });
+                    }
+                }
+            }
+            const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Main Menu", true, "Help", false);
+            if (bnav == 0) openOptions(false);
+            if (bnav == 1) beginMenuTransition([&]() { screen = Scr::Main; teamModal = TeamModalMode::None; activeTextInputId = -1; });
+        } else if (screen == Scr::Workshop) {
+            if (ws.tab != WorkshopState::Tab::Wiring) stopWorkshopWiringAudio();
+            const float wsAngleStep = ws.angleLock10 ? ra2::chassis::kAngleLockStepDeg : ra2::chassis::kFreeAngleStepDeg;
+            const bool wsPrevBlocked = gUiInputBlocked;
+            if (ws.confirmClearCompsModal || ws.confirmAutoWireModal || ws.wireCtrlModalOpen || ws.wireConnModalOpen ||
+                ws.paintExportModalOpen || ws.paintImportModalOpen) gUiInputBlocked = true;
+            if (uiRa2Button({24.f, 16.f, 108.f, 26.f}, "Back to HQ", false, true, 14)) {
+                stopWorkshopWiringAudio();
+                beginMenuTransition([&]() {
+                    if (ws.testActive) exitTestRobot();
+                    activeTextInputId = -1;
+                    saveWorkshopOverviewIfDirty();
+                    refreshHqSlotViews();
+                    screen = Scr::TeamHQ;
+                });
+            }
+            const char* wHdr = "ROBOT WORKSHOP";
+            drawTextOutlined(wHdr, static_cast<int>((sw - MeasureText(wHdr, 24)) * 0.5f), 20, 24, WHITE);
+
+            const float tabY = 76.f, tabH = 28.f;
+            static constexpr const char* kWsTabs[6] = {"Overview", "Chassis", "Components", "Wiring", "Paint Shop", "Test Robot"};
+            const float tabW = 104.f, tabGap = 6.f;
+            const float tabsTotalW = tabW * 6.f + tabGap * 5.f;
+            const float tabsStartX = (sw - tabsTotalW) * 0.5f;
+            if (texCrossingWires.id) {
+                const float tw = static_cast<float>(texCrossingWires.width);
+                const float th = static_cast<float>(texCrossingWires.height);
+                const float tileH = 32.f;
+                const float tileW = std::max(1.f, tw * (tileH / std::max(1.f, th)));
+                int tileIdx = 0;
+                for (float x = 0.f; x < sw; x += tileW, ++tileIdx) {
+                    const Rectangle src = (tileIdx % 2 == 0)
+                        ? Rectangle{0.f, 0.f, tw, th}
+                        : Rectangle{0.f, 0.f, -tw, th};
+                    DrawTexturePro(texCrossingWires, src, {x, tabY - 2.f, tileW, tileH}, {0.f, 0.f}, 0.f, WHITE);
+                }
+            } else {
+                DrawLine(static_cast<int>(tabsStartX - 180.f), static_cast<int>(tabY + tabH * 0.5f),
+                         static_cast<int>(tabsStartX + tabsTotalW + 180.f), static_cast<int>(tabY + tabH * 0.5f),
+                         Color{200, 45, 45, 220});
+            }
+            const bool wsHasControlBoard = ra2::wiring::botHasControlBoard(ws.loadedBot);
+            if (ws.tab == WorkshopState::Tab::Wiring && (!ws.hasGeometry || !wsHasControlBoard)) {
+                ws.tab = ws.hasGeometry ? WorkshopState::Tab::Components : WorkshopState::Tab::Chassis;
+            }
+            for (int ti = 0; ti < 6; ++ti) {
+                const bool tabEnabled = (ti == 0 || ti == 1 || (ti == 2 && ws.hasGeometry) ||
+                                         (ti == 3 && ws.hasGeometry && wsHasControlBoard) ||
+                                         (ti == 4 && ws.hasGeometry) ||
+                                         (ti == 5 && ws.hasGeometry));
+                const bool tabSelected = (ti == 0 && ws.tab == WorkshopState::Tab::Overview) ||
+                                         (ti == 1 && ws.tab == WorkshopState::Tab::Chassis) ||
+                                         (ti == 2 && ws.tab == WorkshopState::Tab::Components) ||
+                                         (ti == 3 && ws.tab == WorkshopState::Tab::Wiring) ||
+                                         (ti == 4 && ws.tab == WorkshopState::Tab::PaintShop) ||
+                                         (ti == 5 && ws.tab == WorkshopState::Tab::TestRobot);
+                if (uiRa2Button({tabsStartX + ti * (tabW + tabGap), tabY, tabW, tabH}, kWsTabs[ti], tabSelected, tabEnabled, 14)) {
+                    activeTextInputId = -1;
+                    ws.chassisSub = WorkshopState::ChassisSub::Main;
+                    ws.compStyleDropdownOpen = false;
+                    ws.compStripDragging = false;
+                    ws.placingActive = false;
+                    ws.placeHasPos = false;
+                    ws.placeSnapHostSlot = -1;
+                    ws.placeHasCandidate = false;
+                    ws.gizmoHoverAxis = WorkshopState::GizmoAxis::None;
+                    ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+                    ws.gizmoPreview = {};
+                    ws.compEditSyncedIdx = -1;
+                    ws.wireDragging = false;
+                    ws.wireDragFromIdx = -1;
+                    ws.wireHoverComp = -1;
+                    ws.wirePreviewSwitch.clear();
+                    ws.wirePreviewSignals.clear();
+                    ws.wirePreviewPose.reset();
+                    ws.paintEffectDropOpen = false;
+                    ws.paintHoverPanel = -1;
+                    if (ws.paintPreviewActive) {
+                        uploadPaintCanvasToGpu(ws.paintCanvas);
+                        ws.paintPreviewActive = false;
+                    }
+                    stopWorkshopWiringAudio();
+                    if (ws.burstPreviewEnd) {
+                        ws.burstPreviewEnd = false;
+                        rebuildWorkshopGpuFromBot(false);
+                    }
+                    if (ti != 5 && ws.testActive) {
+                        exitTestRobot();
+                    }
+                    if (ti == 0) ws.tab = WorkshopState::Tab::Overview;
+                    else if (ti == 1) ws.tab = WorkshopState::Tab::Chassis;
+                    else if (ti == 2) {
+                        ws.tab = WorkshopState::Tab::Components;
+                        // Auto-select first item in active category if nothing selected yet.
+                        if (ws.compStripSel < 0) {
+                            const auto items = catalog.catalogItemsForCategory(ws.compCat, ws.cheatbotUnlocked);
+                            if (!items.empty()) {
+                                ws.compStripSel = 0;
+                                ws.compStyleIdx = 0;
+                                loadComponentPreview(items[0].canonicalFile, false);
+                            }
+                        }
+                    } else if (ti == 3) {
+                        ws.tab = WorkshopState::Tab::Wiring;
+                        if (ws.wireSelCtrl < 0 || ws.wireSelCtrl >= static_cast<int>(ws.loadedBot.controls.size())) {
+                            ws.wireSelCtrl = ws.loadedBot.controls.empty() ? -1 : 0;
+                        }
+                    } else if (ti == 4) {
+                        ws.tab = WorkshopState::Tab::PaintShop;
+                        if (ws.paintPanels.uvPolys.empty() && ws.hasGeometry) {
+                            initWorkshopPaintState(false);
+                        }
+                    } else if (ti == 5) {
+                        ws.tab = WorkshopState::Tab::TestRobot;
+                        if (!ws.testActive) {
+                            enterTestRobot(ws.testObstacleIdx);
+                        }
+                    }
+                }
+            }
+
+            const bool inStructureDesign = (ws.tab == WorkshopState::Tab::Chassis &&
+                                            (ws.chassisSub == WorkshopState::ChassisSub::Structure1 ||
+                                             ws.chassisSub == WorkshopState::ChassisSub::Structure2));
+            const bool inComponentsTab = (ws.tab == WorkshopState::Tab::Components);
+            const bool inWiringTab = (ws.tab == WorkshopState::Tab::Wiring);
+            const bool inPaintShopTab = (ws.tab == WorkshopState::Tab::PaintShop);
+            const bool inTestRobotTab = (ws.tab == WorkshopState::Tab::TestRobot);
+            if (ws.paintStatusT > 0.f) {
+                ws.paintStatusT = std::max(0.f, ws.paintStatusT - dt);
+                if (ws.paintStatusT <= 0.f) ws.paintStatusMsg.clear();
+            }
+            if (ws.compAlertT > 0.f) {
+                ws.compAlertT = std::max(0.f, ws.compAlertT - dt);
+                if (ws.compAlertT <= 0.f) ws.compAlertMsg.clear();
+            }
+
+            if (inTestRobotTab) {
+                const int targetRtW = std::max(64, static_cast<int>(testVpRect.width));
+                const int targetRtH = std::max(64, static_cast<int>(testVpRect.height));
+                if (!headless && (ws.testRt.id == 0 || ws.testRtW != targetRtW || ws.testRtH != targetRtH)) {
+                    if (ws.testRt.id != 0) UnloadRenderTexture(ws.testRt);
+                    ws.testRt = LoadRenderTexture(targetRtW, targetRtH);
+                    ws.testRtW = targetRtW;
+                    ws.testRtH = targetRtH;
+                }
+                if (!headless && ws.testRt.id != 0 && ws.testActive) {
+                    BeginTextureMode(ws.testRt);
+                    renderLiveArena3D(cam);
+                    EndTextureMode();
+                    DrawTexturePro(ws.testRt.texture,
+                                   {0.f, 0.f, static_cast<float>(ws.testRt.texture.width), -static_cast<float>(ws.testRt.texture.height)},
+                                   testVpRect, {0.f, 0.f}, 0.f, WHITE);
+                } else {
+                    DrawRectangleRec(testVpRect, Color{28, 32, 40, 255});
+                }
+                DrawRectangleLinesEx(testVpRect, 1.f, Color{18, 20, 24, 255});
+
+                // Top-left Obstacles selector matching stock RA2 Test Robot screen.
+                const float ox = testVpRect.x + 12.f;
+                float oy = testVpRect.y + 12.f;
+                drawTextOutlined("Obstacles:", static_cast<int>(ox), static_cast<int>(oy), 17, WHITE);
+                oy += 26.f;
+                for (int oi = 0; oi < 6; ++oi) {
+                    if (uiRa2Button({ox, oy, 96.f, 24.f}, kTestObstacles[oi].label, ws.testObstacleIdx == oi, true, 14)) {
+                        enterTestRobot(oi);
+                    }
+                    oy += 30.f;
+                }
+                oy += 10.f;
+                if (uiRa2Button({ox, oy, 96.f, 24.f}, "RESET", false, true, 14)) {
+                    enterTestRobot(ws.testObstacleIdx);
+                }
+
+                // Top-right stock status meter (POINTS: N/A).
+                if (texStatusMeter.id) {
+                    const float mScale = std::clamp(sh / 540.f, 1.15f, 1.45f);
+                    const float mcW = 84.f * mScale, mcH = 64.f * mScale;
+                    const float cx = std::floor(testVpRect.x + testVpRect.width - mcW - 12.f);
+                    const float cy = std::floor(testVpRect.y + 10.f);
+                    DrawTexturePro(texStatusMeter,
+                                   {0.f, 0.f, static_cast<float>(texStatusMeter.width), static_cast<float>(texStatusMeter.height)},
+                                   {cx, cy, mcW, mcH}, {0.f, 0.f}, 0.f, WHITE);
+                    const int nameFs = std::max(10, static_cast<int>(std::round(9.f * mScale)));
+                    const std::string nm = fitText(ws.name, static_cast<int>(mcW - 6.f), nameFs);
+                    const int nmW = MeasureText(nm.c_str(), nameFs);
+                    DrawText(nm.c_str(), static_cast<int>(cx + (mcW - nmW) * 0.5f),
+                             static_cast<int>(cy + std::max(1.f, (12.f * mScale - nameFs) * 0.5f)), nameFs, WHITE);
+
+                    const auto pwr = physics ? physics->botPowerStatus(0)
+                                             : ra2::sim::PhysicsWorld::BotPowerStatus{};
+                    const float elecFrac = (pwr.hasBattery && pwr.elecMaxCharge > 0.f)
+                                               ? std::clamp(pwr.elecCharge / pwr.elecMaxCharge, 0.f, 1.f)
+                                               : 0.f;
+                    const float airFrac = (pwr.hasAirTank && pwr.airMaxCharge > 0.f)
+                                              ? std::clamp(pwr.airCharge / pwr.airMaxCharge, 0.f, 1.f)
+                                              : 0.f;
+                    const float armorFrac = (!sim.empty()) ? sim[0].combat.armorFrac() : 1.f;
+                    if (texGreenBar.id && elecFrac > 0.f) {
+                        DrawTexturePro(texGreenBar,
+                                       {0.f, 0.f, static_cast<float>(texGreenBar.width), static_cast<float>(texGreenBar.height)},
+                                       {cx + 23.f * mScale, cy + 19.f * mScale, 52.f * elecFrac * mScale, 4.f * mScale},
+                                       {0.f, 0.f}, 0.f, WHITE);
+                    }
+                    if (texBlueBar.id && airFrac > 0.f) {
+                        DrawTexturePro(texBlueBar,
+                                       {0.f, 0.f, static_cast<float>(texBlueBar.width), static_cast<float>(texBlueBar.height)},
+                                       {cx + 23.f * mScale, cy + 29.f * mScale, 52.f * airFrac * mScale, 4.f * mScale},
+                                       {0.f, 0.f}, 0.f, WHITE);
+                    }
+                    if (texRedBar.id && armorFrac > 0.f) {
+                        DrawTexturePro(texRedBar,
+                                       {0.f, 0.f, static_cast<float>(texRedBar.width), static_cast<float>(texRedBar.height)},
+                                       {cx + 49.f * mScale, cy + 39.f * mScale, 26.f * armorFrac * mScale, 4.f * mScale},
+                                       {0.f, 0.f}, 0.f, WHITE);
+                    }
+                    const int crits = (!sim.empty()) ? sim[0].combat.critHits : 0;
+                    const float blinkT = (!sim.empty()) ? sim[0].combat.trafficBlinkT : 0.f;
+                    if (crits < ra2::combat::kChassisDestroyCritHits) {
+                        Texture2D dotTex{};
+                        float dotX = 29.f;
+                        bool dotOn = true;
+                        if (crits <= 0) {
+                            dotTex = texGreenDot;
+                            dotX = 29.f;
+                        } else if (crits == 1) {
+                            dotTex = texYellowDot;
+                            dotX = 24.f;
+                            dotOn = std::fmod(blinkT, 2.f * ra2::combat::kTrafficBlinkYellowPeriod) <
+                                    ra2::combat::kTrafficBlinkYellowPeriod;
+                        } else {
+                            dotTex = texRedDot;
+                            dotX = 19.f;
+                            dotOn = std::fmod(blinkT, 2.f * ra2::combat::kTrafficBlinkRedPeriod) <
+                                    ra2::combat::kTrafficBlinkRedPeriod;
+                        }
+                        if (dotOn && dotTex.id) {
+                            DrawTexturePro(dotTex,
+                                           {0.f, 0.f, static_cast<float>(dotTex.width), static_cast<float>(dotTex.height)},
+                                           {cx + dotX * mScale, cy + 39.f * mScale, 4.f * mScale, 4.f * mScale},
+                                           {0.f, 0.f}, 0.f, WHITE);
+                        }
+                    }
+                    const int ptsFs = std::max(10, static_cast<int>(std::round(10.f * mScale)));
+                    DrawText("N/A",
+                             static_cast<int>(cx + 48.f * mScale),
+                             static_cast<int>(cy + 51.f * mScale + std::max(0.f, (12.f * mScale - ptsFs) * 0.5f)),
+                             ptsFs, WHITE);
+                }
+
+                // Subtle bottom-left camera hint (+ notice if no controls wired).
+                const float hintY = testVpRect.y + testVpRect.height - 20.f;
+                drawTextOutlined("Drag: Orbit  |  Wheel: Zoom",
+                                 static_cast<int>(testVpRect.x + 12.f), static_cast<int>(hintY), 12, Color{220, 224, 232, 230});
+                if (ws.loadedBot.controls.empty()) {
+                    drawTextOutlined("No controls wired - open the Wiring tab to bind keys.",
+                                     static_cast<int>(testVpRect.x + 12.f), static_cast<int>(hintY - 18.f), 13, GOLD);
+                }
+
+                // Centered tip bar below the viewport.
+                const char* tipTxt = "Drive your robot with your wired controls to test handling and weapons against obstacles.";
+                const int tw = MeasureText(tipTxt, 15);
+                const float tipX = (sw - tw - 28.f) * 0.5f;
+                const float tipY = testVpRect.y + testVpRect.height + 10.f;
+                if (texTipIcon.id) DrawTexture(texTipIcon, static_cast<int>(tipX), static_cast<int>(tipY), WHITE);
+                else DrawText("[tip]", static_cast<int>(tipX), static_cast<int>(tipY), 13, SKYBLUE);
+                drawTextOutlined(tipTxt, static_cast<int>(tipX + 26.f), static_cast<int>(tipY + 1.f), 15, Color{145, 155, 255, 255});
+            } else {
+            const float vpX = 24.f, vpY = 128.f;
+            const float vpW = std::clamp(sw * 0.49f, 460.f, 700.f);
+            const float vpH = std::max(320.f, sh - vpY - 88.f);
+            const Rectangle vpRect{vpX, vpY, vpW, vpH};
+
+            auto makeWorkshopCam = [&]() -> Camera3D {
+                const float yRad = ws.yaw * DEG2RAD;
+                const float pRad = ws.pitch * DEG2RAD;
+                const float cp = std::cos(pRad);
+                Camera3D wcam{};
+                wcam.target = ws.center;
+                wcam.position = {
+                    ws.center.x + ws.dist * cp * std::sin(yRad),
+                    ws.center.y + ws.dist * std::sin(pRad),
+                    ws.center.z + ws.dist * cp * std::cos(yRad)
+                };
+                wcam.up = {0.f, 1.f, 0.f};
+                wcam.fovy = 42.f;
+                wcam.projection = CAMERA_PERSPECTIVE;
+                return wcam;
+            };
+
+            auto drawPartAtRa2World = [&](const GpuPart& g, const ra2::Mat4& ra2World, Color tint) {
+                const auto& W = ra2World.m;
+                float glMat[16] = {
+                    W[0][0], W[0][1], W[0][2], 0.f,
+                    W[1][0], W[1][1], W[1][2], 0.f,
+                    W[2][0], W[2][1], W[2][2], 0.f,
+                    W[3][0], W[3][1], W[3][2], 1.f,
+                };
+                rlPushMatrix();
+                rlScalef(1.f, 1.f, -1.f);
+                rlMultMatrixf(glMat);
+                DrawModel(g.model, {0.f, 0.f, 0.f}, 1.f, tint);
+                rlPopMatrix();
+            };
+
+            auto drawObbWireframe = [&](const ra2::placer::Obb& obb, Color col) {
+                auto toRl = [](Vec3 p) -> Vector3 { return {p.x, p.y, -p.z}; };
+                Vector3 c[8];
+                int idx = 0;
+                for (int sx : {-1, 1}) {
+                    for (int sy : {-1, 1}) {
+                        for (int sz : {-1, 1}) {
+                            const float px = obb.center.x
+                                + obb.axes[0].x * obb.halfExtents.x * sx
+                                + obb.axes[1].x * obb.halfExtents.y * sy
+                                + obb.axes[2].x * obb.halfExtents.z * sz;
+                            const float py = obb.center.y
+                                + obb.axes[0].y * obb.halfExtents.x * sx
+                                + obb.axes[1].y * obb.halfExtents.y * sy
+                                + obb.axes[2].y * obb.halfExtents.z * sz;
+                            const float pz = obb.center.z
+                                + obb.axes[0].z * obb.halfExtents.x * sx
+                                + obb.axes[1].z * obb.halfExtents.y * sy
+                                + obb.axes[2].z * obb.halfExtents.z * sz;
+                            c[idx++] = toRl({px, py, pz});
+                        }
+                    }
+                }
+                static constexpr int kEdges[12][2] = {
+                    {0,1},{0,2},{1,3},{2,3},
+                    {4,5},{4,6},{5,7},{6,7},
+                    {0,4},{1,5},{2,6},{3,7}
+                };
+                for (const auto& e : kEdges) DrawLine3D(c[e[0]], c[e[1]], col);
+            };
+
+            // Precompute compatible host AP slots when actively placing in Components tab.
+            auto syncCompTransformFields = [&]() {
+                if (ws.selPlacedComp >= 1 && ws.selPlacedComp < static_cast<int>(ws.loadedBot.components.size())) {
+                    const BotComponent& sc = ws.loadedBot.components[static_cast<size_t>(ws.selPlacedComp)];
+                    ws.compEditX = TextFormat("%.3f", sc.pos.x);
+                    ws.compEditY = TextFormat("%.3f", sc.height);
+                    ws.compEditZ = TextFormat("%.3f", sc.pos.z);
+                    const float deg = std::fmod(sc.angle * (180.f / PI), 360.f);
+                    ws.compEditAng = TextFormat("%.0f", deg < 0.f ? deg + 360.f : deg);
+                    ws.compEditSyncedIdx = ws.selPlacedComp;
+                } else {
+                    ws.compEditX.clear();
+                    ws.compEditY.clear();
+                    ws.compEditZ.clear();
+                    ws.compEditAng.clear();
+                    ws.compEditSyncedIdx = -1;
+                }
+            };
+            if (inComponentsTab && !ws.placingActive && ws.selPlacedComp >= 1 &&
+                ws.selPlacedComp < static_cast<int>(ws.loadedBot.components.size())) {
+                ws.gizmoFrame = ra2::placer::computeComponentGizmoFrame(ws.loadedBot, ws.assembled, ws.selPlacedComp);
+                if (ws.gizmoActiveAxis == WorkshopState::GizmoAxis::None &&
+                    ws.compEditSyncedIdx != ws.selPlacedComp &&
+                    !(activeTextInputId >= 76 && activeTextInputId <= 79)) {
+                    syncCompTransformFields();
+                }
+            } else {
+                ws.gizmoFrame = {};
+                ws.gizmoHoverAxis = WorkshopState::GizmoAxis::None;
+                if (ws.gizmoActiveAxis != WorkshopState::GizmoAxis::None) {
+                    ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+                    ws.gizmoPreview = {};
+                }
+                if (ws.compEditSyncedIdx != -1) syncCompTransformFields();
+            }
+            const bool gizmoDragging = (inComponentsTab && ws.gizmoActiveAxis != WorkshopState::GizmoAxis::None);
+            std::unordered_set<int> gizmoSubtreeSet;
+            if (gizmoDragging) {
+                for (int si : ws.gizmoPreview.subtreeIndices) gizmoSubtreeSet.insert(si);
+            }
+            const float gizmoLen = std::clamp(ws.dist * 0.16f, 0.22f, 0.70f);
+            const float gizmoRad = gizmoLen * 0.78f;
+            auto gizmoLiveOrigin = [&]() -> Vec3 {
+                if (gizmoDragging && ws.gizmoFrame.canTranslate && !ws.gizmoPreview.subtreeIndices.empty()) {
+                    return {ws.gizmoPreview.appliedPosXZ.x, ws.gizmoPreview.appliedHeightM, ws.gizmoPreview.appliedPosXZ.z};
+                }
+                return ws.gizmoFrame.origin;
+            };
+            auto makePerpBasis = [](Vec3 ax, Vec3& outU, Vec3& outV) {
+                const float l = std::sqrt(ax.x * ax.x + ax.y * ax.y + ax.z * ax.z);
+                if (l > 1e-6f) ax = {ax.x / l, ax.y / l, ax.z / l};
+                else ax = {0.f, 1.f, 0.f};
+                const Vec3 ref = (std::fabs(ax.y) < 0.9f) ? Vec3{0.f, 1.f, 0.f} : Vec3{1.f, 0.f, 0.f};
+                outU = {ax.y * ref.z - ax.z * ref.y, ax.z * ref.x - ax.x * ref.z, ax.x * ref.y - ax.y * ref.x};
+                const float ul = std::sqrt(outU.x * outU.x + outU.y * outU.y + outU.z * outU.z);
+                if (ul > 1e-6f) outU = {outU.x / ul, outU.y / ul, outU.z / ul};
+                else outU = {1.f, 0.f, 0.f};
+                outV = {ax.y * outU.z - ax.z * outU.y, ax.z * outU.x - ax.x * outU.z, ax.x * outU.y - ax.y * outU.x};
+            };
+
+            std::vector<ra2::placer::HostAttachSlot> wsHostSlots;
+            std::uint32_t wsChildMountFlags = ra2::placer::kAttachNone;
+            if (inComponentsTab && ws.placingActive && ws.compPreviewModel) {
+                for (const auto& ap : ws.compPreviewAps) {
+                    if (ap.id == ws.compSelectedMountId) { wsChildMountFlags = ap.flags; break; }
+                }
+                wsHostSlots = ra2::placer::findCompatibleHostSlots(ws.loadedBot, ws.assembled, wsChildMountFlags);
+            }
+
+            std::vector<ra2::Mat4> wireBodyDelta, wireMovingDelta;
+            std::vector<std::vector<ra2::Mat4>> wireHubDelta;
+            auto renderWorkshopScene = [&](RenderTexture2D& rt, int rtW, int rtH, bool drawGridAndArrow, bool compMode) {
+                BeginTextureMode(rt);
+                ClearBackground(Color{34, 36, 40, 255});
+                if (ws.hasGeometry && !ws.gpu.empty()) {
+                    const Camera3D wcam = makeWorkshopCam();
+                    BeginMode3D(wcam);
+                    if (drawGridAndArrow && !compMode) {
+                        DrawGrid(12, 0.5f);
+                    }
+                    if (compMode && !ws.loadedBot.components.empty()) {
+                        const BotComponent& ch = ws.loadedBot.components[0];
+                        const float chH = ch.chassisHeight > 0.f ? ch.chassisHeight : ra2::chassis::kDefaultHeightM;
+                        const size_t nb = ch.bottomPlate.size();
+                        if (nb >= 3) {
+                            std::vector<Vec3> botW(nb), topW(nb);
+                            for (size_t i = 0; i < nb; ++i) {
+                                botW[i] = ra2::chassis::bpToWorld(ch.bottomPlate[i], 0.f);
+                                const BotPoint2 tp = (i < ch.topPlate.size()) ? ch.topPlate[i] : ch.bottomPlate[i];
+                                topW[i] = ra2::chassis::bpToWorld(tp, chH);
+                            }
+                            rlDisableBackfaceCulling();
+                            rlBegin(RL_TRIANGLES);
+                            if (texBaseplateGrid.id) {
+                                rlSetTexture(texBaseplateGrid.id);
+                            } else {
+                                rlSetTexture(rlGetTextureIdDefault());
+                            }
+                            const Color bpCol = texBaseplateGrid.id ? Color{255, 255, 255, 240} : Color{40, 122, 108, 220};
+                            rlColor4ub(bpCol.r, bpCol.g, bpCol.b, bpCol.a);
+                            const float uvScale = 1.f / 0.11f;
+                            std::vector<int> idx(nb);
+                            for (size_t i = 0; i < nb; ++i) idx[i] = static_cast<int>(i);
+                            float signedA = 0.f;
+                            for (size_t i = 0; i < nb; ++i) {
+                                const auto& p = botW[i];
+                                const auto& q = botW[(i + 1) % nb];
+                                signedA += p.x * (-q.z) - q.x * (-p.z);
+                            }
+                            if (signedA < 0.f) std::reverse(idx.begin(), idx.end());
+                            auto emitTri = [&](int a, int b, int c) {
+                                for (int k : {a, b, c}) {
+                                    const Vec3& p = botW[k];
+                                    rlTexCoord2f(p.x * uvScale + 0.5f, p.z * uvScale + 0.5f);
+                                    rlVertex3f(p.x, 0.002f, -p.z);
+                                }
+                            };
+                            auto ptInTriXZ = [&](Vec3 p, Vec3 a, Vec3 b, Vec3 c) -> bool {
+                                auto s = [](Vec3 p1, Vec3 p2, Vec3 p3) {
+                                    return (p1.x - p3.x) * ((-p2.z) - (-p3.z)) - (p2.x - p3.x) * ((-p1.z) - (-p3.z));
+                                };
+                                float d1 = s(p, a, b), d2 = s(p, b, c), d3 = s(p, c, a);
+                                return !((d1 < -1e-6f || d2 < -1e-6f || d3 < -1e-6f) && (d1 > 1e-6f || d2 > 1e-6f || d3 > 1e-6f));
+                            };
+                            int guard = 0;
+                            while (idx.size() > 3 && guard++ < 64) {
+                                bool clipped = false;
+                                for (size_t i = 0; i < idx.size(); ++i) {
+                                    const int ia = idx[(i + idx.size() - 1) % idx.size()];
+                                    const int ib = idx[i];
+                                    const int ic = idx[(i + 1) % idx.size()];
+                                    const Vec3 &a = botW[ia], &b = botW[ib], &c = botW[ic];
+                                    if ((b.x - a.x) * ((-c.z) - (-a.z)) - ((-b.z) - (-a.z)) * (c.x - a.x) <= 1e-7f) continue;
+                                    bool inside = false;
+                                    for (size_t j = 0; j < idx.size(); ++j) {
+                                        if (j == i || j == (i + idx.size() - 1) % idx.size() || j == (i + 1) % idx.size()) continue;
+                                        if (ptInTriXZ(botW[idx[j]], a, b, c)) { inside = true; break; }
+                                    }
+                                    if (inside) continue;
+                                    emitTri(ia, ib, ic);
+                                    idx.erase(idx.begin() + static_cast<ptrdiff_t>(i));
+                                    clipped = true;
+                                    break;
+                                }
+                                if (!clipped) break;
+                            }
+                            if (idx.size() == 3) emitTri(idx[0], idx[1], idx[2]);
+                            rlEnd();
+                            rlDrawRenderBatchActive();
+                            rlSetTexture(0);
+                            if (!texBaseplateGrid.id) {
+                                for (float g = -1.1f; g <= 1.11f; g += 0.11f) {
+                                    DrawLine3D({g, 0.004f, -1.1f}, {g, 0.004f, 1.1f}, Color{120, 210, 190, 90});
+                                    DrawLine3D({-1.1f, 0.004f, g}, {1.1f, 0.004f, g}, Color{120, 210, 190, 90});
+                                }
+                            }
+                            const Color wireCol{215, 222, 232, 200};
+                            for (size_t i = 0; i < nb; ++i) {
+                                const size_t j = (i + 1) % nb;
+                                DrawLine3D({botW[i].x, botW[i].y, -botW[i].z}, {botW[j].x, botW[j].y, -botW[j].z}, wireCol);
+                                DrawLine3D({topW[i].x, topW[i].y, -topW[i].z}, {topW[j].x, topW[j].y, -topW[j].z}, wireCol);
+                                DrawLine3D({botW[i].x, botW[i].y, -botW[i].z}, {topW[i].x, topW[i].y, -topW[i].z}, wireCol);
+                            }
+                            rlEnableBackfaceCulling();
+                        }
+                    }
+                    rlEnableBackfaceCulling();
+                    rlSetCullFace(RL_CULL_FACE_BACK);
+                    curEv = curLm = curVc = -1;
+                    curAlphaCut = -1.f;
+                    curTwoSided = 0;
+                    for (const GpuPart& g : ws.gpu) {
+                        if (g.kind != 0) continue;
+                        if (compMode && g.isChassis) continue;
+                        setPartUniforms(g);
+                        const Color tint = (compMode && ws.selPlacedComp >= 1 && g.comp == ws.selPlacedComp)
+                            ? Color{255, 240, 185, 255}
+                            : WHITE;
+                        if (inWiringTab && g.comp >= 1 && g.comp < static_cast<int>(wireBodyDelta.size())) {
+                            const ra2::Mat4* pd = nullptr;
+                            if (g.steerHub >= 0 && g.comp < static_cast<int>(wireHubDelta.size()) &&
+                                g.steerHub < static_cast<int>(wireHubDelta[static_cast<size_t>(g.comp)].size())) {
+                                pd = &wireHubDelta[static_cast<size_t>(g.comp)][static_cast<size_t>(g.steerHub)];
+                            } else if (g.onAxle && g.comp < static_cast<int>(wireMovingDelta.size())) {
+                                pd = &wireMovingDelta[static_cast<size_t>(g.comp)];
+                            } else {
+                                pd = &wireBodyDelta[static_cast<size_t>(g.comp)];
+                            }
+                            drawPartAtRa2World(g, *pd, tint);
+                        } else if (gizmoDragging && g.comp >= 1 &&
+                                   gizmoSubtreeSet.count(g.comp) &&
+                                   g.comp < static_cast<int>(ws.gizmoPreview.partDeltas.size())) {
+                            const Color pvTint = ws.gizmoPreview.valid
+                                ? Color{190, 255, 200, 255}
+                                : Color{255, 115, 115, 255};
+                            drawPartAtRa2World(g, ws.gizmoPreview.partDeltas[static_cast<size_t>(g.comp)], pvTint);
+                        } else {
+                            DrawModelEx(g.model, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 0.f, {1.f, 1.f, -1.f}, tint);
+                        }
+                    }
+                    if (compMode && !ws.loadedBot.components.empty()) {
+                        const BotComponent& ch = ws.loadedBot.components[0];
+                        if (ch.hasMesh && !ch.mesh.indices.empty()) {
+                            rlDisableBackfaceCulling();
+                            rlDisableDepthMask();
+                            rlSetTexture(rlGetTextureIdDefault());
+                            rlBegin(RL_TRIANGLES);
+                            rlColor4ub(210, 220, 232, 26);
+                            for (size_t ti = 0; ti + 2 < ch.mesh.indices.size(); ti += 3) {
+                                for (int c = 0; c < 3; ++c) {
+                                    const Vec3& p = ch.mesh.points[ch.mesh.indices[ti + c]];
+                                    rlVertex3f(p.x, p.y, -p.z);
+                                }
+                            }
+                            rlEnd();
+                            rlEnableDepthMask();
+                            rlEnableBackfaceCulling();
+                        }
+                    }
+                    if (compMode && ws.selPlacedComp >= 1 && !ws.placingActive) {
+                        if (!gizmoDragging) {
+                            const auto subIdx = ra2::placer::collectComponentSubtree(ws.loadedBot, ws.selPlacedComp);
+                            for (size_t si = 0; si < subIdx.size(); ++si) {
+                                const int cIdx = subIdx[si];
+                                for (const PlacedPart& pp : ws.assembled.parts) {
+                                    if (pp.componentIndex != cIdx || !pp.model) continue;
+                                    const ComponentStats* sst = catalog.statsFor(ws.loadedBot.components[pp.componentIndex].file);
+                                    const auto obbs = ra2::placer::extractComponentObbs(*pp.model, pp.world, &pp, sst);
+                                    const Color oCol = (si == 0) ? Color{130, 220, 255, 235} : Color{85, 195, 225, 130};
+                                    for (const auto& o : obbs) drawObbWireframe(o, oCol);
+                                    break;
+                                }
+                            }
+                        }
+                        if (inComponentsTab && ws.gizmoFrame.valid) {
+                            auto toRl = [](Vec3 p) -> Vector3 { return {p.x, p.y, -p.z}; };
+                            const Vec3 g0 = gizmoLiveOrigin();
+                            const Vector3 r0 = toRl(g0);
+                            const float shaftR = std::max(0.006f, gizmoLen * 0.022f);
+                            const float tipLen = std::max(0.045f, gizmoLen * 0.22f);
+                            const float tipR = shaftR * 2.7f;
+                            auto isHi = [&](WorkshopState::GizmoAxis ax) {
+                                return ws.gizmoActiveAxis == ax ||
+                                       (ws.gizmoActiveAxis == WorkshopState::GizmoAxis::None && ws.gizmoHoverAxis == ax);
+                            };
+                            rlDrawRenderBatchActive();
+                            rlDisableDepthTest();
+                            if (ws.gizmoFrame.canTranslate) {
+                                const auto drawArrow = [&](Vec3 axis, Color baseCol, WorkshopState::GizmoAxis id) {
+                                    const Vec3 shaftEnd{g0.x + axis.x * (gizmoLen - tipLen),
+                                                        g0.y + axis.y * (gizmoLen - tipLen),
+                                                        g0.z + axis.z * (gizmoLen - tipLen)};
+                                    const Vec3 tipEnd{g0.x + axis.x * gizmoLen,
+                                                      g0.y + axis.y * gizmoLen,
+                                                      g0.z + axis.z * gizmoLen};
+                                    const Color col = isHi(id) ? YELLOW : baseCol;
+                                    DrawCylinderEx(r0, toRl(shaftEnd), shaftR, shaftR, 8, col);
+                                    DrawCylinderEx(toRl(shaftEnd), toRl(tipEnd), tipR, 0.001f, 10, col);
+                                };
+                                drawArrow({1.f, 0.f, 0.f}, Color{240, 70, 70, 255}, WorkshopState::GizmoAxis::MoveX);
+                                drawArrow({0.f, 1.f, 0.f}, Color{70, 230, 85, 255}, WorkshopState::GizmoAxis::MoveY);
+                                drawArrow({0.f, 0.f, 1.f}, Color{75, 135, 255, 255}, WorkshopState::GizmoAxis::MoveZ);
+
+                                const float sq = gizmoLen * 0.32f;
+                                const Vector3 c0 = r0;
+                                const Vector3 c1 = toRl({g0.x + sq, g0.y, g0.z});
+                                const Vector3 c2 = toRl({g0.x + sq, g0.y, g0.z + sq});
+                                const Vector3 c3 = toRl({g0.x, g0.y, g0.z + sq});
+                                const bool xzHi = isHi(WorkshopState::GizmoAxis::MoveXZ);
+                                rlDisableBackfaceCulling();
+                                rlSetTexture(rlGetTextureIdDefault());
+                                rlBegin(RL_TRIANGLES);
+                                rlColor4ub(xzHi ? 255 : 70, xzHi ? 240 : 210, xzHi ? 90 : 255, xzHi ? 165 : 85);
+                                rlVertex3f(c0.x, c0.y, c0.z); rlVertex3f(c1.x, c1.y, c1.z); rlVertex3f(c2.x, c2.y, c2.z);
+                                rlVertex3f(c0.x, c0.y, c0.z); rlVertex3f(c2.x, c2.y, c2.z); rlVertex3f(c3.x, c3.y, c3.z);
+                                rlEnd();
+                                rlEnableBackfaceCulling();
+                                const Color qCol = xzHi ? YELLOW : Color{95, 225, 255, 255};
+                                DrawLine3D(c0, c1, qCol); DrawLine3D(c1, c2, qCol);
+                                DrawLine3D(c2, c3, qCol); DrawLine3D(c3, c0, qCol);
+                            }
+                            Vec3 ru, rv;
+                            makePerpBasis(ws.gizmoFrame.rotAxis, ru, rv);
+                            const Color rotCol = isHi(WorkshopState::GizmoAxis::Rotate) ? WHITE : Color{250, 215, 70, 255};
+                            constexpr int kSegs = 48;
+                            for (int si = 0; si < kSegs; ++si) {
+                                const float a0 = (2.f * PI * si) / kSegs;
+                                const float a1 = (2.f * PI * (si + 1)) / kSegs;
+                                const Vec3 p0{g0.x + (ru.x * std::cos(a0) + rv.x * std::sin(a0)) * gizmoRad,
+                                              g0.y + (ru.y * std::cos(a0) + rv.y * std::sin(a0)) * gizmoRad,
+                                              g0.z + (ru.z * std::cos(a0) + rv.z * std::sin(a0)) * gizmoRad};
+                                const Vec3 p1{g0.x + (ru.x * std::cos(a1) + rv.x * std::sin(a1)) * gizmoRad,
+                                              g0.y + (ru.y * std::cos(a1) + rv.y * std::sin(a1)) * gizmoRad,
+                                              g0.z + (ru.z * std::cos(a1) + rv.z * std::sin(a1)) * gizmoRad};
+                                DrawLine3D(toRl(p0), toRl(p1), rotCol);
+                            }
+                            rlDrawRenderBatchActive();
+                            rlEnableDepthTest();
+                        }
+                    }
+                    if (compMode && ws.placingActive) {
+                        for (size_t si = 0; si < wsHostSlots.size(); ++si) {
+                            const auto& sl = wsHostSlots[si];
+                            const bool isSnap = (static_cast<int>(si) == ws.placeSnapHostSlot);
+                            const float sz = isSnap ? 0.056f : 0.042f;
+                            const Color c = isSnap ? YELLOW : Color{60, 235, 90, 230};
+                            const Vector3 pos{sl.worldPos.x, sl.worldPos.y, -sl.worldPos.z};
+                            DrawCube(pos, sz, sz, sz, c);
+                            DrawCubeWires(pos, sz, sz, sz, isSnap ? ORANGE : Color{20, 90, 30, 255});
+                        }
+                    }
+                    if (compMode && ws.placingActive && (ws.mirrorX || ws.mirrorZ) && !ws.loadedBot.components.empty()) {
+                        const Vec3 ctr = ra2::placer::computeChassisCenterXZ(ws.loadedBot);
+                        float mnX = -0.8f, mxX = 0.8f, mnZ = -0.8f, mxZ = 0.8f;
+                        const auto& bp = ws.loadedBot.components[0].bottomPlate;
+                        if (bp.size() >= 3) {
+                            mnX = 1e9f; mxX = -1e9f; mnZ = 1e9f; mxZ = -1e9f;
+                            for (const BotPoint2& p : bp) {
+                                const Vec3 w = ra2::chassis::bpToWorld(p, 0.f);
+                                mnX = std::min(mnX, w.x); mxX = std::max(mxX, w.x);
+                                mnZ = std::min(mnZ, w.z); mxZ = std::max(mxZ, w.z);
+                            }
+                        }
+                        if (ws.mirrorX) {
+                            DrawLine3D({ctr.x, 0.005f, -mnZ}, {ctr.x, 0.005f, -mxZ}, Color{90, 215, 255, 195});
+                        }
+                        if (ws.mirrorZ) {
+                            DrawLine3D({mnX, 0.005f, -ctr.z}, {mxX, 0.005f, -ctr.z}, Color{255, 190, 85, 195});
+                        }
+                    }
+                    if (compMode && ws.placingActive && ws.placeHasCandidate && !ws.compPreviewGpu.empty() && !ws.placeGroup.items.empty()) {
+                        auto drawDropShadowAt = [&](const ra2::Mat4& worldTm) {
+                            if (!ws.compPreviewModel) return;
+                            auto isShadowHelper = [](const std::string& nm) {
+                                std::string low = nm;
+                                for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                return low.find("collision") != std::string::npos ||
+                                       low.find("traction") != std::string::npos ||
+                                       low.find("zone") != std::string::npos ||
+                                       low.find("_sim") != std::string::npos ||
+                                       low.rfind("h_", 0) == 0;
+                            };
+                            std::vector<Vector2> projPts;
+                            float minY = 1e9f;
+                            auto gatherPts = [&](bool filterHelpers) {
+                                for (const GmfObject& o : ws.compPreviewModel->objects) {
+                                    if (o.type != 2 || o.mesh.verts.empty()) continue;
+                                    if (filterHelpers && isShadowHelper(o.name)) continue;
+                                    const Mat4 ow = o.tm * worldTm;
+                                    for (const Vec3& v : o.mesh.verts) {
+                                        const Vec3 wp = transformPt(ow, v);
+                                        minY = std::min(minY, wp.y);
+                                        projPts.push_back({wp.x, -wp.z});
+                                    }
+                                }
+                            };
+                            gatherPts(true);
+                            if (projPts.size() < 3) gatherPts(false);
+                            if (projPts.size() < 3) return;
+                            std::sort(projPts.begin(), projPts.end(), [](Vector2 a, Vector2 b) {
+                                return (a.x < b.x) || (a.x == b.x && a.y < b.y);
+                            });
+                            auto cross2 = [](Vector2 o, Vector2 a, Vector2 b) {
+                                return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+                            };
+                            std::vector<Vector2> hull;
+                            hull.reserve(projPts.size() * 2);
+                            for (const Vector2& p : projPts) {
+                                while (hull.size() >= 2 && cross2(hull[hull.size() - 2], hull.back(), p) <= 0.f)
+                                    hull.pop_back();
+                                hull.push_back(p);
+                            }
+                            const size_t lowerSz = hull.size();
+                            for (int i = static_cast<int>(projPts.size()) - 2; i >= 0; --i) {
+                                const Vector2& p = projPts[static_cast<size_t>(i)];
+                                while (hull.size() > lowerSz && cross2(hull[hull.size() - 2], hull.back(), p) <= 0.f)
+                                    hull.pop_back();
+                                hull.push_back(p);
+                            }
+                            if (hull.size() > 1) hull.pop_back();
+                            if (hull.size() < 3) return;
+                            Vector2 ctr{0.f, 0.f};
+                            for (const Vector2& p : hull) { ctr.x += p.x; ctr.y += p.y; }
+                            ctr.x /= static_cast<float>(hull.size());
+                            ctr.y /= static_cast<float>(hull.size());
+                            const float elev = std::max(0.f, minY);
+                            const float penumbra = 0.018f + elev * 0.03f;
+                            std::vector<Vector2> outer;
+                            outer.reserve(hull.size());
+                            for (const Vector2& p : hull) {
+                                const float dx = p.x - ctr.x, dy = p.y - ctr.y;
+                                const float len = std::hypot(dx, dy);
+                                if (len > 1e-5f) outer.push_back({p.x + (dx / len) * penumbra, p.y + (dy / len) * penumbra});
+                                else outer.push_back(p);
+                            }
+                            const unsigned char coreA = static_cast<unsigned char>(std::clamp(120.f - elev * 75.f, 45.f, 120.f));
+                            const unsigned char penA = static_cast<unsigned char>(static_cast<float>(coreA) * 0.42f);
+                            const float shY = 0.004f;
+                            rlDisableBackfaceCulling();
+                            rlDisableDepthMask();
+                            rlBegin(RL_TRIANGLES);
+                            rlSetTexture(rlGetTextureIdDefault());
+                            for (size_t i = 0; i < hull.size(); ++i) {
+                                const size_t j = (i + 1) % hull.size();
+                                rlColor4ub(0, 0, 0, penA);
+                                rlVertex3f(hull[i].x, shY, hull[i].y);
+                                rlVertex3f(outer[i].x, shY, outer[i].y);
+                                rlVertex3f(outer[j].x, shY, outer[j].y);
+                                rlVertex3f(hull[i].x, shY, hull[i].y);
+                                rlVertex3f(outer[j].x, shY, outer[j].y);
+                                rlVertex3f(hull[j].x, shY, hull[j].y);
+                            }
+                            rlColor4ub(0, 0, 0, coreA);
+                            for (size_t i = 1; i + 1 < hull.size(); ++i) {
+                                rlVertex3f(hull[0].x, shY, hull[0].y);
+                                rlVertex3f(hull[i].x, shY, hull[i].y);
+                                rlVertex3f(hull[i + 1].x, shY, hull[i + 1].y);
+                            }
+                            rlEnd();
+                            rlDrawRenderBatchActive();
+                            rlEnableDepthMask();
+                            rlEnableBackfaceCulling();
+                        };
+
+                        for (const auto& item : ws.placeGroup.items) {
+                            drawDropShadowAt(item.world);
+                            if (item.comp.parent <= 0 && item.comp.height > 0.005f) {
+                                const float gx = item.comp.pos.x;
+                                const float gz = -item.comp.pos.z;
+                                const Color gLine{115, 235, 210, 215};
+                                DrawLine3D({gx, 0.005f, gz}, {gx, item.comp.height, gz}, gLine);
+                                DrawLine3D({gx - 0.05f, 0.006f, gz}, {gx + 0.05f, 0.006f, gz}, gLine);
+                                DrawLine3D({gx, 0.006f, gz - 0.05f}, {gx, 0.006f, gz + 0.05f}, gLine);
+                            }
+                        }
+                        rlDisableDepthMask();
+                        for (const auto& item : ws.placeGroup.items) {
+                            const Color gTint = (item.validation.valid && ws.placeGroup.allValid)
+                                ? Color{230, 255, 230, 200}
+                                : (item.validation.valid ? Color{220, 235, 220, 175} : Color{255, 45, 45, 165});
+                            for (const GpuPart& g : ws.compPreviewGpu) {
+                                if (g.kind != 0) continue;
+                                setPartUniforms(g);
+                                drawPartAtRa2World(g, item.world, gTint);
+                            }
+                        }
+                        rlEnableDepthMask();
+                        if (ws.compPreviewModel) {
+                            const ComponentStats* cst = catalog.statsFor(ws.compActiveFile);
+                            for (const auto& item : ws.placeGroup.items) {
+                                if (item.validation.valid) continue;
+                                const auto obbs = ra2::placer::extractComponentObbs(
+                                    *ws.compPreviewModel, item.world, nullptr, cst);
+                                for (const auto& o : obbs) {
+                                    if (!o.passthru && !o.isMotorAxle) drawObbWireframe(o, Color{255, 70, 70, 220});
+                                }
+                            }
+                        }
+                    }
+                    if (inWiringTab) {
+                        auto partCenterRl = [&](int compIdx, Vector3& out) -> bool {
+                            for (const PlacedPart& pp : ws.assembled.parts) {
+                                if (pp.componentIndex != compIdx) continue;
+                                out = {pp.world.m[3][0], pp.world.m[3][1], -pp.world.m[3][2]};
+                                return true;
+                            }
+                            return false;
+                        };
+                        if (ws.wireSelCtrl >= 0 && ws.wireSelCtrl < static_cast<int>(ws.loadedBot.controls.size())) {
+                            const BotControl& selC = ws.loadedBot.controls[static_cast<size_t>(ws.wireSelCtrl)];
+                            Vector3 cbPos{0.f, 0.08f, 0.f};
+                            for (size_t bi = 1; bi < ws.loadedBot.components.size(); ++bi) {
+                                if (ws.loadedBot.components[bi].type == "ControlBoard") {
+                                    partCenterRl(static_cast<int>(bi), cbPos);
+                                    break;
+                                }
+                            }
+                            const float chH = (!ws.loadedBot.components.empty() && ws.loadedBot.components[0].chassisHeight > 0.f)
+                                ? ws.loadedBot.components[0].chassisHeight : ra2::chassis::kDefaultHeightM;
+                            const Vector3 stemTop{cbPos.x, chH + 0.36f, cbPos.z};
+                            rlDisableDepthTest();
+                            DrawCylinderEx(cbPos, stemTop, 0.011f, 0.011f, 6, Color{40, 125, 255, 245});
+                            const auto wired = ra2::wiring::wiredComponentsForControl(ws.loadedBot, selC.kind[0], selC.kind[1]);
+                            for (int wci : wired) {
+                                Vector3 cp{};
+                                if (partCenterRl(wci, cp)) {
+                                    DrawLine3D(cbPos, cp, Color{70, 175, 255, 255});
+                                }
+                                for (const PlacedPart& pp : ws.assembled.parts) {
+                                    if (pp.componentIndex != wci || !pp.model) continue;
+                                    const ComponentStats* sst = catalog.statsFor(ws.loadedBot.components[wci].file);
+                                    const auto obbs = ra2::placer::extractComponentObbs(*pp.model, pp.world, &pp, sst);
+                                    for (const auto& o : obbs) {
+                                        if (!o.isMotorAxle) drawObbWireframe(o, Color{95, 225, 255, 240});
+                                    }
+                                    break;
+                                }
+                            }
+                            rlEnableDepthTest();
+                        }
+                        if (ws.wireHoverComp >= 1 && ws.wireHoverComp < static_cast<int>(ws.loadedBot.components.size())) {
+                            rlDisableDepthTest();
+                            for (const PlacedPart& pp : ws.assembled.parts) {
+                                if (pp.componentIndex != ws.wireHoverComp || !pp.model) continue;
+                                const ComponentStats* sst = catalog.statsFor(ws.loadedBot.components[pp.componentIndex].file);
+                                const auto obbs = ra2::placer::extractComponentObbs(*pp.model, pp.world, &pp, sst);
+                                for (const auto& o : obbs) {
+                                    if (!o.isMotorAxle) drawObbWireframe(o, Color{255, 235, 90, 245});
+                                }
+                                break;
+                            }
+                            rlEnableDepthTest();
+                        }
+                    }
+                    rlEnableBackfaceCulling();
+                    rlSetCullFace(RL_CULL_FACE_BACK);
+                    if (inPaintShopTab && ws.paintEffect != ra2::paint::PaintEffect::Decals &&
+                        ws.paintHoverPanel >= 0 && !ws.loadedBot.components.empty()) {
+                        const BotComponent& ch = ws.loadedBot.components[0];
+                        const auto& pts = ch.mesh.points;
+                        const auto& nrms = ch.mesh.normals;
+                        const auto& idx = ch.mesh.indices;
+                        const Color hiCol{95, 225, 255, 235};
+                        for (size_t ti = 0; ti < ws.paintPanels.triPanel.size(); ++ti) {
+                            if (ws.paintPanels.triPanel[ti] != ws.paintHoverPanel) continue;
+                            const size_t base = ti * 3u;
+                            if (base + 2u >= idx.size()) continue;
+                            const int iv[3] = {idx[base], idx[base + 1u], idx[base + 2u]};
+                            if (iv[0] < 0 || iv[1] < 0 || iv[2] < 0 ||
+                                static_cast<size_t>(iv[0]) >= pts.size() ||
+                                static_cast<size_t>(iv[1]) >= pts.size() ||
+                                static_cast<size_t>(iv[2]) >= pts.size()) continue;
+                            Vector3 vp[3];
+                            for (int k = 0; k < 3; ++k) {
+                                const Vec3& p = pts[iv[k]];
+                                const Vec3 n = (static_cast<size_t>(iv[k]) < nrms.size()) ? nrms[iv[k]] : Vec3{0.f, 1.f, 0.f};
+                                vp[k] = {p.x + n.x * 0.004f, p.y + n.y * 0.004f, -(p.z + n.z * 0.004f)};
+                            }
+                            DrawLine3D(vp[0], vp[1], hiCol);
+                            DrawLine3D(vp[1], vp[2], hiCol);
+                            DrawLine3D(vp[2], vp[0], hiCol);
+                        }
+                    }
+                    if (drawGridAndArrow && !compMode) {
+                        const float axLen = std::max(1.2f, ws.radius * 1.45f);
+                        const float fx = -std::sin(ws.orientation);
+                        const float fz = -std::cos(ws.orientation);
+                        const Vector3 a0{ws.center.x, ws.center.y, ws.center.z};
+                        const Vector3 a1{ws.center.x + fx * axLen, ws.center.y, ws.center.z + fz * axLen};
+                        const float sx = -fz * 0.22f, sz = fx * 0.22f;
+                        const Vector3 ahL{a1.x - fx * 0.35f + sx, a1.y, a1.z - fz * 0.35f + sz};
+                        const Vector3 ahR{a1.x - fx * 0.35f - sx, a1.y, a1.z - fz * 0.35f - sz};
+                        DrawLine3D(a0, a1, YELLOW);
+                        DrawLine3D(a1, ahL, YELLOW);
+                        DrawLine3D(a1, ahR, YELLOW);
+                    }
+                    EndMode3D();
+                }
+                EndTextureMode();
+                (void)rtW; (void)rtH;
+            };
+
+            if (!inStructureDesign) {
+                const int targetRtW = std::max(64, static_cast<int>(vpW));
+                const int targetRtH = std::max(64, static_cast<int>(vpH));
+                if (ws.viewportRt.id == 0 || ws.vpW != targetRtW || ws.vpH != targetRtH) {
+                    if (ws.viewportRt.id != 0) UnloadRenderTexture(ws.viewportRt);
+                    ws.viewportRt = LoadRenderTexture(targetRtW, targetRtH);
+                    ws.vpW = targetRtW;
+                    ws.vpH = targetRtH;
+                }
+                const bool mouseInVp = !gUiInputBlocked && CheckCollisionPointRec(mouse, vpRect);
+                const Rectangle paintExpBtnRect{vpRect.x + 10.f, vpRect.y + vpRect.height - 34.f, 136.f, 24.f};
+                const Rectangle paintImpBtnRect{paintExpBtnRect.x + paintExpBtnRect.width + 6.f, paintExpBtnRect.y, 136.f, 24.f};
+                const bool overPaintVpBtn = inPaintShopTab &&
+                    (CheckCollisionPointRec(mouse, paintExpBtnRect) || CheckCollisionPointRec(mouse, paintImpBtnRect));
+                const bool shiftHeld = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+                const bool ctrlHeld = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+                // Pre-load active Paint Shop image asset for preview/click.
+                auto activePaintEffectPath = [&]() -> std::string {
+                    switch (ws.paintEffect) {
+                        case ra2::paint::PaintEffect::TextureFill:
+                            if (ws.paintTexSel >= 0 && ws.paintTexSel < static_cast<int>(paintLib.textureFills.size()))
+                                return paintLib.textureFills[ws.paintTexSel].fullPath;
+                            break;
+                        case ra2::paint::PaintEffect::SurfaceLayers:
+                            if (ws.paintSurfSel >= 0 && ws.paintSurfSel < static_cast<int>(paintLib.surfaceLayers.size()))
+                                return paintLib.surfaceLayers[ws.paintSurfSel].fullPath;
+                            break;
+                        case ra2::paint::PaintEffect::EdgeLines:
+                            if (ws.paintEdgeSel >= 0 && ws.paintEdgeSel < static_cast<int>(paintLib.edgeStyles.size()))
+                                return paintLib.edgeStyles[ws.paintEdgeSel].tgaPath;
+                            break;
+                        case ra2::paint::PaintEffect::Decals:
+                            if (ws.paintDecalSel >= 0 && ws.paintDecalSel < static_cast<int>(paintLib.decals.size()))
+                                return paintLib.decals[ws.paintDecalSel].fullPath;
+                            break;
+                        default: break;
+                    }
+                    return {};
+                };
+                if (inPaintShopTab) {
+                    const std::string pPath = activePaintEffectPath();
+                    if (!pPath.empty()) loadPaintSelTexture(pPath);
+                    if (ws.paintEffect == ra2::paint::PaintEffect::EdgeLines &&
+                        ws.paintEdgeSel >= 0 && ws.paintEdgeSel < static_cast<int>(paintLib.edgeStyles.size())) {
+                        loadPaintEdgePreview(paintLib.edgeStyles[ws.paintEdgeSel].previewPath);
+                    }
+                    if (!gUiInputBlocked && ctrlHeld && IsKeyPressed(KEY_Z) && activeTextInputId < 0 &&
+                        !ws.paintUndoStack.empty()) {
+                        ws.paintCanvas = std::move(ws.paintUndoStack.back());
+                        ws.paintUndoStack.pop_back();
+                        commitPaintCanvasToBot();
+                        playUiClick();
+                        showPaintStatus("Undid last paint action");
+                    }
+                }
+                if (inPaintShopTab && ws.paintEffect == ra2::paint::PaintEffect::Decals &&
+                    !gUiInputBlocked && activeTextInputId < 0) {
+                    if (IsKeyPressed(KEY_Q)) ws.paintDecalAngleDeg = std::fmod(ws.paintDecalAngleDeg - 15.f + 360.f, 360.f);
+                    if (IsKeyPressed(KEY_E)) ws.paintDecalAngleDeg = std::fmod(ws.paintDecalAngleDeg + 15.f, 360.f);
+                }
+                if (inComponentsTab && ws.placingActive) {
+                    const Vector2 md = GetMouseDelta();
+                    const float maxH = (ws.loadedBot.components.empty() || ws.loadedBot.components[0].chassisHeight <= 0.f)
+                        ? ra2::chassis::kDefaultHeightM : ws.loadedBot.components[0].chassisHeight;
+                    const float minPlaceH = ws.componentFreedom ? -1.5f : 0.f;
+                    const float maxPlaceH = ws.componentFreedom ? 3.0f : maxH;
+                    if (shiftHeld && !ctrlHeld) {
+                        ws.placeAngleAccumDeg += -md.y * 0.75f;
+                    } else if (ctrlHeld && ws.placeSnapHostSlot < 0) {
+                        ws.placeHeightAccumM = std::clamp(ws.placeHeightAccumM - md.y * 0.003f, minPlaceH, maxPlaceH);
+                    }
+                    if (IsKeyPressed(KEY_Q) || IsKeyPressed(KEY_LEFT))
+                        ws.placeAngleAccumDeg -= wsAngleStep;
+                    if (IsKeyPressed(KEY_E) || IsKeyPressed(KEY_RIGHT))
+                        ws.placeAngleAccumDeg += wsAngleStep;
+                    if (IsKeyPressed(KEY_R) || IsKeyPressed(KEY_UP))
+                        ws.placeHeightAccumM = std::clamp(ws.placeHeightAccumM + 0.05f, minPlaceH, maxPlaceH);
+                    if (IsKeyPressed(KEY_F) || IsKeyPressed(KEY_DOWN))
+                        ws.placeHeightAccumM = std::clamp(ws.placeHeightAccumM - 0.05f, minPlaceH, maxPlaceH);
+                    if (mouseInVp && std::fabs(wheel) > 1e-4f) {
+                        if (shiftHeld) {
+                            ws.placeAngleAccumDeg += (wheel > 0.f ? wsAngleStep : -wsAngleStep);
+                        } else if (ctrlHeld) {
+                            ws.placeHeightAccumM = std::clamp(ws.placeHeightAccumM + (wheel > 0.f ? 0.05f : -0.05f), minPlaceH, maxPlaceH);
+                        } else {
+                            ws.dist = std::clamp(ws.dist - wheel * 0.45f, std::max(0.8f, ws.radius * 0.9f), std::max(8.f, ws.radius * 7.f));
+                        }
+                    }
+                    ws.placeAngleDeg = ra2::chassis::snapAngleDeg(ws.placeAngleAccumDeg, wsAngleStep);
+                    ws.placeAngleDeg = std::fmod(ws.placeAngleDeg, 360.f);
+                    if (ws.placeAngleDeg < 0.f) ws.placeAngleDeg += 360.f;
+                    ws.placeHeightM = std::clamp(std::round(ws.placeHeightAccumM / 0.025f) * 0.025f, minPlaceH, maxPlaceH);
+                } else if (mouseInVp && !overPaintVpBtn && std::fabs(wheel) > 1e-4f) {
+                    if (inPaintShopTab && ws.paintEffect == ra2::paint::PaintEffect::Decals && shiftHeld) {
+                        ws.paintDecalAngleDeg = std::fmod(ws.paintDecalAngleDeg + (wheel > 0.f ? 15.f : -15.f) + 360.f, 360.f);
+                    } else {
+                        ws.dist = std::clamp(ws.dist - wheel * 0.45f, std::max(0.8f, ws.radius * 0.9f), std::max(8.f, ws.radius * 7.f));
+                    }
+                }
+
+                // 3D Transform Gizmo hit-testing & drag handling (takes priority over camera orbit).
+                auto distPtToSeg2D = [](Vector2 p, Vector2 a, Vector2 b) -> float {
+                    const float dx = b.x - a.x, dy = b.y - a.y;
+                    const float l2 = dx * dx + dy * dy;
+                    if (l2 < 1e-3f) return std::hypot(p.x - a.x, p.y - a.y);
+                    const float t = std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0.f, 1.f);
+                    return std::hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+                };
+                auto closestAxisParam = [](Vec3 orig, Vec3 dir, Vec3 p0, Vec3 axis) -> float {
+                    const Vec3 w0{p0.x - orig.x, p0.y - orig.y, p0.z - orig.z};
+                    const float a = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
+                    const float b = axis.x * dir.x + axis.y * dir.y + axis.z * dir.z;
+                    const float c = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z;
+                    const float d = axis.x * w0.x + axis.y * w0.y + axis.z * w0.z;
+                    const float e = dir.x * w0.x + dir.y * w0.y + dir.z * w0.z;
+                    const float denom = a * c - b * b;
+                    if (std::fabs(denom) < 1e-4f) return 0.f;
+                    return (b * e - c * d) / denom;
+                };
+                auto rayPlaneHitRa2 = [](Vec3 orig, Vec3 dir, Vec3 planePt, Vec3 planeN, Vec3& outHit) -> bool {
+                    const float denom = dir.x * planeN.x + dir.y * planeN.y + dir.z * planeN.z;
+                    if (std::fabs(denom) < 1e-4f) return false;
+                    const float t = ((planePt.x - orig.x) * planeN.x +
+                                     (planePt.y - orig.y) * planeN.y +
+                                     (planePt.z - orig.z) * planeN.z) / denom;
+                    if (t < 0.f || t > 50.f) return false;
+                    outHit = {orig.x + dir.x * t, orig.y + dir.y * t, orig.z + dir.z * t};
+                    return true;
+                };
+                if (inComponentsTab && !ws.placingActive && ws.selPlacedComp >= 1 && ws.gizmoFrame.valid &&
+                    ws.gizmoActiveAxis == WorkshopState::GizmoAxis::None) {
+                    ws.gizmoHoverAxis = WorkshopState::GizmoAxis::None;
+                    if (mouseInVp && !ws.dragging && !ws.draggingRight) {
+                        const Camera3D wcam = makeWorkshopCam();
+                        const Vector2 lm{mouse.x - vpRect.x, mouse.y - vpRect.y};
+                        const Vec3 g0 = ws.gizmoFrame.origin;
+                        const Vector2 s0 = GetWorldToScreenEx({g0.x, g0.y, -g0.z}, wcam, targetRtW, targetRtH);
+                        float bestD = 11.f;
+                        if (ws.gizmoFrame.canTranslate) {
+                            auto testArr = [&](Vec3 ax, WorkshopState::GizmoAxis id) {
+                                const Vector2 s1 = GetWorldToScreenEx(
+                                    {g0.x + ax.x * gizmoLen, g0.y + ax.y * gizmoLen, -(g0.z + ax.z * gizmoLen)},
+                                    wcam, targetRtW, targetRtH);
+                                const float d = distPtToSeg2D(lm, s0, s1);
+                                if (d < bestD) { bestD = d; ws.gizmoHoverAxis = id; }
+                            };
+                            testArr({1.f, 0.f, 0.f}, WorkshopState::GizmoAxis::MoveX);
+                            testArr({0.f, 1.f, 0.f}, WorkshopState::GizmoAxis::MoveY);
+                            testArr({0.f, 0.f, 1.f}, WorkshopState::GizmoAxis::MoveZ);
+                            if (ws.gizmoHoverAxis == WorkshopState::GizmoAxis::None) {
+                                const float sq = gizmoLen * 0.32f;
+                                const Vector2 q0 = s0;
+                                const Vector2 q1 = GetWorldToScreenEx({g0.x + sq, g0.y, -g0.z}, wcam, targetRtW, targetRtH);
+                                const Vector2 q2 = GetWorldToScreenEx({g0.x + sq, g0.y, -(g0.z + sq)}, wcam, targetRtW, targetRtH);
+                                const Vector2 q3 = GetWorldToScreenEx({g0.x, g0.y, -(g0.z + sq)}, wcam, targetRtW, targetRtH);
+                                auto ptInQuad = [&](Vector2 p) -> bool {
+                                    const Vector2 v[4] = {q0, q1, q2, q3};
+                                    bool inside = false;
+                                    for (int i = 0, j = 3; i < 4; j = i++) {
+                                        if (((v[i].y > p.y) != (v[j].y > p.y)) &&
+                                            (p.x < (v[j].x - v[i].x) * (p.y - v[i].y) / ((v[j].y - v[i].y) + 1e-6f) + v[i].x))
+                                            inside = !inside;
+                                    }
+                                    return inside;
+                                };
+                                if (ptInQuad(lm) || distPtToSeg2D(lm, q0, q2) < 9.f) {
+                                    ws.gizmoHoverAxis = WorkshopState::GizmoAxis::MoveXZ;
+                                }
+                            }
+                        }
+                        if (ws.gizmoHoverAxis == WorkshopState::GizmoAxis::None) {
+                            Vec3 ru, rv;
+                            makePerpBasis(ws.gizmoFrame.rotAxis, ru, rv);
+                            constexpr int kSegs = 48;
+                            float bestR = 11.f;
+                            for (int si = 0; si < kSegs; ++si) {
+                                const float a0 = (2.f * PI * si) / kSegs;
+                                const float a1 = (2.f * PI * (si + 1)) / kSegs;
+                                const Vec3 p0{g0.x + (ru.x * std::cos(a0) + rv.x * std::sin(a0)) * gizmoRad,
+                                              g0.y + (ru.y * std::cos(a0) + rv.y * std::sin(a0)) * gizmoRad,
+                                              g0.z + (ru.z * std::cos(a0) + rv.z * std::sin(a0)) * gizmoRad};
+                                const Vec3 p1{g0.x + (ru.x * std::cos(a1) + rv.x * std::sin(a1)) * gizmoRad,
+                                              g0.y + (ru.y * std::cos(a1) + rv.y * std::sin(a1)) * gizmoRad,
+                                              g0.z + (ru.z * std::cos(a1) + rv.z * std::sin(a1)) * gizmoRad};
+                                const float d = distPtToSeg2D(lm,
+                                    GetWorldToScreenEx({p0.x, p0.y, -p0.z}, wcam, targetRtW, targetRtH),
+                                    GetWorldToScreenEx({p1.x, p1.y, -p1.z}, wcam, targetRtW, targetRtH));
+                                if (d < bestR) { bestR = d; ws.gizmoHoverAxis = WorkshopState::GizmoAxis::Rotate; }
+                            }
+                        }
+                    }
+                }
+                if (inComponentsTab && ws.gizmoActiveAxis != WorkshopState::GizmoAxis::None) {
+                    if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                        ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+                        ws.gizmoPreview = {};
+                        syncCompTransformFields();
+                    } else if (ws.selPlacedComp >= 1 && ws.selPlacedComp < static_cast<int>(ws.loadedBot.components.size())) {
+                        const Camera3D wcam = makeWorkshopCam();
+                        const Ray ray = GetScreenToWorldRayEx({mouse.x - vpRect.x, mouse.y - vpRect.y}, wcam, targetRtW, targetRtH);
+                        const Vec3 rOrig{ray.position.x, ray.position.y, -ray.position.z};
+                        const Vec3 rDir{ray.direction.x, ray.direction.y, -ray.direction.z};
+                        const Vec3 g0{ws.gizmoOrigPosXZ.x, ws.gizmoOrigHeight, ws.gizmoOrigPosXZ.z};
+                        Vec3 np = ws.gizmoOrigPosXZ;
+                        float nh = ws.gizmoOrigHeight;
+                        float na = ws.gizmoOrigAngleDeg;
+                        const float maxH = (ws.loadedBot.components.empty() || ws.loadedBot.components[0].chassisHeight <= 0.f)
+                            ? ra2::chassis::kDefaultHeightM : ws.loadedBot.components[0].chassisHeight;
+                        const float gridSnap = shiftHeld ? 0.05f : 0.005f;
+                        auto snapG = [&](float v) { return std::round(v / gridSnap) * gridSnap; };
+                        switch (ws.gizmoActiveAxis) {
+                            case WorkshopState::GizmoAxis::MoveX: {
+                                const float s = closestAxisParam(rOrig, rDir, g0, {1.f, 0.f, 0.f});
+                                np.x = snapG(ws.gizmoOrigPosXZ.x + (s - ws.gizmoStartParam));
+                                break;
+                            }
+                            case WorkshopState::GizmoAxis::MoveY: {
+                                const float s = closestAxisParam(rOrig, rDir, g0, {0.f, 1.f, 0.f});
+                                const float minGizH = ws.componentFreedom ? -1.5f : 0.f;
+                                const float maxGizH = ws.componentFreedom ? 3.0f : maxH;
+                                nh = std::clamp(snapG(ws.gizmoOrigHeight + (s - ws.gizmoStartParam)), minGizH, maxGizH);
+                                break;
+                            }
+                            case WorkshopState::GizmoAxis::MoveZ: {
+                                const float s = closestAxisParam(rOrig, rDir, g0, {0.f, 0.f, 1.f});
+                                np.z = snapG(ws.gizmoOrigPosXZ.z + (s - ws.gizmoStartParam));
+                                break;
+                            }
+                            case WorkshopState::GizmoAxis::MoveXZ: {
+                                Vec3 hp;
+                                if (rayPlaneHitRa2(rOrig, rDir, g0, {0.f, 1.f, 0.f}, hp)) {
+                                    np.x = snapG(ws.gizmoOrigPosXZ.x + (hp.x - ws.gizmoStartPlanePt.x));
+                                    np.z = snapG(ws.gizmoOrigPosXZ.z + (hp.z - ws.gizmoStartPlanePt.z));
+                                }
+                                break;
+                            }
+                            case WorkshopState::GizmoAxis::Rotate: {
+                                const Vec3 ax = ws.gizmoFrame.rotAxis;
+                                const float facing = std::fabs(rDir.x * ax.x + rDir.y * ax.y + rDir.z * ax.z);
+                                Vec3 hp;
+                                if (facing >= 0.12f && rayPlaneHitRa2(rOrig, rDir, ws.gizmoFrame.origin, ax, hp)) {
+                                    const Vec3 v1{hp.x - ws.gizmoFrame.origin.x, hp.y - ws.gizmoFrame.origin.y, hp.z - ws.gizmoFrame.origin.z};
+                                    const Vec3& v0 = ws.gizmoStartRotVec;
+                                    const Vec3 cr{v0.y * v1.z - v0.z * v1.y, v0.z * v1.x - v0.x * v1.z, v0.x * v1.y - v0.y * v1.x};
+                                    const float dAngle = std::atan2(cr.x * ax.x + cr.y * ax.y + cr.z * ax.z,
+                                                                    v0.x * v1.x + v0.y * v1.y + v0.z * v1.z) * (180.f / PI);
+                                    na = ws.gizmoOrigAngleDeg + dAngle;
+                                } else {
+                                    na = ws.gizmoOrigAngleDeg + (mouse.x - ws.gizmoStartMouseX) * 0.6f;
+                                }
+                                break;
+                            }
+                            default: break;
+                        }
+                        ws.gizmoPreview = ra2::placer::computeSubtreeTransformPreview(
+                            ws.loadedBot, ws.assembled, ws.selPlacedComp, np, nh, na, catalog, wsAngleStep, ws.componentFreedom);
+                        ws.compEditX = TextFormat("%.3f", ws.gizmoPreview.appliedPosXZ.x);
+                        ws.compEditY = TextFormat("%.3f", ws.gizmoPreview.appliedHeightM);
+                        ws.compEditZ = TextFormat("%.3f", ws.gizmoPreview.appliedPosXZ.z);
+                        ws.compEditAng = TextFormat("%.0f", ws.gizmoPreview.appliedAngleDeg);
+                        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                            if (ws.gizmoPreview.valid) {
+                                BotComponent& rc = ws.loadedBot.components[static_cast<size_t>(ws.selPlacedComp)];
+                                if (rc.parent <= 0) {
+                                    rc.pos = {ws.gizmoPreview.appliedPosXZ.x, 0.f, ws.gizmoPreview.appliedPosXZ.z};
+                                    rc.height = ws.gizmoPreview.appliedHeightM;
+                                }
+                                rc.angle = ws.gizmoPreview.appliedAngleDeg * (PI / 180.f);
+                                rebuildWorkshopGpuFromBot(false);
+                                if (!ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass)) {
+                                    showCompAlert("Failed to save transformed component.");
+                                } else {
+                                    refreshHqSlotViews();
+                                }
+                                playWorkshopSfx("sounds\\point_plotted.wav");
+                            } else {
+                                showCompAlert(ws.gizmoPreview.alert.empty() ? "Cannot move superstructure here." : ws.gizmoPreview.alert);
+                            }
+                            ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+                            ws.gizmoPreview = {};
+                            syncCompTransformFields();
+                        }
+                    }
+                }
+
+                if (mouseInVp && !overPaintVpBtn && !(inPaintShopTab && ws.paintEffectDropOpen)) {
+                    if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                        ws.draggingRight = true;
+                        ws.pressPos = mouse;
+                        ws.pressMoved = false;
+                    }
+                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !(inComponentsTab && ws.placingActive)) {
+                        if (inComponentsTab && !ws.placingActive && ws.gizmoHoverAxis != WorkshopState::GizmoAxis::None &&
+                            ws.selPlacedComp >= 1 && ws.gizmoFrame.valid) {
+                            const Camera3D wcam = makeWorkshopCam();
+                            const Ray ray = GetScreenToWorldRayEx({mouse.x - vpRect.x, mouse.y - vpRect.y}, wcam, targetRtW, targetRtH);
+                            const Vec3 rOrig{ray.position.x, ray.position.y, -ray.position.z};
+                            const Vec3 rDir{ray.direction.x, ray.direction.y, -ray.direction.z};
+                            const BotComponent& rc = ws.loadedBot.components[static_cast<size_t>(ws.selPlacedComp)];
+                            ws.gizmoActiveAxis = ws.gizmoHoverAxis;
+                            ws.gizmoOrigPosXZ = {rc.pos.x, 0.f, rc.pos.z};
+                            ws.gizmoOrigHeight = rc.height;
+                            ws.gizmoOrigAngleDeg = rc.angle * (180.f / PI);
+                            ws.gizmoStartMouseX = mouse.x;
+                            const Vec3 g0 = ws.gizmoFrame.origin;
+                            if (ws.gizmoActiveAxis == WorkshopState::GizmoAxis::MoveX)
+                                ws.gizmoStartParam = closestAxisParam(rOrig, rDir, g0, {1.f, 0.f, 0.f});
+                            else if (ws.gizmoActiveAxis == WorkshopState::GizmoAxis::MoveY)
+                                ws.gizmoStartParam = closestAxisParam(rOrig, rDir, g0, {0.f, 1.f, 0.f});
+                            else if (ws.gizmoActiveAxis == WorkshopState::GizmoAxis::MoveZ)
+                                ws.gizmoStartParam = closestAxisParam(rOrig, rDir, g0, {0.f, 0.f, 1.f});
+                            else if (ws.gizmoActiveAxis == WorkshopState::GizmoAxis::MoveXZ)
+                                rayPlaneHitRa2(rOrig, rDir, g0, {0.f, 1.f, 0.f}, ws.gizmoStartPlanePt);
+                            else if (ws.gizmoActiveAxis == WorkshopState::GizmoAxis::Rotate) {
+                                Vec3 hp;
+                                if (rayPlaneHitRa2(rOrig, rDir, g0, ws.gizmoFrame.rotAxis, hp)) {
+                                    ws.gizmoStartRotVec = {hp.x - g0.x, hp.y - g0.y, hp.z - g0.z};
+                                } else {
+                                    ws.gizmoStartRotVec = {1.f, 0.f, 0.f};
+                                }
+                            }
+                            ws.gizmoPreview = ra2::placer::computeSubtreeTransformPreview(
+                                ws.loadedBot, ws.assembled, ws.selPlacedComp,
+                                ws.gizmoOrigPosXZ, ws.gizmoOrigHeight, ws.gizmoOrigAngleDeg, catalog, wsAngleStep, ws.componentFreedom);
+                            activeTextInputId = -1;
+                        } else {
+                            ws.dragging = true;
+                            ws.pressPos = mouse;
+                            ws.pressMoved = false;
+                        }
+                    }
+                }
+                if (ws.draggingRight) {
+                    if (std::hypot(mouse.x - ws.pressPos.x, mouse.y - ws.pressPos.y) > 4.f) ws.pressMoved = true;
+                    if (!IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
+                        if (inComponentsTab && ws.placingActive && !ws.pressMoved) {
+                            ws.placingActive = false;
+                            ws.placeHasCandidate = false;
+                        }
+                        ws.draggingRight = false;
+                    } else if (ws.hasGeometry) {
+                        const Vector2 md = GetMouseDelta();
+                        ws.yaw -= md.x * 0.45f;
+                        ws.pitch = std::clamp(ws.pitch + md.y * 0.40f, -65.f, 80.f);
+                    }
+                }
+                if (ws.dragging) {
+                    if (std::hypot(mouse.x - ws.pressPos.x, mouse.y - ws.pressPos.y) > 4.f) ws.pressMoved = true;
+                    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                        if (inComponentsTab && !ws.placingActive && !ws.pressMoved && mouseInVp && ws.hasGeometry) {
+                            const Camera3D wcam = makeWorkshopCam();
+                            const Ray ray = GetScreenToWorldRayEx({mouse.x - vpRect.x, mouse.y - vpRect.y}, wcam, targetRtW, targetRtH);
+                            const Vec3 rOrig{ray.position.x, ray.position.y, -ray.position.z};
+                            const Vec3 rDir{ray.direction.x, ray.direction.y, -ray.direction.z};
+                            int bestComp = -1;
+                            float bestT = 1e9f;
+                            for (const PlacedPart& pp : ws.assembled.parts) {
+                                if (pp.componentIndex < 1 || !pp.model) continue;
+                                const ComponentStats* pst = catalog.statsFor(ws.loadedBot.components[pp.componentIndex].file);
+                                const auto obbs = ra2::placer::extractComponentObbs(*pp.model, pp.world, &pp, pst);
+                                for (const auto& o : obbs) {
+                                    float t = 0.f;
+                                    if (ra2::placer::rayIntersectsObb(rOrig, rDir, o, t) && t < bestT) {
+                                        bestT = t;
+                                        bestComp = pp.componentIndex;
+                                    }
+                                }
+                            }
+                            if (bestComp != ws.selPlacedComp) {
+                                const bool wasEndPreview = ws.burstPreviewEnd;
+                                ws.selPlacedComp = bestComp;
+                                ws.burstPreviewEnd = false;
+                                if (wasEndPreview) rebuildWorkshopGpuFromBot(false);
+                            }
+                            if (bestComp >= 1) playUiClick();
+                        } else if (inWiringTab && !ws.pressMoved && mouseInVp && ws.hasGeometry) {
+                            if (ws.wireHoverComp >= 1 && ws.wireSelCtrl >= 0 &&
+                                ws.wireSelCtrl < static_cast<int>(ws.loadedBot.controls.size())) {
+                                const BotControl& selC = ws.loadedBot.controls[static_cast<size_t>(ws.wireSelCtrl)];
+                                ws.wireConnModalOpen = true;
+                                ws.wireConnCompIdx = ws.wireHoverComp;
+                                ws.wireConnCtrlIdx = ws.wireSelCtrl;
+                                ws.wireConnAct0 = ra2::wiring::getLinkAction(ws.loadedBot, ws.wireHoverComp, selC.kind[0], selC.kind[1], 0);
+                                ws.wireConnAct1 = ra2::wiring::getLinkAction(ws.loadedBot, ws.wireHoverComp, selC.kind[0], selC.kind[1], 1);
+                                ws.wireConnDropOpen = -1;
+                                playUiClick();
+                            }
+                        } else if (inPaintShopTab && !ws.pressMoved && mouseInVp && !overPaintVpBtn &&
+                                   !ws.paintEffectDropOpen && ws.hasGeometry && !ws.loadedBot.components.empty()) {
+                            const Camera3D wcam = makeWorkshopCam();
+                            const Ray ray = GetScreenToWorldRayEx({mouse.x - vpRect.x, mouse.y - vpRect.y}, wcam, targetRtW, targetRtH);
+                            const Vec3 rOrig{ray.position.x, ray.position.y, -ray.position.z};
+                            const Vec3 rDir{ray.direction.x, ray.direction.y, -ray.direction.z};
+                            const auto hit = ra2::paint::raycastChassisMesh(ws.loadedBot.components[0], ws.paintPanels, rOrig, rDir);
+                            if (hit.hit && hit.panelIdx >= 0) {
+                                bool applied = false;
+                                switch (ws.paintEffect) {
+                                    case ra2::paint::PaintEffect::ColorFill: {
+                                        const auto col = ra2::paint::sampleColorPicker(
+                                            colorPickerCpu.empty() ? nullptr : &colorPickerCpu,
+                                            ws.paintHueU, ws.paintSatV, ws.paintLum);
+                                        pushPaintUndo();
+                                        ra2::paint::applyColorFillPanel(ws.paintCanvas, ws.paintPanels, hit.panelIdx, col);
+                                        applied = true;
+                                        break;
+                                    }
+                                    case ra2::paint::PaintEffect::TextureFill:
+                                        if (!ws.paintSelCpu.empty()) {
+                                            pushPaintUndo();
+                                            ra2::paint::applyTextureFillPanel(ws.paintCanvas, ws.paintPanels, hit.panelIdx, ws.paintSelCpu);
+                                            applied = true;
+                                        }
+                                        break;
+                                    case ra2::paint::PaintEffect::SurfaceLayers:
+                                        if (!ws.paintSelCpu.empty()) {
+                                            pushPaintUndo();
+                                            ra2::paint::applySurfaceLayerPanel(ws.paintCanvas, ws.paintPanels, hit.panelIdx, ws.paintSelCpu);
+                                            applied = true;
+                                        }
+                                        break;
+                                    case ra2::paint::PaintEffect::EdgeLines:
+                                        if (!ws.paintSelCpu.empty() && ws.paintEdgeSel >= 0 &&
+                                            ws.paintEdgeSel < static_cast<int>(paintLib.edgeStyles.size())) {
+                                            pushPaintUndo();
+                                            ra2::paint::applyEdgeLinePanel(ws.paintCanvas, ws.paintPanels, hit.panelIdx,
+                                                                           paintLib.edgeStyles[ws.paintEdgeSel], ws.paintSelCpu);
+                                            applied = true;
+                                        }
+                                        break;
+                                    case ra2::paint::PaintEffect::Decals:
+                                        if (!ws.paintSelCpu.empty()) {
+                                            pushPaintUndo();
+                                            ra2::paint::applyDecal(ws.paintCanvas, ws.paintPanels, hit.panelIdx,
+                                                                   hit.u * ra2::paint::kChassisTexSize,
+                                                                   hit.v * ra2::paint::kChassisTexSize,
+                                                                   ws.paintDecalSize, ws.paintSelCpu,
+                                                                   ws.paintDecalAngleDeg * DEG2RAD);
+                                            applied = true;
+                                        }
+                                        break;
+                                }
+                                if (applied) {
+                                    commitPaintCanvasToBot();
+                                    playUiClick();
+                                }
+                            }
+                        }
+                        ws.dragging = false;
+                    } else if (ws.pressMoved && ws.hasGeometry) {
+                        const Vector2 md = GetMouseDelta();
+                        ws.yaw -= md.x * 0.45f;
+                        ws.pitch = std::clamp(ws.pitch + md.y * 0.40f, -65.f, 80.f);
+                    }
+                }
+
+                ws.placeHasCandidate = false;
+                if (inComponentsTab && ws.placingActive && ws.compPreviewModel) {
+                    const Camera3D wcam = makeWorkshopCam();
+                    const Vector2 localM{mouse.x - vpRect.x, mouse.y - vpRect.y};
+                    // Only update XZ / host snap when neither Shift (rotate) nor Ctrl (height) is held.
+                    if (!shiftHeld && !ctrlHeld && mouseInVp) {
+                        float bestPx = 28.f;
+                        int bestSlot = -1;
+                        for (size_t si = 0; si < wsHostSlots.size(); ++si) {
+                            const Vector3 wp{wsHostSlots[si].worldPos.x, wsHostSlots[si].worldPos.y, -wsHostSlots[si].worldPos.z};
+                            const Vector2 sp = GetWorldToScreenEx(wp, wcam, targetRtW, targetRtH);
+                            const float d = std::hypot(localM.x - sp.x, localM.y - sp.y);
+                            if (d < bestPx) { bestPx = d; bestSlot = static_cast<int>(si); }
+                        }
+                        if (bestSlot >= 0) {
+                            ws.placeSnapHostSlot = bestSlot;
+                        } else {
+                            ws.placeSnapHostSlot = -1;
+                            const Ray ray = GetScreenToWorldRayEx(localM, wcam, targetRtW, targetRtH);
+                            if (std::fabs(ray.direction.y) > 1e-4f) {
+                                const float t = (ws.placeHeightM - ray.position.y) / ray.direction.y;
+                                if (t > 0.f && t < 20.f) {
+                                    const float hx = ray.position.x + ray.direction.x * t;
+                                    const float hz = ray.position.z + ray.direction.z * t;
+                                    ws.placePosXZ = {hx, 0.f, -hz};
+                                    ws.placeHasPos = true;
+                                }
+                            }
+                        }
+                    }
+                    const ComponentStats* cst = catalog.statsFor(ws.compActiveFile);
+                    const std::string compType = (cst && !cst->base.empty()) ? cst->base : std::string("Component");
+                    if (ws.placeSnapHostSlot >= 0 && ws.placeSnapHostSlot < static_cast<int>(wsHostSlots.size())) {
+                        const auto& sl = wsHostSlots[ws.placeSnapHostSlot];
+                        ws.placeCandidate = ra2::placer::makeAttachedPlacement(
+                            compType, ws.compActiveFile, sl.parentComp, sl.parentMount, ws.compSelectedMountId, ws.placeAngleDeg, wsAngleStep);
+                        ws.placeHasCandidate = true;
+                    } else if (ws.placeHasPos) {
+                        ws.placeCandidate = ra2::placer::makeChassisPlacement(
+                            compType, ws.compActiveFile, ws.compSelectedMountId,
+                            ws.placePosXZ, ws.placeHeightM, ws.placeAngleDeg, wsAngleStep);
+                        ws.placeHasCandidate = true;
+                    }
+                    if (ws.placeHasCandidate) {
+                        ws.placeGroup = ra2::placer::buildAndValidateMirroredPlacement(
+                            ws.loadedBot, ws.assembled, ws.placeCandidate, *ws.compPreviewModel, catalog,
+                            ws.mirrorX, ws.mirrorZ, wsAngleStep, ws.componentFreedom);
+                        ws.placeCandidateWorld = ws.placeGroup.items.empty()
+                            ? ra2::Mat4{}
+                            : ws.placeGroup.items[0].world;
+                        ws.placeValidation = {ws.placeGroup.allValid, ws.placeGroup.alert};
+                    } else {
+                        ws.placeGroup = {};
+                    }
+                } else {
+                    ws.placeSnapHostSlot = -1;
+                }
+
+                // Step live kinematic control preview in Wiring tab so bound keys animate motors/wheels/flippers/pistons.
+                if (inWiringTab) {
+                    ws.wirePreviewSignals.clear();
+                    if (!gUiInputBlocked && !ws.wireCtrlModalOpen && !ws.wireConnModalOpen && activeTextInputId < 0) {
+                        for (const BotControl& c : ws.loadedBot.controls) {
+                            const int key = ra2::wiring::controlSignalKey(c.kind[0], c.kind[1]);
+                            if (c.kind[2] == ra2::wiring::kCtrlSwitch) {
+                                if (!c.keys.empty() && c.keys[0] > 0) {
+                                    const int rk = diToRaylib(c.keys[0]);
+                                    if (rk != KEY_NULL && IsKeyPressed(rk)) {
+                                        ws.wirePreviewSwitch[key] = !ws.wirePreviewSwitch[key];
+                                    }
+                                }
+                                ws.wirePreviewSignals[key] = ws.wirePreviewSwitch[key] ? 1.f : 0.f;
+                            } else if (c.kind[2] == ra2::wiring::kCtrlAnalog) {
+                                const bool pDown = c.keys.size() > 0 && c.keys[0] > 0 && IsKeyDown(diToRaylib(c.keys[0]));
+                                const bool nDown = c.keys.size() > 1 && c.keys[1] > 0 && IsKeyDown(diToRaylib(c.keys[1]));
+                                ws.wirePreviewSignals[key] = (pDown ? 1.f : 0.f) - (nDown ? 1.f : 0.f);
+                            } else {
+                                const bool bDown = !c.keys.empty() && c.keys[0] > 0 && IsKeyDown(diToRaylib(c.keys[0]));
+                                ws.wirePreviewSignals[key] = bDown ? 1.f : 0.f;
+                            }
+                        }
+                    }
+                    ws.wirePreviewPose.step(ws.loadedBot, ws.assembled, catalog, ws.wirePreviewSignals, dt);
+                    ws.wirePreviewPose.computePartDeltas(ws.loadedBot, ws.assembled, catalog,
+                                                         wireBodyDelta, wireMovingDelta, wireHubDelta);
+                    // Live motor loops & burst-fire SFX matching in-game audio (no power drain / collisions).
+                    if (!headless && audio.isEnabled() && audio.effectiveSfxGain() > 1e-4f &&
+                        !gUiInputBlocked && !ws.wireCtrlModalOpen && !ws.wireConnModalOpen && !showOptions) {
+                        for (size_t ci = 1; ci < ws.loadedBot.components.size(); ++ci) {
+                            if (ci < ws.wirePreviewPose.justFired.size() && ws.wirePreviewPose.justFired[ci]) {
+                                const ComponentStats* fst = catalog.statsFor(ws.loadedBot.components[ci].file);
+                                if (fst && !fst->fireSound.empty()) {
+                                    audio.play2D(fst->fireSound, 0.78f, 0.98f, ra2::audio::AudioBus::Sfx);
+                                }
+                            }
+                        }
+                        struct WireGrp {
+                            bool isWeapon = false;
+                            std::string clip;
+                            float omega = 0.f;
+                            bool commanded = false;
+                            float ratedGain = 14.f;
+                        };
+                        std::vector<WireGrp> groups;
+                        for (size_t ci = 1; ci < ws.loadedBot.components.size(); ++ci) {
+                            const BotComponent& bc = ws.loadedBot.components[ci];
+                            if (bc.type != "SpinMotor" && bc.type != "ServoMotor" && bc.type != "Steering") continue;
+                            const ComponentStats* mst = catalog.statsFor(bc.file);
+                            if (!mst || mst->motorSound.empty()) continue;
+                            const bool isWpn = (bc.type != "Steering") &&
+                                               !(ci < ws.wirePreviewPose.isWheelDrive.size() && ws.wirePreviewPose.isWheelDrive[ci]);
+                            const float omega = (bc.type == "Steering")
+                                ? ((ci < ws.wirePreviewPose.rollVel.size()) ? std::fabs(ws.wirePreviewPose.rollVel[ci]) : 0.f)
+                                : ((ci < ws.wirePreviewPose.angVel.size()) ? std::fabs(ws.wirePreviewPose.angVel[ci]) : 0.f);
+                            const bool cmd = (ci < ws.wirePreviewPose.commandedThrottle.size() &&
+                                              ws.wirePreviewPose.commandedThrottle[ci] > 0.05f);
+                            const float rg = (mst->gain > 0.f) ? mst->gain : 14.f;
+                            WireGrp* grp = nullptr;
+                            for (WireGrp& g : groups) {
+                                if (g.isWeapon == isWpn && g.clip == mst->motorSound) { grp = &g; break; }
+                            }
+                            if (!grp) {
+                                groups.push_back({isWpn, mst->motorSound, omega, cmd, rg});
+                            } else {
+                                grp->commanded = grp->commanded || cmd;
+                                if (omega >= grp->omega) {
+                                    grp->omega = omega;
+                                    grp->ratedGain = std::max(grp->ratedGain, rg);
+                                }
+                            }
+                        }
+                        std::vector<bool> matched(ws.wireMotorVoices.size(), false);
+                        const float cdt = std::clamp(dt, 0.001f, 0.1f);
+                        const float alpha = 1.f - std::exp(-cdt / 0.055f);
+                        for (const WireGrp& grp : groups) {
+                            const ra2::audio::MotorAudioParams mp =
+                                ra2::audio::computeMotorAudio(grp.omega, 1.0f, grp.commanded, grp.isWeapon, grp.ratedGain);
+                            if (!mp.active) continue;
+                            int vi = -1;
+                            for (size_t i = 0; i < ws.wireMotorVoices.size(); ++i) {
+                                if (!matched[i] && ws.wireMotorVoices[i].isWeapon == grp.isWeapon &&
+                                    ws.wireMotorVoices[i].clip == grp.clip) {
+                                    vi = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                            if (vi < 0) {
+                                const auto lid = audio.createLoop(grp.clip, 0.f, ra2::audio::AudioBus::Sfx);
+                                if (lid == ra2::audio::AudioEngine::kInvalidLoop) continue;
+                                ws.wireMotorVoices.push_back({grp.isWeapon, grp.clip, lid, mp.volume, mp.pitch});
+                                matched.push_back(true);
+                                audio.setLoopState(lid, true, mp.volume, mp.pitch, 0.5f);
+                            } else {
+                                matched[static_cast<size_t>(vi)] = true;
+                                auto& v = ws.wireMotorVoices[static_cast<size_t>(vi)];
+                                v.curVol += (mp.volume - v.curVol) * alpha;
+                                v.curPitch += (mp.pitch - v.curPitch) * alpha;
+                                audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, 0.5f);
+                            }
+                        }
+                        for (size_t i = 0; i < ws.wireMotorVoices.size(); ) {
+                            if (i < matched.size() && matched[i]) { ++i; continue; }
+                            auto& v = ws.wireMotorVoices[i];
+                            v.curVol += (0.f - v.curVol) * alpha;
+                            if (v.curVol < 0.01f) {
+                                if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) audio.destroyLoop(v.loopId);
+                                ws.wireMotorVoices.erase(ws.wireMotorVoices.begin() + static_cast<ptrdiff_t>(i));
+                                if (i < matched.size()) matched.erase(matched.begin() + static_cast<ptrdiff_t>(i));
+                            } else {
+                                audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, 0.5f);
+                                ++i;
+                            }
+                        }
+                    } else {
+                        stopWorkshopWiringAudio();
+                    }
+                } else {
+                    ws.wirePreviewSwitch.clear();
+                    ws.wirePreviewSignals.clear();
+                    ws.wirePreviewPose.reset();
+                    stopWorkshopWiringAudio();
+                }
+
+                // Hover ray-picking for wireable components in Wiring tab.
+                if (inWiringTab && mouseInVp && !ws.wireDragging && !ws.dragging && !ws.draggingRight && ws.hasGeometry) {
+                    const Camera3D wcam = makeWorkshopCam();
+                    const Ray ray = GetScreenToWorldRayEx({mouse.x - vpRect.x, mouse.y - vpRect.y}, wcam, targetRtW, targetRtH);
+                    const Vec3 rOrig{ray.position.x, ray.position.y, -ray.position.z};
+                    const Vec3 rDir{ray.direction.x, ray.direction.y, -ray.direction.z};
+                    int bestComp = -1;
+                    float bestT = 1e9f;
+                    for (const PlacedPart& pp : ws.assembled.parts) {
+                        if (pp.componentIndex < 1 || pp.componentIndex >= static_cast<int>(ws.loadedBot.components.size()) || !pp.model) continue;
+                        const BotComponent& bc = ws.loadedBot.components[static_cast<size_t>(pp.componentIndex)];
+                        if (!ra2::wiring::isWireableComponentType(bc.type)) continue;
+                        const ComponentStats* pst = catalog.statsFor(bc.file);
+                        const auto obbs = ra2::placer::extractComponentObbs(*pp.model, pp.world, &pp, pst);
+                        for (const auto& o : obbs) {
+                            float t = 0.f;
+                            if (ra2::placer::rayIntersectsObb(rOrig, rDir, o, t) && t < bestT) {
+                                bestT = t;
+                                bestComp = pp.componentIndex;
+                            }
+                        }
+                    }
+                    ws.wireHoverComp = bestComp;
+                } else if (!inWiringTab) {
+                    ws.wireHoverComp = -1;
+                }
+
+                // Paint Shop hover raycast & live Decal preview.
+                if (inPaintShopTab && mouseInVp && !overPaintVpBtn && !ws.dragging && !ws.draggingRight &&
+                    !ws.paintEffectDropOpen && ws.hasGeometry && !ws.loadedBot.components.empty()) {
+                    const Camera3D wcam = makeWorkshopCam();
+                    const Ray ray = GetScreenToWorldRayEx({mouse.x - vpRect.x, mouse.y - vpRect.y}, wcam, targetRtW, targetRtH);
+                    const Vec3 rOrig{ray.position.x, ray.position.y, -ray.position.z};
+                    const Vec3 rDir{ray.direction.x, ray.direction.y, -ray.direction.z};
+                    const auto hit = ra2::paint::raycastChassisMesh(ws.loadedBot.components[0], ws.paintPanels, rOrig, rDir);
+                    if (ws.paintEffect == ra2::paint::PaintEffect::Decals) {
+                        ws.paintHoverPanel = -1;
+                        if (hit.hit && hit.panelIdx >= 0 && !ws.paintSelCpu.empty() && !ws.paintCanvas.empty()) {
+                            ws.paintPreviewCanvas = ws.paintCanvas;
+                            ra2::paint::applyDecal(ws.paintPreviewCanvas, ws.paintPanels, hit.panelIdx,
+                                                   hit.u * ra2::paint::kChassisTexSize,
+                                                   hit.v * ra2::paint::kChassisTexSize,
+                                                   ws.paintDecalSize, ws.paintSelCpu,
+                                                   ws.paintDecalAngleDeg * DEG2RAD);
+                            uploadPaintCanvasToGpu(ws.paintPreviewCanvas);
+                            ws.paintPreviewActive = true;
+                        } else if (ws.paintPreviewActive) {
+                            uploadPaintCanvasToGpu(ws.paintCanvas);
+                            ws.paintPreviewActive = false;
+                        }
+                    } else {
+                        if (ws.paintPreviewActive) {
+                            uploadPaintCanvasToGpu(ws.paintCanvas);
+                            ws.paintPreviewActive = false;
+                        }
+                        ws.paintHoverPanel = hit.hit ? hit.panelIdx : -1;
+                    }
+                } else {
+                    ws.paintHoverPanel = -1;
+                    if (ws.paintPreviewActive) {
+                        uploadPaintCanvasToGpu(ws.paintCanvas);
+                        ws.paintPreviewActive = false;
+                    }
+                }
+
+                renderWorkshopScene(ws.viewportRt, ws.vpW, ws.vpH, !inPaintShopTab, inComponentsTab || inWiringTab);
+                DrawTextureRec(ws.viewportRt.texture,
+                               {0.f, 0.f, static_cast<float>(ws.vpW), -static_cast<float>(ws.vpH)},
+                               {vpRect.x, vpRect.y}, WHITE);
+                DrawRectangleLinesEx(vpRect, 1.f, Color{155, 160, 168, 240});
+
+                if (inPaintShopTab) {
+                    if (uiRa2Button(paintExpBtnRect, "Export Paint Template", false, ws.hasGeometry, 12)) {
+                        ws.paintEffectDropOpen = false;
+                        ws.paintExportName = ws.name.empty() ? "My Robot texture" : (ws.name + " texture");
+                        ws.paintExportCurrent = false;
+                        ws.paintExportModalOpen = true;
+                        activeTextInputId = 75;
+                    }
+                    if (uiRa2Button(paintImpBtnRect, "Import Custom Paint", false, ws.hasGeometry, 12)) {
+                        ws.paintEffectDropOpen = false;
+                        ws.paintCustomList = ra2::paint::scanCustomTextures(exeDir / "OpenRA2_CustomTextures", assets);
+                        ws.paintImportSel = 0;
+                        ws.paintImportScroll = 0.f;
+                        ws.paintImportPrevPath.clear();
+                        if (ws.paintImportPrevTex.id) { UnloadTexture(ws.paintImportPrevTex); ws.paintImportPrevTex = {}; }
+                        if (!ws.paintCustomList.empty()) loadPaintImportPreview(ws.paintCustomList[0].fullPath);
+                        ws.paintImportModalOpen = true;
+                    }
+                    if (texMouseZr.id) {
+                        DrawTexture(texMouseZr, static_cast<int>(vpRect.x + vpRect.width - texMouseZr.width - 8.f),
+                                    static_cast<int>(vpRect.y + vpRect.height - texMouseZr.height - 4.f), WHITE);
+                    }
+                }
+
+                if (inWiringTab) {
+                    // Floating selected-control badge projected above the blue ControlBoard stem.
+                    if (ws.wireSelCtrl >= 0 && ws.wireSelCtrl < static_cast<int>(ws.loadedBot.controls.size())) {
+                        const BotControl& selC = ws.loadedBot.controls[static_cast<size_t>(ws.wireSelCtrl)];
+                        Vector3 cbPos{0.f, 0.08f, 0.f};
+                        for (size_t bi = 1; bi < ws.loadedBot.components.size(); ++bi) {
+                            if (ws.loadedBot.components[bi].type == "ControlBoard") {
+                                for (const PlacedPart& pp : ws.assembled.parts) {
+                                    if (pp.componentIndex == static_cast<int>(bi)) {
+                                        cbPos = {pp.world.m[3][0], pp.world.m[3][1], -pp.world.m[3][2]};
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        const float chH = (!ws.loadedBot.components.empty() && ws.loadedBot.components[0].chassisHeight > 0.f)
+                            ? ws.loadedBot.components[0].chassisHeight : ra2::chassis::kDefaultHeightM;
+                        const Vector2 sp = GetWorldToScreenEx({cbPos.x, chH + 0.42f, cbPos.z}, makeWorkshopCam(), targetRtW, targetRtH);
+                        const float bx = std::clamp(vpRect.x + sp.x - 24.f, vpRect.x + 8.f, vpRect.x + vpRect.width - 56.f);
+                        const float by = std::clamp(vpRect.y + sp.y - 26.f, vpRect.y + 8.f, vpRect.y + vpRect.height - 52.f);
+                        const Texture2D iconTex = (selC.kind[2] == ra2::wiring::kCtrlSwitch) ? texCtrlIconSwitch.tex
+                                                : (selC.kind[2] == ra2::wiring::kCtrlButton) ? texCtrlIconButton.tex
+                                                                                             : texCtrlIconAnalog.tex;
+                        const char* kindLbl = (selC.kind[2] == ra2::wiring::kCtrlSwitch) ? "SWITCH"
+                                            : (selC.kind[2] == ra2::wiring::kCtrlButton) ? "BUTTON" : "ANALOG";
+                        if (iconTex.id) {
+                            DrawTexturePro(iconTex, {0, 0, static_cast<float>(iconTex.width), static_cast<float>(iconTex.height)},
+                                           {bx + 8.f, by, 32.f, 28.f}, {0, 0}, 0.f, WHITE);
+                        } else {
+                            DrawRectangleRec({bx + 8.f, by, 32.f, 28.f}, Color{230, 230, 235, 240});
+                        }
+                        const int kw = MeasureText(kindLbl, 10);
+                        drawTextOutlined(kindLbl, static_cast<int>(bx + 24.f - kw * 0.5f), static_cast<int>(by + 30.f), 10, WHITE);
+                    }
+                    if (ws.wireHoverComp >= 1 && ws.wireHoverComp < static_cast<int>(ws.loadedBot.components.size())) {
+                        const BotComponent& hc = ws.loadedBot.components[static_cast<size_t>(ws.wireHoverComp)];
+                        const ComponentStats* hst = catalog.statsFor(hc.file);
+                        std::string tip = (hst && !hst->displayName.empty()) ? hst->displayName : hc.type;
+                        if (ws.wireSelCtrl >= 0 && ws.wireSelCtrl < static_cast<int>(ws.loadedBot.controls.size())) {
+                            const BotControl& selC = ws.loadedBot.controls[static_cast<size_t>(ws.wireSelCtrl)];
+                            const std::string a0 = ra2::wiring::getLinkAction(ws.loadedBot, ws.wireHoverComp, selC.kind[0], selC.kind[1], 0);
+                            const std::string a1 = ra2::wiring::getLinkAction(ws.loadedBot, ws.wireHoverComp, selC.kind[0], selC.kind[1], 1);
+                            if (!a0.empty() || !a1.empty()) {
+                                tip += " [";
+                                if (!a0.empty()) tip += a0;
+                                if (!a0.empty() && !a1.empty()) tip += " / ";
+                                if (!a1.empty()) tip += a1;
+                                tip += "]";
+                            }
+                        }
+                        const int tw = MeasureText(tip.c_str(), 12);
+                        const Rectangle tt{std::clamp(mouse.x + 12.f, vpRect.x + 4.f, vpRect.x + vpRect.width - tw - 16.f),
+                                           std::max(vpRect.y + 4.f, mouse.y - 24.f),
+                                           static_cast<float>(tw + 12), 20.f};
+                        DrawRectangleRec(tt, Color{18, 22, 28, 238});
+                        DrawRectangleLinesEx(tt, 1.f, Color{95, 225, 255, 230});
+                        DrawText(tip.c_str(), static_cast<int>(tt.x + 6.f), static_cast<int>(tt.y + 4.f), 12, WHITE);
+                    }
+                    if (texMouseZr.id) {
+                        DrawTexture(texMouseZr, static_cast<int>(vpRect.x + vpRect.width - texMouseZr.width - 8.f),
+                                    static_cast<int>(vpRect.y + vpRect.height - texMouseZr.height - 4.f), WHITE);
+                    }
+                }
+
+                if (inComponentsTab) {
+                    if (gizmoDragging && !ws.gizmoPreview.subtreeIndices.empty()) {
+                        const char* modeLbl =
+                            ws.gizmoActiveAxis == WorkshopState::GizmoAxis::MoveX ? "Move X" :
+                            ws.gizmoActiveAxis == WorkshopState::GizmoAxis::MoveY ? "Move Y" :
+                            ws.gizmoActiveAxis == WorkshopState::GizmoAxis::MoveZ ? "Move Z" :
+                            ws.gizmoActiveAxis == WorkshopState::GizmoAxis::MoveXZ ? "Move XZ" : "Rotate";
+                        const char* gHud = TextFormat("%s  |  X=%+.3f  Y=%.3f  Z=%+.3f  Ang=%.0f deg  [%zu parts]  (Shift: 0.05m grid, RMB: cancel)",
+                            modeLbl, ws.gizmoPreview.appliedPosXZ.x, ws.gizmoPreview.appliedHeightM,
+                            ws.gizmoPreview.appliedPosXZ.z, ws.gizmoPreview.appliedAngleDeg,
+                            ws.gizmoPreview.subtreeIndices.size());
+                        const int gw = MeasureText(gHud, 12) + 16;
+                        const Rectangle gRec{vpRect.x + 8.f, vpRect.y + 8.f, static_cast<float>(std::min<int>(gw, static_cast<int>(vpRect.width - 16.f))), 22.f};
+                        DrawRectangleRec(gRec, Color{14, 18, 24, 225});
+                        DrawRectangleLinesEx(gRec, 1.f, ws.gizmoPreview.valid ? Color{95, 235, 130, 235} : Color{255, 95, 95, 235});
+                        DrawText(fitText(gHud, static_cast<int>(gRec.width - 12.f), 12).c_str(),
+                                 static_cast<int>(gRec.x + 7.f), static_cast<int>(gRec.y + 5.f), 12,
+                                 ws.gizmoPreview.valid ? Color{195, 255, 205, 255} : Color{255, 165, 165, 255});
+                    }
+                    const char* clsStr = ws.hasGeometry
+                        ? (useWeight7 ? weightTier7Name(ra2::classifyMass7(ws.weightKg)) : stockWeightName(ws.stockClass))
+                        : "Lightweight";
+                    const Rectangle wtBar{vpRect.x + 8.f, vpRect.y + vpRect.height - 54.f, 260.f, 22.f};
+                    DrawRectangleRec(wtBar, Color{14, 16, 20, 215});
+                    DrawText(TextFormat("Weight: %.1f   Classification: %s", ws.weightKg, clsStr),
+                             static_cast<int>(wtBar.x + 8.f), static_cast<int>(wtBar.y + 4.f), 13, Color{185, 205, 255, 255});
+
+                    const bool canRemove = (ws.selPlacedComp >= 1 && !ws.placingActive);
+                    const Rectangle rmBtn{vpRect.x + (vpRect.width - 56.f) * 0.5f, vpRect.y + vpRect.height - 40.f, 56.f, 34.f};
+                    const bool rmHov = !gUiInputBlocked && canRemove && CheckCollisionPointRec(mouse, rmBtn);
+                    if (texRemoveBtn.id) {
+                        DrawTexturePro(texRemoveBtn,
+                                       {0, 0, static_cast<float>(texRemoveBtn.width), static_cast<float>(texRemoveBtn.height)},
+                                       rmBtn, {0, 0}, 0.f,
+                                       canRemove ? (rmHov ? Color{255, 255, 255, 255} : Color{230, 230, 235, 245})
+                                                 : Color{130, 130, 135, 110});
+                    } else {
+                        DrawRectangleRec(rmBtn, canRemove ? (rmHov ? Color{145, 70, 70, 240} : Color{110, 50, 50, 230}) : Color{50, 50, 55, 150});
+                        DrawRectangleLinesEx(rmBtn, 1.f, canRemove ? WHITE : GRAY);
+                        DrawText("REMOVE", static_cast<int>(rmBtn.x + 12.f), static_cast<int>(rmBtn.y + 8.f), 12, canRemove ? WHITE : GRAY);
+                    }
+                    const bool delPressed = canRemove && (IsKeyPressed(KEY_DELETE) || IsKeyPressed(KEY_BACKSPACE));
+                    if ((rmHov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) || delPressed) {
+                        const int removedCnt = ra2::placer::removeComponentSubtree(ws.loadedBot, ws.selPlacedComp);
+                        if (removedCnt > 0) {
+                            playWorkshopSfx("sounds\\cmp_removal.wav");
+                            ws.selPlacedComp = -1;
+                            rebuildWorkshopGpuFromBot(false);
+                            if (!ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass)) {
+                                showCompAlert("Failed to save component removal.");
+                            } else {
+                                refreshHqSlotViews();
+                            }
+                        }
+                    }
+
+                    if (ws.placingActive && ws.placeHasCandidate && mouseInVp && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        if (ws.placeGroup.allValid && !ws.placeGroup.items.empty()) {
+                            const int newIdx = static_cast<int>(ws.loadedBot.components.size());
+                            for (const auto& item : ws.placeGroup.items) {
+                                ws.loadedBot.components.push_back(item.comp);
+                            }
+                            const ComponentStats* cst = catalog.statsFor(ws.compActiveFile);
+                            if (cst && !cst->attachSound.empty() && gUiAudio && gUiAudio->isEnabled() && gUiAudio->effectiveSfxGain() > 1e-4f) {
+                                gUiAudio->play2D(cst->attachSound, 0.70f, 1.0f, ra2::audio::AudioBus::Sfx);
+                            } else {
+                                playUiClick();
+                            }
+                            ws.placingActive = false;
+                            ws.placeHasCandidate = false;
+                            ws.placeHasPos = false;
+                            ws.placeSnapHostSlot = -1;
+                            ws.placeGroup = {};
+                            ws.selPlacedComp = newIdx;
+                            rebuildWorkshopGpuFromBot(false);
+                            if (!ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass)) {
+                                showCompAlert("Failed to save robot components.");
+                            } else {
+                                refreshHqSlotViews();
+                            }
+                        } else {
+                            showCompAlert(ws.placeGroup.alert);
+                        }
+                    }
+
+                    if (ws.placingActive) {
+                        const char* mirStr = (ws.mirrorX && ws.mirrorZ) ? "  Mirror: X+Z"
+                                           : ws.mirrorX                 ? "  Mirror: X"
+                                           : ws.mirrorZ                 ? "  Mirror: Z"
+                                                                        : "";
+                        const char* frStr = ws.componentFreedom ? "  [FREEDOM]" : "";
+                        const char* hudTxt = TextFormat("Angle: %.0f deg (%.0f step)  Height: %.2fm%s%s",
+                                                        ws.placeAngleDeg, wsAngleStep, ws.placeHeightM, mirStr, frStr);
+                        const float hudW = std::max(368.f, static_cast<float>(MeasureText(hudTxt, 11) + 18));
+                        const Rectangle pHud{vpRect.x + 10.f, vpRect.y + 10.f, hudW, 26.f};
+                        DrawRectangleRec(pHud, Color{16, 20, 26, 210});
+                        DrawRectangleLinesEx(pHud, 1.f, ws.placeValidation.valid ? Color{120, 210, 140, 210} : Color{235, 90, 90, 220});
+                        DrawText(hudTxt, static_cast<int>(pHud.x + 8.f), static_cast<int>(pHud.y + 7.f), 11, WHITE);
+                    }
+                    if (texShiftRotate.id) {
+                        DrawTexture(texShiftRotate, static_cast<int>(vpRect.x + 8.f),
+                                    static_cast<int>(vpRect.y + vpRect.height - texShiftRotate.height - 4.f), WHITE);
+                    }
+                    if (texMouseAzr.id) {
+                        DrawTexture(texMouseAzr, static_cast<int>(vpRect.x + vpRect.width - texMouseAzr.width - 8.f),
+                                    static_cast<int>(vpRect.y + vpRect.height - texMouseAzr.height - 6.f), WHITE);
+                    }
+                } else if (texMouseZr.id) {
+                    DrawTexture(texMouseZr, static_cast<int>(vpRect.x + vpRect.width - texMouseZr.width - 8.f),
+                                static_cast<int>(vpRect.y + vpRect.height - texMouseZr.height - 6.f), WHITE);
+                } else {
+                    DrawText("WHEEL-ZOOM  LMB-ROTATE", static_cast<int>(vpRect.x + vpRect.width - 170.f),
+                             static_cast<int>(vpRect.y + vpRect.height - 20.f), 11, Color{160, 225, 160, 220});
+                }
+            }
+
+            if (inStructureDesign) {
+                const bool isStep2 = (ws.chassisSub == WorkshopState::ChassisSub::Structure2);
+                const float bpSide = std::min(vpRect.width, vpRect.height);
+                const Rectangle bpOuter{vpRect.x + (vpRect.width - bpSide) * 0.5f, vpRect.y, bpSide, bpSide};
+                if (texBlueprint.id) {
+                    DrawTexturePro(texBlueprint,
+                                   {0, 0, static_cast<float>(texBlueprint.width), static_cast<float>(texBlueprint.height)},
+                                   bpOuter, {0, 0}, 0.f, WHITE);
+                } else {
+                    DrawRectangleRec(bpOuter, Color{38, 52, 70, 255});
+                }
+                DrawRectangleLinesEx(bpOuter, 1.f, Color{185, 198, 214, 230});
+
+                const float bpPad = 14.f;
+                const Rectangle bpGrid{bpOuter.x + bpPad, bpOuter.y + bpPad, bpOuter.width - 2.f * bpPad, bpOuter.height - 2.f * bpPad};
+                auto bpToScr = [&](const ra2::BotPoint2& p) -> Vector2 {
+                    return {
+                        bpGrid.x + (p.x / 1000.f) * bpGrid.width,
+                        bpGrid.y + (p.y / 1000.f) * bpGrid.height
+                    };
+                };
+                auto scrToBp = [&](Vector2 s) -> ra2::BotPoint2 {
+                    float bx = std::clamp(((s.x - bpGrid.x) / bpGrid.width) * 1000.f, 0.f, 1000.f);
+                    float by = std::clamp(((s.y - bpGrid.y) / bpGrid.height) * 1000.f, 0.f, 1000.f);
+                    if (ws.sdSnap) {
+                        bx = ra2::chassis::snapBp(bx);
+                        by = ra2::chassis::snapBp(by);
+                    } else {
+                        bx = std::round(bx);
+                        by = std::round(by);
+                    }
+                    return {bx, by};
+                };
+
+                // Draw crisp 20x20 grid (10 major squares of 100 units, 20 minor cells of 50 units).
+                for (int gi = 0; gi <= 20; ++gi) {
+                    const bool major = (gi % 2 == 0);
+                    const float t = static_cast<float>(gi) / 20.f;
+                    const Color gc = major ? Color{175, 192, 210, 120} : Color{140, 158, 178, 55};
+                    const float gx = bpGrid.x + t * bpGrid.width;
+                    const float gy = bpGrid.y + t * bpGrid.height;
+                    DrawLine(static_cast<int>(gx), static_cast<int>(bpGrid.y), static_cast<int>(gx), static_cast<int>(bpGrid.y + bpGrid.height), gc);
+                    DrawLine(static_cast<int>(bpGrid.x), static_cast<int>(gy), static_cast<int>(bpGrid.x + bpGrid.width), static_cast<int>(gy), gc);
+                }
+
+                // Interaction on Blueprint canvas.
+                const bool inBp = !gUiInputBlocked && CheckCollisionPointRec(mouse, bpOuter);
+                auto& activePoly = isStep2 ? ws.sdTop : ws.sdBottom;
+                auto syncSdCoordFieldsFrom = [&](const std::vector<ra2::BotPoint2>& poly) {
+                    if (poly.empty()) {
+                        ws.sdSelVert = -1;
+                        ws.sdEditX.clear();
+                        ws.sdEditZ.clear();
+                        return;
+                    }
+                    if (ws.sdSelVert < 0 || ws.sdSelVert >= static_cast<int>(poly.size())) {
+                        ws.sdSelVert = 0;
+                    }
+                    ws.sdEditX = TextFormat("%.0f", poly[ws.sdSelVert].x);
+                    ws.sdEditZ = TextFormat("%.0f", poly[ws.sdSelVert].y);
+                };
+                auto syncSdCoordFields = [&]() { syncSdCoordFieldsFrom(activePoly); };
+                if (activePoly.empty()) {
+                    if (ws.sdSelVert != -1 || !ws.sdEditX.empty() || !ws.sdEditZ.empty()) {
+                        syncSdCoordFields();
+                    }
+                } else if (ws.sdSelVert < 0 || ws.sdSelVert >= static_cast<int>(activePoly.size())) {
+                    syncSdCoordFields();
+                } else if (activeTextInputId != 73 && activeTextInputId != 74 &&
+                           ws.sdEditX.empty() && ws.sdEditZ.empty()) {
+                    syncSdCoordFields();
+                }
+                int hoverVert = -1;
+                if (!activePoly.empty()) {
+                    float bestD = 13.f;
+                    for (int vi = 0; vi < static_cast<int>(activePoly.size()); ++vi) {
+                        const Vector2 sv = bpToScr(activePoly[vi]);
+                        const float d = std::hypot(mouse.x - sv.x, mouse.y - sv.y);
+                        if (d < bestD) { bestD = d; hoverVert = vi; }
+                    }
+                }
+
+                std::string sdAlertMsg;
+                bool sdShowPreviewPt = false;
+                bool sdPreviewPtValid = true;
+                ra2::BotPoint2 sdPreviewPtBp{};
+                bool sdDrawPreviewEdge = false;
+                bool sdShowCloseTarget = false;
+                bool sdCloseTargetValid = true;
+
+                auto drawTargetPoint = [](Vector2 p, Color col) {
+                    DrawCircleLines(static_cast<int>(p.x), static_cast<int>(p.y), 6.5f, col);
+                    DrawCircleLines(static_cast<int>(p.x), static_cast<int>(p.y), 5.5f, col);
+                    DrawCircle(static_cast<int>(p.x), static_cast<int>(p.y), 2.f, col);
+                };
+
+                if (inBp && !isStep2 && !ws.sdClosed) {
+                    const bool closeHover = (ws.sdBottom.size() >= 3) &&
+                        (std::hypot(mouse.x - bpToScr(ws.sdBottom[0]).x, mouse.y - bpToScr(ws.sdBottom[0]).y) < 14.f);
+                    const auto curBp = scrToBp(mouse);
+                    std::string reason;
+                    if (closeHover) {
+                        sdShowCloseTarget = true;
+                        sdCloseTargetValid = ra2::chassis::canCloseFreeformOutline(ws.sdBottom, &reason);
+                        if (!sdCloseTargetValid) sdAlertMsg = reason;
+                        sdDrawPreviewEdge = true;
+                        sdPreviewPtBp = ws.sdBottom[0];
+                        sdPreviewPtValid = sdCloseTargetValid;
+                    } else {
+                        sdShowPreviewPt = true;
+                        sdPreviewPtBp = curBp;
+                        sdPreviewPtValid = ra2::chassis::canPlaceFreeformPoint(ws.sdBottom, curBp, &reason);
+                        if (!sdPreviewPtValid) sdAlertMsg = reason;
+                        sdDrawPreviewEdge = !ws.sdBottom.empty();
+                    }
+
+                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        ws.sdTool = WorkshopState::OutlineTool::Freeform;
+                        if (closeHover) {
+                            if (sdCloseTargetValid) {
+                                ws.sdClosed = true;
+                                ws.sdTop = ws.sdBottom;
+                                ws.sdPreviewDirty = true;
+                                ws.sdCoordError.clear();
+                                activeTextInputId = -1;
+                                syncSdCoordFields();
+                                playWorkshopSfx("sounds\\point_plotted.wav");
+                            }
+                        } else if (sdPreviewPtValid) {
+                            ws.sdBottom.push_back(curBp);
+                            ws.sdSelVert = static_cast<int>(ws.sdBottom.size()) - 1;
+                            ws.sdCoordError.clear();
+                            activeTextInputId = -1;
+                            syncSdCoordFields();
+                            playWorkshopSfx("sounds\\point_plotted.wav");
+                        }
+                    } else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hoverVert >= 0) {
+                        ws.sdBottom.erase(ws.sdBottom.begin() + hoverVert);
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                        playUiClick();
+                    }
+                } else if (ws.sdClosed) {
+                    const bool shiftHeld = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+                    int hoverEdge = -1;
+                    if (inBp && !isStep2 && hoverVert < 0 && ws.sdDragVert < 0) {
+                        float bestEd = 14.f;
+                        const int n = static_cast<int>(ws.sdBottom.size());
+                        for (int ei = 0; ei < n; ++ei) {
+                            const Vector2 a = bpToScr(ws.sdBottom[ei]);
+                            const Vector2 b = bpToScr(ws.sdBottom[(ei + 1) % n]);
+                            const float dx = b.x - a.x, dy = b.y - a.y;
+                            const float l2 = dx * dx + dy * dy;
+                            if (l2 < 1e-3f) continue;
+                            const float t = std::clamp(((mouse.x - a.x) * dx + (mouse.y - a.y) * dy) / l2, 0.f, 1.f);
+                            const float d = std::hypot(mouse.x - (a.x + t * dx), mouse.y - (a.y + t * dy));
+                            if (d < bestEd) { bestEd = d; hoverEdge = ei; }
+                        }
+                        if (shiftHeld && hoverEdge >= 0) {
+                            const auto pt = scrToBp(mouse);
+                            std::vector<ra2::BotPoint2> trialB = ws.sdBottom;
+                            std::vector<ra2::BotPoint2> trialT = ws.sdTop;
+                            trialB.insert(trialB.begin() + hoverEdge + 1, pt);
+                            if (trialT.size() == ws.sdBottom.size())
+                                trialT.insert(trialT.begin() + hoverEdge + 1, pt);
+                            else
+                                trialT = trialB;
+                            std::string insReason;
+                            const bool insOk = ra2::chassis::validateOutlinePair(trialB, trialT, &insReason);
+                            sdShowPreviewPt = true;
+                            sdPreviewPtBp = pt;
+                            sdPreviewPtValid = insOk;
+                            if (!insOk) sdAlertMsg = insReason;
+                        }
+                    }
+
+                    if (inBp && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        if (hoverVert >= 0) {
+                            ws.sdDragVert = hoverVert;
+                            ws.sdSelVert = hoverVert;
+                            ws.sdCoordError.clear();
+                            activeTextInputId = -1;
+                            syncSdCoordFields();
+                            if (!isStep2) ws.sdTool = WorkshopState::OutlineTool::Freeform;
+                        } else if (!isStep2 && (shiftHeld || (GetTime() - ws.sdLastEdgeClickT) < 0.35)) {
+                            if (hoverEdge >= 0) {
+                                const auto pt = scrToBp(mouse);
+                                std::vector<ra2::BotPoint2> trialB = ws.sdBottom;
+                                std::vector<ra2::BotPoint2> trialT = ws.sdTop;
+                                trialB.insert(trialB.begin() + hoverEdge + 1, pt);
+                                if (trialT.size() == ws.sdBottom.size())
+                                    trialT.insert(trialT.begin() + hoverEdge + 1, pt);
+                                else
+                                    trialT = trialB;
+                                std::string insReason;
+                                if (ra2::chassis::validateOutlinePair(trialB, trialT, &insReason)) {
+                                    ws.sdBottom = std::move(trialB);
+                                    ws.sdTop = std::move(trialT);
+                                    ws.sdSelVert = hoverEdge + 1;
+                                    ws.sdCoordError.clear();
+                                    activeTextInputId = -1;
+                                    syncSdCoordFields();
+                                    ws.sdTool = WorkshopState::OutlineTool::Freeform;
+                                    ws.sdPreviewDirty = true;
+                                    playWorkshopSfx("sounds\\point_plotted.wav");
+                                } else {
+                                    sdShowPreviewPt = true;
+                                    sdPreviewPtBp = pt;
+                                    sdPreviewPtValid = false;
+                                    sdAlertMsg = insReason;
+                                }
+                            }
+                            ws.sdLastEdgeClickT = -10.0;
+                        } else if (!isStep2) {
+                            ws.sdLastEdgeClickT = GetTime();
+                        }
+                    } else if (inBp && !isStep2 && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hoverVert >= 0) {
+                        if (ws.sdBottom.size() > 3) {
+                            std::vector<ra2::BotPoint2> trialB = ws.sdBottom;
+                            std::vector<ra2::BotPoint2> trialT = ws.sdTop;
+                            trialB.erase(trialB.begin() + hoverVert);
+                            if (trialT.size() == ws.sdBottom.size() && hoverVert < static_cast<int>(trialT.size()))
+                                trialT.erase(trialT.begin() + hoverVert);
+                            else
+                                trialT = trialB;
+                            std::string delReason;
+                            if (ra2::chassis::validateOutlinePair(trialB, trialT, &delReason)) {
+                                ws.sdBottom = std::move(trialB);
+                                ws.sdTop = std::move(trialT);
+                                ws.sdCoordError.clear();
+                                activeTextInputId = -1;
+                                syncSdCoordFields();
+                                ws.sdTool = WorkshopState::OutlineTool::Freeform;
+                                ws.sdPreviewDirty = true;
+                                playUiClick();
+                            } else {
+                                sdAlertMsg = delReason;
+                            }
+                        } else {
+                            // Dropping below 3 points re-opens the outline so editing can continue cleanly.
+                            ws.sdBottom.erase(ws.sdBottom.begin() + hoverVert);
+                            ws.sdTop.clear();
+                            ws.sdClosed = false;
+                            ws.sdDragVert = -1;
+                            ws.sdCoordError.clear();
+                            activeTextInputId = -1;
+                            syncSdCoordFields();
+                            ws.sdTool = WorkshopState::OutlineTool::Freeform;
+                            ws.sdPreviewDirty = true;
+                            playUiClick();
+                        }
+                    }
+                    if (ws.sdDragVert >= 0) {
+                        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                            ws.sdDragVert = -1;
+                        } else if (ws.sdDragVert < static_cast<int>(activePoly.size())) {
+                            const auto np = scrToBp(mouse);
+                            bool blocked = false;
+                            std::string dragReason;
+                            if (isStep2) {
+                                const auto clamped = ra2::chassis::clampDragPoint(
+                                    ws.sdTop, ws.sdDragVert, np, ws.sdSnap, &ws.sdBottom, blocked, &dragReason);
+                                ws.sdTop[ws.sdDragVert] = clamped;
+                                if (blocked) {
+                                    sdShowPreviewPt = true;
+                                    sdPreviewPtBp = np;
+                                    sdPreviewPtValid = false;
+                                    sdAlertMsg = dragReason;
+                                }
+                            } else {
+                                std::vector<ra2::BotPoint2> newTop;
+                                const auto clamped = ra2::chassis::clampDragBasePoint(
+                                    ws.sdBottom, ws.sdTop, ws.sdDragVert, np, ws.sdSnap, newTop, blocked, &dragReason);
+                                ws.sdBottom[ws.sdDragVert] = clamped;
+                                ws.sdTop = std::move(newTop);
+                                if (blocked) {
+                                    sdShowPreviewPt = true;
+                                    sdPreviewPtBp = np;
+                                    sdPreviewPtValid = false;
+                                    sdAlertMsg = dragReason;
+                                }
+                            }
+                            ws.sdSelVert = ws.sdDragVert;
+                            ws.sdCoordError.clear();
+                            syncSdCoordFields();
+                            ws.sdPreviewDirty = true;
+                        }
+                    }
+                }
+
+                // Draw baseplate outline (muted under Step 2, bright under Step 1).
+                if (ws.sdBottom.size() >= 2) {
+                    const Color edgeCol = isStep2 ? Color{120, 145, 175, 150} : Color{240, 245, 255, 245};
+                    const size_t n = ws.sdBottom.size();
+                    for (size_t i = 0; i + (ws.sdClosed ? 0 : 1) < n; ++i) {
+                        const Vector2 a = bpToScr(ws.sdBottom[i]);
+                        const Vector2 b = bpToScr(ws.sdBottom[(i + 1) % n]);
+                        DrawLineEx(a, b, isStep2 ? 1.5f : 2.f, edgeCol);
+                    }
+                }
+                // Rubber-band line while drawing Step 1 freeform.
+                if (sdDrawPreviewEdge && !ws.sdBottom.empty()) {
+                    const Vector2 lastS = bpToScr(ws.sdBottom.back());
+                    const Vector2 curS = bpToScr(sdPreviewPtBp);
+                    DrawLineEx(lastS, curS, 1.5f,
+                               sdPreviewPtValid ? Color{190, 220, 255, 210} : Color{235, 90, 90, 210});
+                }
+                // Draw editable topplate outline on Step 2.
+                if (isStep2 && ws.sdClosed && ws.sdTop.size() >= 3) {
+                    const size_t n = ws.sdTop.size();
+                    for (size_t i = 0; i < n; ++i) {
+                        const Vector2 a = bpToScr(ws.sdTop[i]);
+                        const Vector2 b = bpToScr(ws.sdTop[(i + 1) % n]);
+                        DrawLineEx(a, b, 2.f, WHITE);
+                    }
+                }
+                // Draw vertex handles for the active polygon.
+                for (int vi = 0; vi < static_cast<int>(activePoly.size()); ++vi) {
+                    const Vector2 sv = bpToScr(activePoly[vi]);
+                    const bool isCloseTarget = sdShowCloseTarget && vi == 0;
+                    const bool isSel = (vi == ws.sdSelVert);
+                    const bool hi = (vi == hoverVert || vi == ws.sdDragVert || isCloseTarget);
+                    const Color vc = isCloseTarget ? (sdCloseTargetValid ? GREEN : RED) : (hi ? YELLOW : WHITE);
+                    if (isSel) {
+                        DrawCircleLines(static_cast<int>(sv.x), static_cast<int>(sv.y), 9.5f, Color{95, 225, 255, 255});
+                        DrawCircleLines(static_cast<int>(sv.x), static_cast<int>(sv.y), 10.5f, Color{95, 225, 255, 160});
+                    }
+                    DrawCircleLines(static_cast<int>(sv.x), static_cast<int>(sv.y), hi ? 7.f : 5.5f, vc);
+                    DrawCircle(static_cast<int>(sv.x), static_cast<int>(sv.y), 2.f, vc);
+                    const char* idxLbl = TextFormat("%d", vi + 1);
+                    const int lx = static_cast<int>(sv.x + 9.f);
+                    const int ly = static_cast<int>(sv.y - 13.f);
+                    DrawText(idxLbl, lx + 1, ly + 1, 10, Color{0, 0, 0, 210});
+                    DrawText(idxLbl, lx, ly, 10, isSel ? Color{95, 225, 255, 255} : Color{220, 232, 245, 220});
+                }
+                // Draw green/red placement or blocked-drag preview point (matching stock RA2 Images 2 & 3).
+                if (sdShowPreviewPt) {
+                    drawTargetPoint(bpToScr(sdPreviewPtBp), sdPreviewPtValid ? GREEN : RED);
+                }
+                // Top-left blueprint coordinate HUD pill.
+                {
+                    char hudBuf[96];
+                    const int focusVert = (ws.sdDragVert >= 0 && ws.sdDragVert < static_cast<int>(activePoly.size()))
+                        ? ws.sdDragVert
+                        : ((hoverVert >= 0 && hoverVert < static_cast<int>(activePoly.size())) ? hoverVert : -1);
+                    if (focusVert >= 0) {
+                        const auto& fp = activePoly[focusVert];
+                        const ra2::Vec3 fw = ra2::chassis::bpToWorld(fp, 0.f);
+                        std::snprintf(hudBuf, sizeof(hudBuf), "Pt #%d: X=%.0f  Z=%.0f  (%+.2fm, %+.2fm)",
+                                      focusVert + 1, fp.x, fp.y, fw.x, fw.z);
+                    } else if (sdShowPreviewPt) {
+                        const ra2::Vec3 fw = ra2::chassis::bpToWorld(sdPreviewPtBp, 0.f);
+                        std::snprintf(hudBuf, sizeof(hudBuf), "Cursor: X=%.0f  Z=%.0f  (%+.2fm, %+.2fm)",
+                                      sdPreviewPtBp.x, sdPreviewPtBp.y, fw.x, fw.z);
+                    } else if (ws.sdSelVert >= 0 && ws.sdSelVert < static_cast<int>(activePoly.size())) {
+                        const auto& sp = activePoly[ws.sdSelVert];
+                        const ra2::Vec3 fw = ra2::chassis::bpToWorld(sp, 0.f);
+                        std::snprintf(hudBuf, sizeof(hudBuf), "Pt #%d: X=%.0f  Z=%.0f  (%+.2fm, %+.2fm)",
+                                      ws.sdSelVert + 1, sp.x, sp.y, fw.x, fw.z);
+                    } else {
+                        std::snprintf(hudBuf, sizeof(hudBuf), "X: 0-1000  Z: 0-1000");
+                    }
+                    const int hudW = MeasureText(hudBuf, 12) + 14;
+                    const Rectangle hudRec{bpOuter.x + 8.f, bpOuter.y + 8.f, static_cast<float>(hudW), 22.f};
+                    DrawRectangleRec(hudRec, Color{14, 20, 28, 215});
+                    DrawRectangleLinesEx(hudRec, 1.f, Color{95, 165, 200, 190});
+                    DrawText(hudBuf, static_cast<int>(hudRec.x + 7.f), static_cast<int>(hudRec.y + 5.f), 12,
+                             Color{205, 238, 255, 255});
+                }
+
+                // Validation state for Step 2 / Finished buttons.
+                std::string valReason;
+                const bool baseValid = ws.sdClosed && ra2::chassis::validateOutline(ws.sdBottom, &valReason);
+                const bool topValid = isStep2 ? (ws.sdClosed && ra2::chassis::validateOutlinePair(ws.sdBottom, ws.sdTop, &valReason)) : baseValid;
+                const bool canAdvance = baseValid && topValid;
+
+                // Bottom tip / alert bar for Structure Design.
+                const std::string& activeAlert = !sdAlertMsg.empty()
+                    ? sdAlertMsg
+                    : (!ws.sdCoordError.empty() ? ws.sdCoordError : ((ws.sdClosed && !canAdvance) ? valReason : std::string{}));
+                const char* barText = !activeAlert.empty()
+                    ? activeAlert.c_str()
+                    : (isStep2 ? "Click and drag points to adjust the sides of your chassis"
+                               : (ws.sdClosed ? "Click and drag points to adjust your baseplate (Right-click point to delete)"
+                                              : "Click on the blueprint to draw your baseplate outline (Right-click point to delete)"));
+                const int stw = MeasureText(barText, 15);
+                const float stipX = (sw - stw - 28.f) * 0.5f;
+                const float stipY = vpRect.y + vpRect.height + 10.f;
+                if (!activeAlert.empty()) {
+                    if (texAlertIcon.id) DrawTexture(texAlertIcon, static_cast<int>(stipX), static_cast<int>(stipY), WHITE);
+                    else DrawText("(!)", static_cast<int>(stipX), static_cast<int>(stipY), 14, YELLOW);
+                    drawTextOutlined(barText, static_cast<int>(stipX + 26.f), static_cast<int>(stipY + 1.f), 15, Color{245, 225, 95, 255});
+                } else {
+                    if (texTipIcon.id) DrawTexture(texTipIcon, static_cast<int>(stipX), static_cast<int>(stipY), WHITE);
+                    else DrawText("[tip]", static_cast<int>(stipX), static_cast<int>(stipY), 13, SKYBLUE);
+                    drawTextOutlined(barText, static_cast<int>(stipX + 26.f), static_cast<int>(stipY + 1.f), 15, Color{145, 155, 255, 255});
+                }
+
+                // Right panel for Structure Design.
+                const float rx = bpOuter.x + bpOuter.width + 38.f;
+                const float panelW = std::max(320.f, sw - rx - 28.f);
+                auto parseStrictInt = [](const std::string& s, int& outVal) -> bool {
+                    size_t a = 0;
+                    while (a < s.size() && (s[a] == ' ' || s[a] == '\t')) ++a;
+                    size_t b = s.size();
+                    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+                    if (a == b) return false;
+                    size_t i = a;
+                    if (s[i] == '-') {
+                        ++i;
+                        if (i == b) return false;
+                    }
+                    for (size_t k = i; k < b; ++k) {
+                        if (s[k] < '0' || s[k] > '9') return false;
+                    }
+                    try {
+                        size_t used = 0;
+                        const int v = std::stoi(s.substr(a, b - a), &used);
+                        if (used != b - a) return false;
+                        outVal = v;
+                        return true;
+                    } catch (...) {
+                        return false;
+                    }
+                };
+                auto drawCoordEditorCard = [&](float cardY) {
+                    const float cardW = std::clamp(panelW - 8.f, 300.f, 390.f);
+                    const Rectangle card{rx, cardY, cardW, 66.f};
+                    DrawRectangleRec(card, Color{24, 27, 32, 225});
+                    DrawRectangleLinesEx(card, 1.f, Color{96, 108, 126, 220});
+                    const int nPts = static_cast<int>(activePoly.size());
+                    const bool hasVert = (nPts > 0 && ws.sdSelVert >= 0 && ws.sdSelVert < nPts);
+
+                    // Row 1: Point selector + world-meter readout.
+                    const float r1Y = card.y + 6.f;
+                    drawTextOutlined("Point", static_cast<int>(card.x + 8.f), static_cast<int>(r1Y + 4.f), 13, WHITE);
+                    if (uiRa2Button({card.x + 50.f, r1Y, 22.f, 20.f}, "<", false, nPts > 0, 12)) {
+                        ws.sdSelVert = (ws.sdSelVert - 1 + nPts) % nPts;
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                    }
+                    const char* idxTxt = hasVert ? TextFormat("%d/%d", ws.sdSelVert + 1, nPts) : "-/-";
+                    const int itw = MeasureText(idxTxt, 13);
+                    DrawText(idxTxt, static_cast<int>(card.x + 74.f + (42.f - itw) * 0.5f), static_cast<int>(r1Y + 4.f), 13,
+                             Color{225, 232, 240, 255});
+                    if (uiRa2Button({card.x + 118.f, r1Y, 22.f, 20.f}, ">", false, nPts > 0, 12)) {
+                        ws.sdSelVert = (ws.sdSelVert + 1) % nPts;
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                    }
+                    if (hasVert) {
+                        const ra2::Vec3 fw = ra2::chassis::bpToWorld(activePoly[ws.sdSelVert], 0.f);
+                        DrawText(TextFormat("(%+.2fm, %+.2fm)", fw.x, fw.z),
+                                 static_cast<int>(card.x + 148.f), static_cast<int>(r1Y + 4.f), 12, SKYBLUE);
+                    } else {
+                        DrawText("(no points)", static_cast<int>(card.x + 148.f), static_cast<int>(r1Y + 4.f), 12, GRAY);
+                    }
+
+                    // Row 2: X / Z numeric inputs + Apply button.
+                    const float r2Y = card.y + 34.f;
+                    const bool coordEnter = !gUiInputBlocked && hasVert &&
+                        (activeTextInputId == 73 || activeTextInputId == 74) &&
+                        (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER));
+                    drawTextOutlined("X:", static_cast<int>(card.x + 8.f), static_cast<int>(r2Y + 5.f), 13, WHITE);
+                    uiTextInput({card.x + 26.f, r2Y, 64.f, 24.f}, ws.sdEditX, activeTextInputId, 73, 4, "0-1000",
+                                false, WHITE, 13, !gUiInputBlocked && hasVert);
+                    drawTextOutlined("Z:", static_cast<int>(card.x + 98.f), static_cast<int>(r2Y + 5.f), 13, WHITE);
+                    uiTextInput({card.x + 116.f, r2Y, 64.f, 24.f}, ws.sdEditZ, activeTextInputId, 74, 4, "0-1000",
+                                false, WHITE, 13, !gUiInputBlocked && hasVert);
+                    const bool applyClicked = uiRa2Button({card.x + 190.f, r2Y, 64.f, 24.f}, "Apply", false, hasVert, 13);
+                    if (hasVert && (applyClicked || coordEnter)) {
+                        int xi = 0, zi = 0;
+                        if (!parseStrictInt(ws.sdEditX, xi) || !parseStrictInt(ws.sdEditZ, zi)) {
+                            ws.sdCoordError = "Enter integer coordinates (0-1000)";
+                        } else {
+                            std::string err;
+                            if (ra2::chassis::trySetOutlinePoint(
+                                    ws.sdBottom, ws.sdTop, ws.sdClosed, isStep2, ws.sdSelVert,
+                                    {static_cast<float>(xi), static_cast<float>(zi)}, &err)) {
+                                if (!isStep2) ws.sdTool = WorkshopState::OutlineTool::Freeform;
+                                ws.sdPreviewDirty = true;
+                                ws.sdCoordError.clear();
+                                activeTextInputId = -1;
+                                playWorkshopSfx("sounds\\point_plotted.wav");
+                                syncSdCoordFields();
+                            } else {
+                                ws.sdCoordError = err;
+                            }
+                        }
+                    }
+                };
+                if (!isStep2) {
+                    drawTextOutlined("Draw Baseplate Outline", static_cast<int>(rx), static_cast<int>(vpY + 10.f), 18, WHITE);
+                    drawWrappedText("On the blueprint, draw the top-down outline of the baseplate of your chassis. Click the Step 2 button to edit the outline of the robot topplate.",
+                                    {rx, vpY + 34.f, panelW, 44.f}, 13, Color{230, 232, 236, 255});
+
+                    const float radY = vpY + 132.f;
+                    if (uiRadio({rx + 28.f, radY, 160.f, 22.f}, "Draw Freeform",
+                                ws.sdTool == WorkshopState::OutlineTool::Freeform, texRadioOn, texRadioOff, 14)) {
+                        ws.sdTool = WorkshopState::OutlineTool::Freeform;
+                    }
+                    DrawLine(static_cast<int>(rx + 24.f), static_cast<int>(radY + 30.f),
+                             static_cast<int>(rx + panelW - 12.f), static_cast<int>(radY + 30.f), Color{205, 208, 214, 190});
+
+                    const float cirY = radY + 42.f;
+                    if (uiRadio({rx + 28.f, cirY, 120.f, 22.f}, "Circle",
+                                ws.sdTool == WorkshopState::OutlineTool::Circle, texRadioOn, texRadioOff, 14)) {
+                        ws.sdTool = WorkshopState::OutlineTool::Circle;
+                        ws.sdBottom = ra2::chassis::makeCircleOutline(ws.sdCircleRadius);
+                        ws.sdTop = ws.sdBottom;
+                        ws.sdClosed = true;
+                        ws.sdPreviewDirty = true;
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                    }
+                    DrawText("Radius:", static_cast<int>(rx + 122.f), static_cast<int>(cirY - 8.f), 12, WHITE);
+                    float cr01 = std::clamp((ws.sdCircleRadius - ra2::chassis::kMinCircleRadiusBp) /
+                                            (ra2::chassis::kMaxCircleRadiusBp - ra2::chassis::kMinCircleRadiusBp), 0.f, 1.f);
+                    bool crRel = false;
+                    if (uiHorizSlider({rx + 122.f, cirY + 6.f, std::max(140.f, panelW - 190.f), 26.f}, cr01, ws.sdDragRadius, crRel, texSlider)) {
+                        ws.sdTool = WorkshopState::OutlineTool::Circle;
+                        ws.sdCircleRadius = ra2::chassis::kMinCircleRadiusBp +
+                            cr01 * (ra2::chassis::kMaxCircleRadiusBp - ra2::chassis::kMinCircleRadiusBp);
+                        ws.sdBottom = ra2::chassis::makeCircleOutline(ws.sdCircleRadius);
+                        ws.sdTop = ws.sdBottom;
+                        ws.sdClosed = true;
+                        ws.sdPreviewDirty = true;
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                    }
+                    DrawLine(static_cast<int>(rx + 24.f), static_cast<int>(cirY + 42.f),
+                             static_cast<int>(rx + panelW - 12.f), static_cast<int>(cirY + 42.f), Color{205, 208, 214, 190});
+
+                    const float recY = cirY + 56.f;
+                    if (uiRadio({rx + 28.f, recY, 120.f, 22.f}, "Rectangle",
+                                ws.sdTool == WorkshopState::OutlineTool::Rectangle, texRadioOn, texRadioOff, 14)) {
+                        ws.sdTool = WorkshopState::OutlineTool::Rectangle;
+                        ws.sdBottom = ra2::chassis::makeRectangleOutline(ws.sdRectLength, ws.sdRectWidth);
+                        ws.sdTop = ws.sdBottom;
+                        ws.sdClosed = true;
+                        ws.sdPreviewDirty = true;
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                    }
+                    DrawText("Length:", static_cast<int>(rx + 122.f), static_cast<int>(recY - 8.f), 12, WHITE);
+                    float rl01 = std::clamp((ws.sdRectLength - ra2::chassis::kMinSpanBp) /
+                                            (ra2::chassis::kMaxSpanBp - ra2::chassis::kMinSpanBp), 0.f, 1.f);
+                    bool rlRel = false;
+                    if (uiHorizSlider({rx + 122.f, recY + 6.f, std::max(140.f, panelW - 190.f), 26.f}, rl01, ws.sdDragLen, rlRel, texSlider)) {
+                        ws.sdTool = WorkshopState::OutlineTool::Rectangle;
+                        ws.sdRectLength = ra2::chassis::kMinSpanBp +
+                            rl01 * (ra2::chassis::kMaxSpanBp - ra2::chassis::kMinSpanBp);
+                        ws.sdBottom = ra2::chassis::makeRectangleOutline(ws.sdRectLength, ws.sdRectWidth);
+                        ws.sdTop = ws.sdBottom;
+                        ws.sdClosed = true;
+                        ws.sdPreviewDirty = true;
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                    }
+                    DrawText("Width:", static_cast<int>(rx + 122.f), static_cast<int>(recY + 38.f), 12, WHITE);
+                    float rw01 = std::clamp((ws.sdRectWidth - ra2::chassis::kMinSpanBp) /
+                                            (ra2::chassis::kMaxSpanBp - ra2::chassis::kMinSpanBp), 0.f, 1.f);
+                    bool rwRel = false;
+                    if (uiHorizSlider({rx + 122.f, recY + 52.f, std::max(140.f, panelW - 190.f), 26.f}, rw01, ws.sdDragWid, rwRel, texSlider)) {
+                        ws.sdTool = WorkshopState::OutlineTool::Rectangle;
+                        ws.sdRectWidth = ra2::chassis::kMinSpanBp +
+                            rw01 * (ra2::chassis::kMaxSpanBp - ra2::chassis::kMinSpanBp);
+                        ws.sdBottom = ra2::chassis::makeRectangleOutline(ws.sdRectLength, ws.sdRectWidth);
+                        ws.sdTop = ws.sdBottom;
+                        ws.sdClosed = true;
+                        ws.sdPreviewDirty = true;
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                    }
+
+                    if (ws.sdClosed && !baseValid && !valReason.empty()) {
+                        drawTextOutlined(valReason.c_str(), static_cast<int>(rx), static_cast<int>(vpRect.y + vpRect.height - 148.f), 14, ORANGE);
+                    }
+                    drawCoordEditorCard(vpRect.y + vpRect.height - 126.f);
+                    if (uiRa2Button({rx, vpRect.y + vpRect.height - 54.f, 96.f, 24.f}, "Clear Outline", false, !ws.sdBottom.empty(), 13)) {
+                        ws.sdBottom.clear();
+                        ws.sdTop.clear();
+                        ws.sdClosed = false;
+                        ws.sdDragVert = -1;
+                        ws.sdTool = WorkshopState::OutlineTool::Freeform;
+                        ws.sdPreviewDirty = true;
+                        ws.sdCoordError.clear();
+                        activeTextInputId = -1;
+                        syncSdCoordFields();
+                    }
+                    {
+                        const int ptCount = static_cast<int>(ws.sdBottom.size());
+                        char ptBuf[32];
+                        std::snprintf(ptBuf, sizeof(ptBuf), "Points: %d / %d", ptCount, ra2::chassis::kMaxOutlineVerts);
+                        const Color ptCol = (ptCount >= ra2::chassis::kMaxOutlineVerts) ? ORANGE : Color{215, 220, 228, 255};
+                        drawTextOutlined(ptBuf, static_cast<int>(rx + 108.f), static_cast<int>(vpRect.y + vpRect.height - 48.f), 13, ptCol);
+                    }
+                } else {
+                    drawTextOutlined("Adjust Top Outline", static_cast<int>(rx), static_cast<int>(vpY + 10.f), 18, WHITE);
+                    drawWrappedText("Your baseplate has been extruded into three dimensions. You can adjust the top of your robot by selecting and dragging the corner points.",
+                                    {rx, vpY + 34.f, panelW, 44.f}, 13, Color{230, 232, 236, 255});
+
+                    if (ws.sdPreviewDirty) rebuildStructurePreviewGpu();
+
+                    const float p3W = std::max(240.f, panelW - 76.f);
+                    const float p3H = std::clamp(vpRect.height - 232.f, 160.f, 290.f);
+                    const Rectangle p3Rect{rx, vpY + 86.f, p3W, p3H};
+                    const int rtW = std::max(64, static_cast<int>(p3W));
+                    const int rtH = std::max(64, static_cast<int>(p3H));
+                    if (ws.sdPreviewRt.id == 0 || ws.sdRtW != rtW || ws.sdRtH != rtH) {
+                        if (ws.sdPreviewRt.id != 0) UnloadRenderTexture(ws.sdPreviewRt);
+                        ws.sdPreviewRt = LoadRenderTexture(rtW, rtH);
+                        ws.sdRtW = rtW;
+                        ws.sdRtH = rtH;
+                    }
+                    if (!gUiInputBlocked && CheckCollisionPointRec(mouse, p3Rect)) {
+                        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))
+                            ws.sdDraggingCam = true;
+                        if (std::fabs(wheel) > 1e-4f) {
+                            ws.sdDist = std::clamp(ws.sdDist - wheel * 0.35f, std::max(0.6f, ws.sdRadius * 1.1f), std::max(5.f, ws.sdRadius * 7.f));
+                        }
+                    }
+                    if (ws.sdDraggingCam && !IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !IsMouseButtonDown(MOUSE_BUTTON_RIGHT))
+                        ws.sdDraggingCam = false;
+                    if (ws.sdDraggingCam) {
+                        const Vector2 md = GetMouseDelta();
+                        ws.sdYaw -= md.x * 0.45f;
+                        ws.sdPitch = std::clamp(ws.sdPitch + md.y * 0.40f, -65.f, 80.f);
+                    }
+                    BeginTextureMode(ws.sdPreviewRt);
+                    ClearBackground(Color{16, 17, 19, 255});
+                    if (!ws.sdPreviewGpu.empty()) {
+                        const float yr = ws.sdYaw * DEG2RAD, pr = ws.sdPitch * DEG2RAD;
+                        const float cp = std::cos(pr);
+                        Camera3D scam{};
+                        scam.target = ws.sdCenter;
+                        scam.position = {
+                            ws.sdCenter.x + ws.sdDist * cp * std::sin(yr),
+                            ws.sdCenter.y + ws.sdDist * std::sin(pr),
+                            ws.sdCenter.z + ws.sdDist * cp * std::cos(yr)
+                        };
+                        scam.up = {0.f, 1.f, 0.f};
+                        scam.fovy = 42.f;
+                        scam.projection = CAMERA_PERSPECTIVE;
+                        BeginMode3D(scam);
+                        rlEnableBackfaceCulling();
+                        rlSetCullFace(RL_CULL_FACE_BACK);
+                        curEv = curLm = curVc = -1;
+                        curAlphaCut = -1.f;
+                        curTwoSided = 0;
+                        for (const GpuPart& g : ws.sdPreviewGpu) {
+                            setPartUniforms(g);
+                            DrawModelEx(g.model, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 0.f, {1.f, 1.f, -1.f}, WHITE);
+                        }
+                        EndMode3D();
+                    }
+                    EndTextureMode();
+                    DrawTextureRec(ws.sdPreviewRt.texture,
+                                   {0.f, 0.f, static_cast<float>(ws.sdRtW), -static_cast<float>(ws.sdRtH)},
+                                   {p3Rect.x, p3Rect.y}, WHITE);
+                    DrawRectangleLinesEx(p3Rect, 1.f, Color{155, 160, 168, 230});
+                    if (texMouseZr.id) {
+                        DrawTexture(texMouseZr, static_cast<int>(p3Rect.x + p3Rect.width - texMouseZr.width - 8.f),
+                                    static_cast<int>(p3Rect.y + p3Rect.height - texMouseZr.height - 6.f), WHITE);
+                    }
+
+                    // Vertical Height slider (bottom = tinybot 0.338182m, top = giantbot 1.32m).
+                    const float hsX = p3Rect.x + p3Rect.width + 26.f;
+                    const float hsY = p3Rect.y + 34.f;
+                    const float hsH = std::max(100.f, p3H * 0.45f);
+                    drawTextOutlined("Height:", static_cast<int>(hsX - 18.f), static_cast<int>(p3Rect.y + 8.f), 14, WHITE);
+                    const Rectangle hsHit{hsX - 12.f, hsY, 28.f, hsH};
+                    if (!gUiInputBlocked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, hsHit)) {
+                        ws.sdDragHeight = true;
+                    }
+                    if (ws.sdDragHeight && !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ws.sdDragHeight = false;
+                    if (ws.sdDragHeight) {
+                        const float tFromTop = std::clamp((mouse.y - hsY) / hsH, 0.f, 1.f);
+                        const float h01 = 1.f - tFromTop;
+                        const float nh = ra2::chassis::kMinHeightM + h01 * (ra2::chassis::kMaxHeightM - ra2::chassis::kMinHeightM);
+                        if (std::fabs(nh - ws.sdHeightM) > 1e-4f) {
+                            ws.sdHeightM = nh;
+                            ws.sdPreviewDirty = true;
+                        }
+                    }
+                    DrawRectangleRec({hsX, hsY, 5.f, hsH}, Color{16, 18, 20, 255});
+                    const float h01 = std::clamp((ws.sdHeightM - ra2::chassis::kMinHeightM) /
+                                                 (ra2::chassis::kMaxHeightM - ra2::chassis::kMinHeightM), 0.f, 1.f);
+                    const float ky = hsY + (1.f - h01) * hsH;
+                    if (texSliderV.id) {
+                        DrawTexturePro(texSliderV, {0, 0, static_cast<float>(texSliderV.width), static_cast<float>(texSliderV.height)},
+                                       {hsX - 10.f, ky - 7.f, 25.f, 14.f}, {0, 0}, 0.f, WHITE);
+                    } else {
+                        DrawRectangleRec({hsX - 9.f, ky - 6.f, 23.f, 12.f}, Color{160, 164, 172, 255});
+                        DrawRectangleLinesEx({hsX - 9.f, ky - 6.f, 23.f, 12.f}, 1.f, BLACK);
+                    }
+                    DrawText(TextFormat("%.2fm", ws.sdHeightM), static_cast<int>(hsX - 16.f), static_cast<int>(hsY + hsH + 10.f), 12, SKYBLUE);
+
+                    if (!topValid && !valReason.empty()) {
+                        drawTextOutlined(valReason.c_str(), static_cast<int>(rx), static_cast<int>(vpRect.y + vpRect.height - 54.f), 14, ORANGE);
+                    }
+                    drawCoordEditorCard(vpRect.y + vpRect.height - 126.f);
+                }
+
+                // Shared footer: Snap to grid + Step 1 / Step 2 + Finished.
+                uiCheckbox({rx, vpRect.y + vpRect.height - 24.f, 130.f, 22.f}, "Snap to grid",
+                           ws.sdSnap, texSnapOn.id ? texSnapOn : texChkOn, texSnapOff.id ? texSnapOff : texChkOff, 14);
+
+                const float stepX = sw - 122.f;
+                const float stepY = vpRect.y + vpRect.height - 54.f;
+                drawTextOutlined("Step:", static_cast<int>(stepX - 42.f), static_cast<int>(stepY + 4.f), 14, WHITE);
+                if (uiRa2Button({stepX, stepY, 26.f, 24.f}, "1", !isStep2, true, 13)) {
+                    ws.chassisSub = WorkshopState::ChassisSub::Structure1;
+                    ws.sdCoordError.clear();
+                    if (activeTextInputId == 73 || activeTextInputId == 74) activeTextInputId = -1;
+                    syncSdCoordFieldsFrom(ws.sdBottom);
+                }
+                if (uiRa2Button({stepX + 30.f, stepY, 26.f, 24.f}, "2", isStep2, baseValid, 13)) {
+                    ws.sdPreviewDirty = true;
+                    ws.chassisSub = WorkshopState::ChassisSub::Structure2;
+                    ws.sdCoordError.clear();
+                    if (activeTextInputId == 73 || activeTextInputId == 74) activeTextInputId = -1;
+                    syncSdCoordFieldsFrom(ws.sdTop);
+                }
+                if (uiRa2Button({stepX - 8.f, stepY + 30.f, 76.f, 26.f}, "Finished", false, canAdvance, 14)) {
+                    commitStructureDesign();
+                }
+            } else {
+                if (!ws.hasGeometry) {
+                    const char* tipTxt = (ws.tab == WorkshopState::Tab::Chassis)
+                        ? "Click the Structure Design button to build a chassis"
+                        : "Click the Chassis button to start your robot";
+                    const int tw = MeasureText(tipTxt, 15);
+                    const float tipX = (sw - tw - 28.f) * 0.5f;
+                    const float tipY = vpRect.y + vpRect.height + 10.f;
+                    if (texTipIcon.id) DrawTexture(texTipIcon, static_cast<int>(tipX), static_cast<int>(tipY), WHITE);
+                    else DrawText("[tip]", static_cast<int>(tipX), static_cast<int>(tipY), 13, SKYBLUE);
+                    drawTextOutlined(tipTxt, static_cast<int>(tipX + 26.f), static_cast<int>(tipY + 1.f), 15, Color{145, 155, 255, 255});
+                }
+
+                const float rx = vpRect.x + vpRect.width + 42.f;
+                const float rw = std::clamp(sw - rx - 48.f, 250.f, 480.f);
+                if (ws.tab == WorkshopState::Tab::Overview) {
+                    drawTextOutlined("Robot Name:", static_cast<int>(rx), static_cast<int>(vpY + 4.f), 16, WHITE);
+                    if (static_cast<int>(ws.name.size()) > ra2::kMaxBotNameLen) ws.name.resize(ra2::kMaxBotNameLen);
+                    if (activeTextInputId != 10) ws.nameBeforeEdit = ws.name;
+                    if (uiTextInput({rx, vpY + 28.f, 210.f, 28.f}, ws.name, activeTextInputId, 10, ra2::kMaxBotNameLen,
+                                    "Enter Bot Name", false, Color{245, 185, 45, 255}, 15, !gUiInputBlocked)) {
+                        std::string lowName = ws.name;
+                        for (char& ch : lowName) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (lowName == "cheatbot2") {
+                            ws.cheatbotUnlocked = true;
+                            ws.cheatFlashT = 0.65f;
+                            const int laughIdx = 1 + (static_cast<int>(nextAudioRand01() * 6.f) % 6);
+                            const std::string laughClip = "sounds\\announcers\\Misc_SinisterLaugh" + std::to_string(laughIdx) + ".wav";
+                            if (audio.isEnabled()) {
+                                audio.play2D(laughClip, 0.90f, 1.0f, ra2::audio::AudioBus::Sfx);
+                            }
+                            ws.name = ws.nameBeforeEdit;
+                            activeTextInputId = -1;
+                        } else if (lowName == "component freedom") {
+                            ws.componentFreedomUnlocked = true;
+                            ws.componentFreedom = true;
+                            ws.cheatFlashT = 0.65f;
+                            if (audio.isEnabled()) {
+                                audio.play2D("sounds\\announcers\\Intro_PowerIsAtYourFingertips.wav", 0.90f, 1.0f, ra2::audio::AudioBus::Sfx);
+                            }
+                            ws.name = ws.nameBeforeEdit;
+                            activeTextInputId = -1;
+                        } else {
+                            ws.dirty = true;
+                        }
+                    }
+                    {
+                        const char* bc = TextFormat("%zu/%d", ws.name.size(), ra2::kMaxBotNameLen);
+                        DrawText(bc, static_cast<int>(rx + 218.f), static_cast<int>(vpY + 36.f), 12,
+                                 static_cast<int>(ws.name.size()) >= ra2::kMaxBotNameLen ? GOLD : LIGHTGRAY);
+                    }
+                    const Rectangle wtBar{rx, vpY + 68.f, std::max(240.f, std::min(340.f, rw)), 26.f};
+                    DrawRectangleRec(wtBar, Color{34, 36, 40, 210});
+                    DrawRectangleLinesEx(wtBar, 1.f, Color{80, 84, 92, 220});
+                    const char* clsStr = ws.hasGeometry
+                        ? (useWeight7 ? weightTier7Name(ra2::classifyMass7(ws.weightKg)) : stockWeightName(ws.stockClass))
+                        : "Lightweight";
+                    DrawText(TextFormat("Weight: %.1f", ws.weightKg), static_cast<int>(wtBar.x + 8.f), static_cast<int>(wtBar.y + 6.f), 14, SKYBLUE);
+                    DrawText(TextFormat("Classification: %s", clsStr), static_cast<int>(wtBar.x + 116.f), static_cast<int>(wtBar.y + 6.f), 14, Color{150, 185, 255, 255});
+
+                    drawTextOutlined("Forward heading:", static_cast<int>(rx), static_cast<int>(vpY + 110.f), 15, Color{220, 222, 228, 255});
+                    float h01 = std::clamp(ws.orientation / (2.f * PI), 0.f, 1.f);
+                    static bool sDragHeading = false;
+                    bool hRel = false;
+                    const float hsW = std::max(120.f, std::min(220.f, rw - 190.f));
+                    if (uiHorizSlider({rx + 124.f, vpY + 104.f, hsW, 28.f}, h01, sDragHeading, hRel, texSlider)) {
+                        ws.orientation = ra2::chassis::snapHeadingRad(h01 * 2.f * PI, wsAngleStep);
+                        ws.dirty = true;
+                    }
+                    {
+                        const int degDisp = (static_cast<int>(std::lround(ws.orientation * (180.f / PI))) % 360 + 360) % 360;
+                        drawTextOutlined(TextFormat("%d deg", degDisp),
+                                         static_cast<int>(rx + 132.f + hsW),
+                                         static_cast<int>(vpY + 110.f), 14, SKYBLUE);
+                    }
+                    uiCheckbox({rx, vpY + 140.f, 220.f, 22.f}, "Snap angle (10 deg)",
+                               ws.angleLock10, texChkOn, texChkOff, 14);
+
+                    const float snapY = vpRect.y + vpRect.height - 138.f;
+                    const Rectangle snapBox{rx, snapY, 272.f, 134.f};
+                    DrawRectangleRec(snapBox, Color{160, 164, 170, 35});
+                    DrawRectangleLinesEx(snapBox, 1.f, Color{185, 190, 198, 220});
+                    const Rectangle snapPreview{snapBox.x + 10.f, snapBox.y + 10.f, 114.f, 114.f};
+                    DrawRectangleRec(snapPreview, Color{36, 38, 42, 255});
+                    if (ws.thumbTex.id) {
+                        DrawTexturePro(ws.thumbTex, {0, 0, static_cast<float>(ws.thumbTex.width), static_cast<float>(ws.thumbTex.height)},
+                                       snapPreview, {0, 0}, 0.f, WHITE);
+                    } else {
+                        const char* np = "No Robot Preview";
+                        DrawText(np, static_cast<int>(snapPreview.x + (snapPreview.width - MeasureText(np, 12)) * 0.5f),
+                                 static_cast<int>(snapPreview.y + snapPreview.height * 0.45f), 12, Color{170, 174, 182, 220});
+                    }
+                    DrawRectangleLinesEx(snapPreview, 1.f, Color{120, 124, 132, 230});
+                    if (uiRa2Button({snapBox.x + 136.f, snapBox.y + 14.f, 112.f, 26.f}, "Snapshot", false, ws.hasGeometry, 14)) {
+                        RenderTexture2D srt = LoadRenderTexture(128, 128);
+                        renderWorkshopScene(srt, 128, 128, false, false);
+                        Image img = LoadImageFromTexture(srt.texture);
+                        ImageFlipVertical(&img);
+                        ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                        if (img.data && img.width == 128 && img.height == 128) {
+                            ws.thumbTga = ra2::encodeTga32TopDown(128, 128, static_cast<const uint8_t*>(img.data));
+                            if (ws.thumbTex.id) { UnloadTexture(ws.thumbTex); ws.thumbTex = {}; }
+                            ws.thumbTex = textureFromTga(ws.thumbTga, true);
+                            ws.dirty = true;
+                            playWorkshopSfx("sounds\\snapshot.wav");
+                            showHqToast("Snapshot captured");
+                        }
+                        UnloadImage(img);
+                        UnloadRenderTexture(srt);
+                    }
+                    drawWrappedText("Pose your bot and click the button above to take a snapshot used as your bot preview.",
+                                    {snapBox.x + 136.f, snapBox.y + 50.f, 126.f, 76.f}, 12, LIGHTGRAY);
+                } else if (ws.tab == WorkshopState::Tab::Components) {
+                    const float cpX = vpRect.x + vpRect.width + 26.f;
+                    const float cpW = std::max(380.f, sw - cpX - 24.f);
+                    static constexpr const char* kCatNames[6] = {"Power", "Extenders", "Mechanics", "Wheels", "Weapons", "Extras"};
+
+                    const float catGap = 2.f;
+                    const float catBtnW = (cpW - catGap * 5.f) / 6.f;
+                    const float catLabelH = 18.f;
+                    const float catIconH = 44.f;
+                    const Rectangle catBox{cpX, vpY, cpW, catLabelH + catIconH + 4.f};
+                    DrawRectangleRec(catBox, Color{24, 26, 30, 235});
+                    DrawRectangleLinesEx(catBox, 1.f, Color{165, 170, 178, 220});
+                    for (int ci = 0; ci < 6; ++ci) {
+                        const float bx = cpX + ci * (catBtnW + catGap);
+                        const Rectangle br{bx, vpY, catBtnW, catLabelH + catIconH + 4.f};
+                        const bool sel = (ws.compCat == ci + 1);
+                        const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, br);
+                        const UiTexBg& catIcon = sel ? texCompCatS[ci] : texCompCatN[ci];
+                        const float bodyH = catIconH + 4.f;
+                        DrawRectangleRec({bx, vpY, catBtnW, catLabelH}, Color{52, 54, 58, 240});
+                        const int lw = MeasureText(kCatNames[ci], 11);
+                        DrawText(kCatNames[ci], static_cast<int>(bx + (catBtnW - lw) * 0.5f), static_cast<int>(vpY + 4.f), 11,
+                                 sel ? WHITE : Color{215, 218, 224, 255});
+                        DrawLine(static_cast<int>(bx), static_cast<int>(vpY + catLabelH),
+                                 static_cast<int>(bx + catBtnW), static_cast<int>(vpY + catLabelH), Color{28, 30, 34, 235});
+                        DrawRectangleRec({bx, vpY + catLabelH, catBtnW, bodyH}, catIcon.bg);
+                        if (catIcon.tex.id) {
+                            const float sc = std::min(1.f, std::min((catBtnW - 6.f) / std::max(1.f, static_cast<float>(catIcon.tex.width)),
+                                                                    (bodyH - 4.f) / std::max(1.f, static_cast<float>(catIcon.tex.height))));
+                            const float iw = static_cast<float>(catIcon.tex.width) * sc;
+                            const float ih = static_cast<float>(catIcon.tex.height) * sc;
+                            DrawTexturePro(catIcon.tex, {0, 0, static_cast<float>(catIcon.tex.width), static_cast<float>(catIcon.tex.height)},
+                                           {bx + (catBtnW - iw) * 0.5f, vpY + catLabelH + (bodyH - ih) * 0.5f, iw, ih},
+                                           {0, 0}, 0.f, WHITE);
+                        }
+                        if (hov && !sel) {
+                            DrawRectangleRec(br, Color{255, 255, 255, 24});
+                        }
+                        DrawRectangleLinesEx(br, 1.f, sel ? Color{185, 175, 240, 255} : Color{32, 34, 38, 220});
+                        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                            playUiClick();
+                            ws.compCat = ci + 1;
+                            ws.compStripScroll = 0.f;
+                            ws.compStripDragging = false;
+                            ws.compStripSel = -1;
+                            ws.compStyleIdx = 0;
+                            ws.compStyleDropdownOpen = false;
+        ws.compStripDragging = false;
+                            ws.placingActive = false;
+                            ws.placeHasPos = false;
+                            ws.placeSnapHostSlot = -1;
+                            ws.placeHasCandidate = false;
+                            if (ws.burstPreviewEnd) {
+                                ws.burstPreviewEnd = false;
+                                rebuildWorkshopGpuFromBot(false);
+                            }
+                            ws.selPlacedComp = -1;
+                        }
+                    }
+
+                    const auto catItems = catalog.catalogItemsForCategory(ws.compCat, ws.cheatbotUnlocked);
+                    const float stripY = catBox.y + catBox.height + 2.f;
+                    const float stripH = 74.f;
+                    const float stripCardW = 84.f;
+                    const float stripCardH = 66.f;
+                    const float cardGap = 2.f;
+                    const Rectangle stripRect{cpX, stripY, cpW, stripH};
+                    DrawRectangleRec(stripRect, Color{24, 26, 30, 220});
+                    DrawRectangleLinesEx(stripRect, 1.f, Color{135, 140, 148, 220});
+
+                    const float contentW = static_cast<float>(catItems.size()) * (stripCardW + cardGap) + cardGap;
+                    const float maxScroll = std::max(0.f, contentW - (cpW - 8.f));
+                    if (!gUiInputBlocked && CheckCollisionPointRec(mouse, stripRect) && std::fabs(wheel) > 1e-4f) {
+                        ws.compStripScroll = std::clamp(ws.compStripScroll - wheel * 52.f, 0.f, maxScroll);
+                    }
+                    ws.compStripScroll = std::clamp(ws.compStripScroll, 0.f, maxScroll);
+
+                    std::string hoverTooltip;
+                    BeginScissorMode(static_cast<int>(stripRect.x + 2.f), static_cast<int>(stripRect.y + 2.f),
+                                     static_cast<int>(stripRect.width - 4.f), static_cast<int>(stripRect.height - 4.f));
+                    for (int ii = 0; ii < static_cast<int>(catItems.size()); ++ii) {
+                        const auto& it = catItems[ii];
+                        const float ix = stripRect.x + cardGap + ii * (stripCardW + cardGap) - ws.compStripScroll;
+                        const Rectangle card{ix, stripRect.y + 4.f, stripCardW, stripCardH};
+                        if (card.x + card.width < stripRect.x || card.x > stripRect.x + stripRect.width) continue;
+                        const bool isSel = (ws.compStripSel == ii && ws.selPlacedComp < 1);
+                        const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, stripRect) && CheckCollisionPointRec(mouse, card);
+                        const Color tileTint = isSel ? WHITE : (hov ? Color{205, 207, 216, 255} : Color{150, 150, 154, 255});
+                        DrawRectangleRec(card, tileTint);
+                        const Texture2D pvTex = getCompPreviewIcon(it.stats->previewImage);
+                        if (pvTex.id) {
+                            const float innerW = card.width - 2.f;
+                            const float innerH = card.height - 2.f;
+                            const float sc = std::min(innerW / std::max(1.f, static_cast<float>(pvTex.width)),
+                                                      innerH / std::max(1.f, static_cast<float>(pvTex.height)));
+                            const float pw = static_cast<float>(pvTex.width) * sc;
+                            const float ph = static_cast<float>(pvTex.height) * sc;
+                            DrawTexturePro(pvTex, {0, 0, static_cast<float>(pvTex.width), static_cast<float>(pvTex.height)},
+                                           {card.x + 1.f + (innerW - pw) * 0.5f, card.y + 1.f + (innerH - ph) * 0.5f, pw, ph},
+                                           {0, 0}, 0.f, tileTint);
+                        } else {
+                            DrawText(fitText(it.stats->displayName, static_cast<int>(card.width - 6.f), 10).c_str(),
+                                     static_cast<int>(card.x + 4.f), static_cast<int>(card.y + 26.f), 10,
+                                     isSel ? BLACK : Color{25, 25, 28, 255});
+                        }
+                        DrawRectangleLinesEx(card, isSel ? 2.f : 1.f, isSel ? Color{140, 125, 245, 255} : Color{36, 38, 42, 235});
+                        if (hov) {
+                            hoverTooltip = it.stats->displayName;
+                            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                playUiClick();
+                                ws.compStripSel = ii;
+                                ws.compStyleIdx = 0;
+                                ws.compStyleDropdownOpen = false;
+        ws.compStripDragging = false;
+                                ws.placingActive = false;
+                                ws.placeHasCandidate = false;
+                                ws.selPlacedComp = -1;
+                                ws.gizmoHoverAxis = WorkshopState::GizmoAxis::None;
+                                ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+                                ws.gizmoPreview = {};
+                                ws.compEditSyncedIdx = -1;
+                                loadComponentPreview(it.canonicalFile, false);
+                            }
+                        }
+                    }
+                    EndScissorMode();
+
+                    const float sbY = stripRect.y + stripRect.height + 2.f;
+                    const Rectangle sbTrack{cpX + 18.f, sbY, cpW - 36.f, 12.f};
+                    DrawRectangleRec(sbTrack, Color{22, 24, 28, 220});
+                    DrawRectangleLinesEx(sbTrack, 1.f, Color{105, 110, 118, 210});
+                    if (uiRa2Button({cpX, sbY, 17.f, 12.f}, "<", false, ws.compStripScroll > 0.f, 10)) {
+                        ws.compStripScroll = std::max(0.f, ws.compStripScroll - 120.f);
+                    }
+                    if (uiRa2Button({cpX + cpW - 17.f, sbY, 17.f, 12.f}, ">", false, ws.compStripScroll < maxScroll, 10)) {
+                        ws.compStripScroll = std::min(maxScroll, ws.compStripScroll + 120.f);
+                    }
+                    if (maxScroll > 1.f) {
+                        const float ratio = std::clamp((cpW - 8.f) / contentW, 0.12f, 1.f);
+                        const float thumbW = sbTrack.width * ratio;
+                        const float span = std::max(1.f, sbTrack.width - thumbW);
+                        float thumbX = sbTrack.x + (ws.compStripScroll / maxScroll) * span;
+                        const Rectangle thumbRect{thumbX, sbTrack.y + 1.f, thumbW, sbTrack.height - 2.f};
+                        const bool thumbHov = !gUiInputBlocked && CheckCollisionPointRec(mouse, thumbRect);
+                        const bool trackHov = !gUiInputBlocked && CheckCollisionPointRec(mouse, sbTrack);
+                        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                            if (thumbHov) {
+                                ws.compStripDragging = true;
+                                ws.compStripDragOffX = mouse.x - thumbX;
+                            } else if (trackHov) {
+                                ws.compStripDragging = true;
+                                ws.compStripDragOffX = thumbW * 0.5f;
+                            }
+                        }
+                        if (ws.compStripDragging) {
+                            if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                                ws.compStripDragging = false;
+                            } else {
+                                const float t01 = std::clamp((mouse.x - ws.compStripDragOffX - sbTrack.x) / span, 0.f, 1.f);
+                                ws.compStripScroll = t01 * maxScroll;
+                            }
+                        }
+                        thumbX = sbTrack.x + (ws.compStripScroll / maxScroll) * span;
+                        const Color tCol = (ws.compStripDragging || thumbHov)
+                            ? Color{175, 182, 198, 250}
+                            : Color{135, 140, 150, 235};
+                        DrawRectangleRec({thumbX, sbTrack.y + 1.f, thumbW, sbTrack.height - 2.f}, tCol);
+                    } else {
+                        ws.compStripDragging = false;
+                    }
+                    if (!hoverTooltip.empty()) {
+                        const int tw = MeasureText(hoverTooltip.c_str(), 12);
+                        const Rectangle tt{std::min(sw - tw - 16.f, mouse.x + 10.f), mouse.y - 24.f, static_cast<float>(tw + 12), 20.f};
+                        DrawRectangleRec(tt, Color{18, 20, 24, 235});
+                        DrawRectangleLinesEx(tt, 1.f, Color{160, 165, 175, 220});
+                        DrawText(hoverTooltip.c_str(), static_cast<int>(tt.x + 6.f), static_cast<int>(tt.y + 4.f), 12, WHITE);
+                    }
+
+                    uiCheckbox({cpX, sbY + 18.f, 162.f, 20.f}, "Snap angle (10 deg)",
+                               ws.angleLock10, texChkOn, texChkOff, 13);
+                    uiCheckbox({cpX + 172.f, sbY + 18.f, 84.f, 20.f}, "Mirror X",
+                               ws.mirrorX, texChkOn, texChkOff, 13);
+                    uiCheckbox({cpX + 262.f, sbY + 18.f, 84.f, 20.f}, "Mirror Z",
+                               ws.mirrorZ, texChkOn, texChkOff, 13);
+                    DrawText(ws.angleLock10 ? "10 deg" : "1 deg",
+                             static_cast<int>(cpX + cpW - 46.f), static_cast<int>(sbY + 21.f), 12,
+                             ws.angleLock10 ? SKYBLUE : Color{150, 235, 165, 255});
+                    if (ws.componentFreedomUnlocked) {
+                        uiCheckbox({cpX, sbY + 40.f, 185.f, 20.f}, "Component Freedom",
+                                   ws.componentFreedom, texChkOn, texChkOff, 13);
+                        if (ws.componentFreedom) {
+                            DrawText("No collisions / Rule of 7 off",
+                                     static_cast<int>(cpX + 194.f), static_cast<int>(sbY + 43.f), 12, GOLD);
+                        }
+                    }
+
+                    const float cardY = sbY + (ws.componentFreedomUnlocked ? 64.f : 44.f);
+                    const float cardH = std::max(210.f, vpRect.y + vpRect.height - cardY - 6.f);
+                    const Rectangle inspCard{cpX, cardY, cpW, cardH};
+                    const bool showAdjust = (ws.selPlacedComp >= 1 && ws.selPlacedComp < static_cast<int>(ws.loadedBot.components.size()) && !ws.placingActive);
+                    const bool showCatalog = (!showAdjust && ws.compStripSel >= 0 && ws.compStripSel < static_cast<int>(catItems.size()));
+
+                    Rectangle ddBtnRect{};
+                    bool hasDropdown = false;
+                    std::vector<ra2::StyleOption> ddOpts;
+
+                    if (showAdjust) {
+                        BotComponent& pc = ws.loadedBot.components[ws.selPlacedComp];
+                        const ComponentStats* pst = catalog.statsFor(pc.file);
+                        const std::string pName = (pst && !pst->displayName.empty()) ? pst->displayName : pc.file;
+                        float pMass = 0.f;
+                        const std::string relGmf = catalog.modelFor(pc.file);
+                        if (!relGmf.empty()) pMass = gmfBodyMassCached((fs::path(assets) / "Components" / relGmf).string(), wsGmfMassCache);
+
+                        DrawRectangleRec(inspCard, Color{140, 144, 150, 38});
+                        DrawRectangleLinesEx(inspCard, 1.f, Color{205, 210, 218, 225});
+                        const Rectangle hdrBar{inspCard.x, inspCard.y, inspCard.width, 32.f};
+                        DrawRectangleRec(hdrBar, Color{34, 36, 40, 210});
+                        drawTextOutlined(pName.c_str(), static_cast<int>(hdrBar.x + 12.f), static_cast<int>(hdrBar.y + 7.f), 17, Color{255, 178, 102, 255});
+                        const char* wTxt = TextFormat("%.1f kg", pMass);
+                        drawTextOutlined(wTxt, static_cast<int>(hdrBar.x + hdrBar.width - MeasureText(wTxt, 15) - 12.f),
+                                         static_cast<int>(hdrBar.y + 8.f), 15, Color{150, 175, 255, 255});
+
+                        auto drawTransformEditor = [&](float startY, bool compact) {
+                            const bool canMove = (pc.parent <= 0);
+                            const int nSub = ws.gizmoFrame.valid ? ws.gizmoFrame.subtreeCount : 1;
+                            const float lx = inspCard.x + 14.f;
+                            const float lw = inspCard.width - 28.f;
+                            if (!compact && startY > inspCard.y + 42.f) {
+                                DrawLine(static_cast<int>(lx), static_cast<int>(startY - 6.f),
+                                         static_cast<int>(lx + lw), static_cast<int>(startY - 6.f), Color{150, 158, 172, 110});
+                            }
+                            const char* hdr = canMove ? "Baseplate Anchor Transform" : "Attached Component Rotation";
+                            const char* sub = canMove
+                                ? TextFormat("Moves %d %s", nSub, nSub == 1 ? "part" : "parts")
+                                : TextFormat("Rotates %d %s", nSub, nSub == 1 ? "part" : "parts");
+                            drawTextOutlined(hdr, static_cast<int>(lx), static_cast<int>(startY), 13, Color{150, 220, 255, 255});
+                            DrawText(sub, static_cast<int>(lx + lw - MeasureText(sub, 11)), static_cast<int>(startY + 2.f), 11, LIGHTGRAY);
+
+                            const bool tfEnter = !gUiInputBlocked &&
+                                (activeTextInputId >= 76 && activeTextInputId <= 79) &&
+                                (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER));
+
+                            const float rowY = startY + (compact ? 18.f : 22.f);
+                            const float boxW = std::clamp((lw - 134.f) * 0.25f, 52.f, 76.f);
+                            float cx = lx;
+                            DrawText("X:", static_cast<int>(cx), static_cast<int>(rowY + 5.f), 12, canMove ? Color{255, 120, 120, 255} : GRAY);
+                            uiTextInput({cx + 16.f, rowY, boxW, 22.f}, ws.compEditX, activeTextInputId, 76, 8, "0.000",
+                                        false, WHITE, 12, !gUiInputBlocked && canMove);
+                            cx += 16.f + boxW + 8.f;
+                            DrawText("Y:", static_cast<int>(cx), static_cast<int>(rowY + 5.f), 12, canMove ? Color{120, 240, 130, 255} : GRAY);
+                            uiTextInput({cx + 16.f, rowY, boxW, 22.f}, ws.compEditY, activeTextInputId, 77, 8, "0.000",
+                                        false, WHITE, 12, !gUiInputBlocked && canMove);
+                            cx += 16.f + boxW + 8.f;
+                            DrawText("Z:", static_cast<int>(cx), static_cast<int>(rowY + 5.f), 12, canMove ? Color{120, 175, 255, 255} : GRAY);
+                            uiTextInput({cx + 16.f, rowY, boxW, 22.f}, ws.compEditZ, activeTextInputId, 78, 8, "0.000",
+                                        false, WHITE, 12, !gUiInputBlocked && canMove);
+                            cx += 16.f + boxW + 8.f;
+                            DrawText("A:", static_cast<int>(cx), static_cast<int>(rowY + 5.f), 12, Color{255, 225, 110, 255});
+                            uiTextInput({cx + 16.f, rowY, std::min(boxW, 56.f), 22.f}, ws.compEditAng, activeTextInputId, 79, 6, "0",
+                                        false, WHITE, 12, !gUiInputBlocked);
+                            const float apW = 54.f;
+                            const bool applyClick = uiRa2Button({lx + lw - apW, rowY, apW, 22.f}, "Apply", false, true, 12);
+                            if (applyClick || tfEnter) {
+                                auto parseStrictFloat = [](const std::string& s, float& outV) -> bool {
+                                    size_t a = 0;
+                                    while (a < s.size() && (s[a] == ' ' || s[a] == '\t')) ++a;
+                                    size_t b = s.size();
+                                    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+                                    if (a == b) return false;
+                                    const std::string subS = s.substr(a, b - a);
+                                    char* endP = nullptr;
+                                    const float v = std::strtof(subS.c_str(), &endP);
+                                    if (!endP || endP != subS.c_str() + subS.size() || !std::isfinite(v)) return false;
+                                    outV = v;
+                                    return true;
+                                };
+                                float nx = pc.pos.x, ny = pc.height, nz = pc.pos.z, na = pc.angle * (180.f / PI);
+                                bool parsedOk = parseStrictFloat(ws.compEditAng, na);
+                                if (canMove) {
+                                    parsedOk = parsedOk && parseStrictFloat(ws.compEditX, nx) &&
+                                               parseStrictFloat(ws.compEditY, ny) && parseStrictFloat(ws.compEditZ, nz);
+                                }
+                                if (!parsedOk) {
+                                    showCompAlert("Enter valid numeric coordinates and angle.");
+                                } else {
+                                    std::string err;
+                                    if (ra2::placer::tryTransformComponentSubtree(
+                                            ws.loadedBot, ws.assembled, ws.selPlacedComp,
+                                            {nx, 0.f, nz}, ny, na, catalog, wsAngleStep, &err, ws.componentFreedom)) {
+                                        rebuildWorkshopGpuFromBot(false);
+                                        if (!ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass)) {
+                                            showCompAlert("Failed to save transformed component.");
+                                        } else {
+                                            refreshHqSlotViews();
+                                        }
+                                        activeTextInputId = -1;
+                                        syncCompTransformFields();
+                                        playWorkshopSfx("sounds\\point_plotted.wav");
+                                    } else {
+                                        showCompAlert(err.empty() ? "Cannot move superstructure here." : err);
+                                    }
+                                }
+                            }
+                            if (!compact) {
+                                DrawText("Drag 3D viewport gizmos: Arrows/Square = move, Ring = rotate (Shift: 0.05m grid)",
+                                         static_cast<int>(lx), static_cast<int>(rowY + 28.f), 10, Color{195, 205, 220, 220});
+                            }
+                        };
+
+                        if (pc.type == "BurstMotor") {
+                            float startDeg = ra2::placer::clampBurstStartDeg(pc.burstStart * (180.f / PI), wsAngleStep);
+                            float endDeg = ra2::placer::clampBurstEndDeg(pc.burstEnd * (180.f / PI), wsAngleStep);
+                            float s01 = std::clamp((startDeg - ra2::placer::kMinBurstStartDeg) /
+                                                   (ra2::placer::kMaxBurstStartDeg - ra2::placer::kMinBurstStartDeg), 0.f, 1.f);
+                            float e01 = std::clamp((endDeg + ra2::placer::kMaxBurstArcDeg) /
+                                                   (2.f * ra2::placer::kMaxBurstArcDeg), 0.f, 1.f);
+                            bool sRel = false, eRel = false;
+                            drawTextOutlined(TextFormat("Range of motion start: %.0f deg", startDeg),
+                                             static_cast<int>(inspCard.x + 14.f), static_cast<int>(inspCard.y + 40.f), 13, WHITE);
+                            if (uiHorizSlider({inspCard.x + 14.f, inspCard.y + 58.f, inspCard.width - 40.f, 22.f}, s01, ws.dragBurstStart, sRel, texSlider)) {
+                                const float deg = ra2::placer::clampBurstStartDeg(
+                                    ra2::placer::kMinBurstStartDeg + s01 * (ra2::placer::kMaxBurstStartDeg - ra2::placer::kMinBurstStartDeg), wsAngleStep);
+                                pc.burstStart = deg * (PI / 180.f);
+                                pc.hasBurstLimits = true;
+                                ws.burstPreviewEnd = false;
+                                rebuildWorkshopGpuFromBot(false);
+                            }
+                            drawTextOutlined(TextFormat("Range of motion end: %+.0f deg (max +/-%.0f deg)", endDeg, ra2::placer::kMaxBurstArcDeg),
+                                             static_cast<int>(inspCard.x + 14.f), static_cast<int>(inspCard.y + 88.f), 13, WHITE);
+                            if (uiHorizSlider({inspCard.x + 14.f, inspCard.y + 106.f, inspCard.width - 40.f, 22.f}, e01, ws.dragBurstEnd, eRel, texSlider)) {
+                                const float deg = ra2::placer::clampBurstEndDeg(
+                                    -ra2::placer::kMaxBurstArcDeg + e01 * (2.f * ra2::placer::kMaxBurstArcDeg), wsAngleStep);
+                                pc.burstEnd = deg * (PI / 180.f);
+                                pc.hasBurstLimits = true;
+                                ws.burstPreviewEnd = true;
+                                rebuildWorkshopGpuFromBot(false);
+                            }
+                            if (sRel || eRel) {
+                                ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass);
+                            }
+                            drawTransformEditor(inspCard.y + 142.f, true);
+                        } else if (pc.type == "SmartZone") {
+                            drawTextOutlined("Enter a name for this zone:",
+                                             static_cast<int>(inspCard.x + 14.f), static_cast<int>(inspCard.y + 44.f), 14, WHITE);
+                            const bool chg = uiTextInput({inspCard.x + 14.f, inspCard.y + 66.f, std::min(300.f, inspCard.width - 28.f), 26.f},
+                                                         pc.smartZoneName, activeTextInputId, 42, 32,
+                                                         "unnamed zone", false, Color{255, 210, 120, 255}, 14, !gUiInputBlocked);
+                            if (chg) {
+                                ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass);
+                            }
+                            drawTransformEditor(inspCard.y + 114.f, false);
+                        } else {
+                            drawTransformEditor(inspCard.y + 48.f, false);
+                        }
+                    } else if (showCatalog) {
+                        const auto& baseItem = catItems[ws.compStripSel];
+                        const ComponentStats* activeSt = catalog.statsFor(ws.compActiveFile);
+                        if (!activeSt) activeSt = baseItem.stats;
+                        ddOpts = baseItem.stats->styleOptions;
+                        hasDropdown = (ddOpts.size() > 1);
+
+                        DrawRectangleRec(inspCard, Color{140, 144, 150, 38});
+                        DrawRectangleLinesEx(inspCard, 1.f, Color{205, 210, 218, 225});
+                        const Rectangle hdrBar{inspCard.x, inspCard.y, inspCard.width, 32.f};
+                        DrawRectangleRec(hdrBar, Color{34, 36, 40, 210});
+                        drawTextOutlined(activeSt->displayName.c_str(), static_cast<int>(hdrBar.x + 12.f), static_cast<int>(hdrBar.y + 7.f), 17, Color{255, 178, 102, 255});
+                        const char* wTxt = TextFormat("%.1f kg", ws.compPreviewMassKg);
+                        drawTextOutlined(wTxt, static_cast<int>(hdrBar.x + hdrBar.width - MeasureText(wTxt, 15) - 12.f),
+                                         static_cast<int>(hdrBar.y + 8.f), 15, Color{150, 175, 255, 255});
+
+                        const float pvSz = std::min(cardH - 56.f, cpW * 0.44f);
+                        const Rectangle pvRect{inspCard.x + 16.f, inspCard.y + 44.f, pvSz, pvSz};
+                        const int prtW = std::max(64, static_cast<int>(pvSz));
+                        const int prtH = std::max(64, static_cast<int>(pvSz));
+                        if (ws.compPreviewRt.id == 0 || ws.cpRtW != prtW || ws.cpRtH != prtH) {
+                            if (ws.compPreviewRt.id != 0) UnloadRenderTexture(ws.compPreviewRt);
+                            ws.compPreviewRt = LoadRenderTexture(prtW, prtH);
+                            ws.cpRtW = prtW;
+                            ws.cpRtH = prtH;
+                        }
+                        const Rectangle attachRect{pvRect.x + 8.f, pvRect.y + pvRect.height - 40.f, 56.f, 34.f};
+                        const bool pvHover = !gUiInputBlocked && !ws.compStyleDropdownOpen &&
+                                             CheckCollisionPointRec(mouse, pvRect) && !CheckCollisionPointRec(mouse, attachRect);
+
+                        auto makeCompPreviewCam = [&]() -> Camera3D {
+                            const float yr = ws.cpYaw * DEG2RAD, pr = ws.cpPitch * DEG2RAD;
+                            const float cp = std::cos(pr);
+                            Camera3D c{};
+                            c.target = ws.cpCenter;
+                            c.position = {
+                                ws.cpCenter.x + ws.cpDist * cp * std::sin(yr),
+                                ws.cpCenter.y + ws.cpDist * std::sin(pr),
+                                ws.cpCenter.z + ws.cpDist * cp * std::cos(yr)
+                            };
+                            c.up = {0.f, 1.f, 0.f};
+                            c.fovy = 40.f;
+                            c.projection = CAMERA_PERSPECTIVE;
+                            return c;
+                        };
+                        if (pvHover) {
+                            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                                ws.cpDragging = true;
+                                ws.cpPressPos = mouse;
+                                ws.cpPressMoved = false;
+                            }
+                            if (std::fabs(wheel) > 1e-4f) {
+                                ws.cpDist = std::clamp(ws.cpDist - wheel * 0.16f, std::max(0.25f, ws.cpRadius * 1.2f), std::max(2.5f, ws.cpRadius * 6.5f));
+                            }
+                        }
+                        if (ws.cpDragging) {
+                            if (std::hypot(mouse.x - ws.cpPressPos.x, mouse.y - ws.cpPressPos.y) > 4.f) ws.cpPressMoved = true;
+                            if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
+                                if (!ws.cpPressMoved && pvHover && !ws.compPreviewAps.empty()) {
+                                    const Camera3D ccam = makeCompPreviewCam();
+                                    const Vector2 lm{mouse.x - pvRect.x, mouse.y - pvRect.y};
+                                    float bestD = 18.f;
+                                    int bestId = -1;
+                                    for (const auto& ap : ws.compPreviewAps) {
+                                        const Vector3 wp{ap.localPos.x, ap.localPos.y, -ap.localPos.z};
+                                        const Vector2 sp = GetWorldToScreenEx(wp, ccam, prtW, prtH);
+                                        const float d = std::hypot(lm.x - sp.x, lm.y - sp.y);
+                                        if (d < bestD) { bestD = d; bestId = ap.id; }
+                                    }
+                                    if (bestId >= 0) {
+                                        ws.compSelectedMountId = bestId;
+                                        playUiClick();
+                                    }
+                                }
+                                ws.cpDragging = false;
+                            } else if (ws.cpPressMoved) {
+                                const Vector2 md = GetMouseDelta();
+                                ws.cpYaw -= md.x * 0.60f;
+                                ws.cpPitch = std::clamp(ws.cpPitch + md.y * 0.50f, -75.f, 75.f);
+                            }
+                        }
+
+                        BeginTextureMode(ws.compPreviewRt);
+                        ClearBackground(Color{16, 17, 20, 255});
+                        if (!ws.compPreviewGpu.empty()) {
+                            const Camera3D ccam = makeCompPreviewCam();
+                            BeginMode3D(ccam);
+                            rlEnableBackfaceCulling();
+                            rlSetCullFace(RL_CULL_FACE_BACK);
+                            curEv = curLm = curVc = -1;
+                            curAlphaCut = -1.f;
+                            curTwoSided = 0;
+                            for (const GpuPart& g : ws.compPreviewGpu) {
+                                if (g.kind != 0) continue;
+                                setPartUniforms(g);
+                                DrawModelEx(g.model, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 0.f, {1.f, 1.f, -1.f}, WHITE);
+                            }
+                            for (const auto& ap : ws.compPreviewAps) {
+                                const bool sel = (ap.id == ws.compSelectedMountId);
+                                const float sz = sel ? 0.052f : 0.038f;
+                                const Vector3 pos{ap.localPos.x, ap.localPos.y, -ap.localPos.z};
+                                DrawCube(pos, sz, sz, sz, sel ? YELLOW : Color{50, 225, 70, 220});
+                                DrawCubeWires(pos, sz, sz, sz, sel ? ORANGE : Color{16, 80, 24, 255});
+                            }
+                            EndMode3D();
+                        }
+                        EndTextureMode();
+                        DrawTextureRec(ws.compPreviewRt.texture,
+                                       {0.f, 0.f, static_cast<float>(ws.cpRtW), -static_cast<float>(ws.cpRtH)},
+                                       {pvRect.x, pvRect.y}, WHITE);
+                        DrawRectangleLinesEx(pvRect, 1.f, Color{150, 155, 165, 225});
+
+                        const bool atHov = !gUiInputBlocked && !ws.compStyleDropdownOpen &&
+                                           ws.compPreviewModel != nullptr && CheckCollisionPointRec(mouse, attachRect);
+                        if (texAttachBtn.id) {
+                            DrawTexturePro(texAttachBtn,
+                                           {0, 0, static_cast<float>(texAttachBtn.width), static_cast<float>(texAttachBtn.height)},
+                                           attachRect, {0, 0}, 0.f,
+                                           ws.compPreviewModel ? (atHov ? WHITE : Color{230, 230, 240, 245}) : Color{120, 120, 125, 120});
+                        } else {
+                            DrawRectangleRec(attachRect, atHov ? Color{110, 95, 200, 245} : Color{82, 70, 155, 235});
+                            DrawRectangleLinesEx(attachRect, 1.f, WHITE);
+                            DrawText("ATTACH", static_cast<int>(attachRect.x + 10.f), static_cast<int>(attachRect.y + 8.f), 11, WHITE);
+                        }
+                        if (atHov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                            playUiClick();
+                            ws.placingActive = true;
+                            ws.placeAngleDeg = 0.f;
+                            ws.placeAngleAccumDeg = 0.f;
+                            ws.placeHeightM = 0.f;
+                            ws.placeHeightAccumM = 0.f;
+                            ws.placeHasPos = false;
+                            ws.placeSnapHostSlot = -1;
+                            ws.placeHasCandidate = false;
+                            ws.selPlacedComp = -1;
+                            ws.gizmoHoverAxis = WorkshopState::GizmoAxis::None;
+                            ws.gizmoActiveAxis = WorkshopState::GizmoAxis::None;
+                            ws.gizmoPreview = {};
+                            ws.compEditSyncedIdx = -1;
+                        }
+
+                        const float dX = pvRect.x + pvRect.width + 18.f;
+                        const float dW = std::max(120.f, inspCard.x + inspCard.width - dX - 16.f);
+                        float descY = inspCard.y + 58.f;
+                        if (hasDropdown) {
+                            DrawText(TextFormat("Component options (%zu):", ddOpts.size()),
+                                     static_cast<int>(dX), static_cast<int>(inspCard.y + 44.f), 13, Color{225, 228, 234, 255});
+                            ddBtnRect = {dX, inspCard.y + 64.f, std::min(190.f, dW), 24.f};
+                            const int curIdx = std::clamp(ws.compStyleIdx, 0, static_cast<int>(ddOpts.size()) - 1);
+                            DrawRectangleRec(ddBtnRect, Color{30, 32, 36, 245});
+                            DrawRectangleLinesEx(ddBtnRect, 1.f, Color{185, 190, 200, 230});
+                            DrawText(fitText(ddOpts[curIdx].label, static_cast<int>(ddBtnRect.width - 26.f), 13).c_str(),
+                                     static_cast<int>(ddBtnRect.x + 8.f), static_cast<int>(ddBtnRect.y + 5.f), 13, WHITE);
+                            if (texDownArrow.id) {
+                                DrawTexture(texDownArrow, static_cast<int>(ddBtnRect.x + ddBtnRect.width - 18.f),
+                                            static_cast<int>(ddBtnRect.y + 4.f), WHITE);
+                            } else {
+                                DrawText("v", static_cast<int>(ddBtnRect.x + ddBtnRect.width - 14.f),
+                                         static_cast<int>(ddBtnRect.y + 5.f), 13, LIGHTGRAY);
+                            }
+                            if (!gUiInputBlocked && CheckCollisionPointRec(mouse, ddBtnRect) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                playUiClick();
+                                ws.compStyleDropdownOpen = !ws.compStyleDropdownOpen;
+                            }
+                            descY = ddBtnRect.y + ddBtnRect.height + 16.f;
+                        }
+                        if (!activeSt->description.empty() && activeSt->description != "undefined") {
+                            drawWrappedText(activeSt->description,
+                                            {dX, descY, dW, std::max(40.f, inspCard.y + inspCard.height - descY - 12.f)},
+                                            13, Color{230, 232, 238, 255});
+                        }
+
+                        if (hasDropdown && ws.compStyleDropdownOpen) {
+                            const float itemH = 22.f;
+                            const Rectangle listRect{ddBtnRect.x, ddBtnRect.y + ddBtnRect.height,
+                                                     ddBtnRect.width, itemH * static_cast<float>(ddOpts.size())};
+                            DrawRectangleRec(listRect, Color{24, 26, 30, 252});
+                            DrawRectangleLinesEx(listRect, 1.f, Color{190, 195, 205, 240});
+                            for (int oi = 0; oi < static_cast<int>(ddOpts.size()); ++oi) {
+                                const Rectangle row{listRect.x, listRect.y + oi * itemH, listRect.width, itemH};
+                                const bool sel = (oi == ws.compStyleIdx);
+                                const bool hov = CheckCollisionPointRec(mouse, row);
+                                if (sel || hov) {
+                                    DrawRectangleRec(row, sel ? Color{92, 82, 168, 245} : Color{60, 64, 78, 245});
+                                }
+                                DrawText(fitText(ddOpts[oi].label, static_cast<int>(row.width - 12.f), 13).c_str(),
+                                         static_cast<int>(row.x + 8.f), static_cast<int>(row.y + 4.f), 13, WHITE);
+                                if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                    playUiClick();
+                                    ws.compStyleIdx = oi;
+                                    ws.compStyleDropdownOpen = false;
+        ws.compStripDragging = false;
+                                    loadComponentPreview(ddOpts[oi].canonicalFile, true);
+                                }
+                            }
+                            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+                                !CheckCollisionPointRec(mouse, ddBtnRect) &&
+                                !CheckCollisionPointRec(mouse, listRect)) {
+                                ws.compStyleDropdownOpen = false;
+        ws.compStripDragging = false;
+                            }
+                        }
+                    }
+
+                    bool hasControlBoard = false;
+                    for (const BotComponent& bc : ws.loadedBot.components) {
+                        if (bc.type == "ControlBoard") { hasControlBoard = true; break; }
+                    }
+                    std::string compAlert;
+                    if (ws.placingActive && ws.placeHasCandidate && !ws.placeValidation.valid) {
+                        compAlert = ws.placeValidation.alert;
+                    } else if (!ws.compAlertMsg.empty()) {
+                        compAlert = ws.compAlertMsg;
+                    }
+                    const char* compTip = !compAlert.empty()
+                        ? compAlert.c_str()
+                        : (!hasControlBoard
+                            ? "Click the Control Board (under Power) to add it first"
+                            : (ws.placingActive
+                                ? TextFormat("Click inside chassis or green box to place. Hold Shift+Mouse: rotate %.0f deg, Ctrl+Mouse: height, RMB: cancel.", wsAngleStep)
+                                : (ws.compPreviewAps.size() > 1 && showCatalog
+                                    ? "Click a green box to change the component's attachment point. Then click the Attach button to place a component."
+                                    : (showAdjust
+                                        ? "Click REMOVE or press Delete to remove the selected component."
+                                        : "Click the Attach button to place a component."))));
+                    const int ctw = MeasureText(compTip, 15);
+                    const float ctipX = (sw - ctw - 28.f) * 0.5f;
+                    const float ctipY = vpRect.y + vpRect.height + 10.f;
+                    if (!compAlert.empty()) {
+                        if (texAlertIcon.id) DrawTexture(texAlertIcon, static_cast<int>(ctipX), static_cast<int>(ctipY), WHITE);
+                        else DrawText("(!)", static_cast<int>(ctipX), static_cast<int>(ctipY), 14, YELLOW);
+                        drawTextOutlined(compTip, static_cast<int>(ctipX + 26.f), static_cast<int>(ctipY + 1.f), 15, Color{245, 225, 95, 255});
+                    } else {
+                        if (texTipIcon.id) DrawTexture(texTipIcon, static_cast<int>(ctipX), static_cast<int>(ctipY), WHITE);
+                        else DrawText("[tip]", static_cast<int>(ctipX), static_cast<int>(ctipY), 13, SKYBLUE);
+                        drawTextOutlined(compTip, static_cast<int>(ctipX + 26.f), static_cast<int>(ctipY + 1.f), 15, Color{145, 155, 255, 255});
+                    }
+                } else if (ws.tab == WorkshopState::Tab::Wiring) {
+                    const float wpX = vpRect.x + vpRect.width + 24.f;
+                    const float wpW = std::max(380.f, sw - wpX - 24.f);
+                    const float wpY = vpY;
+
+                    // Top palette bar (SWITCH, BUTTON, ANALOG).
+                    struct PalDef { int type; const char* label; const UiTexBg* icon; const Texture2D* fullTex; };
+                    const PalDef kPal[3] = {
+                        {ra2::wiring::kCtrlSwitch, "SWITCH", &texCtrlIconSwitch, &texCtrlSwitch},
+                        {ra2::wiring::kCtrlButton, "BUTTON", &texCtrlIconButton, &texCtrlButton},
+                        {ra2::wiring::kCtrlAnalog, "ANALOG", &texCtrlIconAnalog, &texCtrlAnalog},
+                    };
+                    const float palBtnW = 36.f, palBtnH = 30.f, palGap = 6.f;
+                    for (int pi = 0; pi < 3; ++pi) {
+                        const float px = wpX + pi * (palBtnW + palGap);
+                        const Rectangle pr{px, wpY, palBtnW, palBtnH};
+                        const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, pr);
+                        DrawRectangleRec(pr, kPal[pi].icon->bg);
+                        if (kPal[pi].icon->tex.id) {
+                            DrawTexturePro(kPal[pi].icon->tex,
+                                           {0, 0, static_cast<float>(kPal[pi].icon->tex.width), static_cast<float>(kPal[pi].icon->tex.height)},
+                                           {pr.x + 2.f, pr.y + 1.f, pr.width - 4.f, pr.height - 2.f}, {0, 0}, 0.f, WHITE);
+                        } else if (kPal[pi].fullTex->id) {
+                            DrawTexturePro(*kPal[pi].fullTex,
+                                           {0, 0, static_cast<float>(kPal[pi].fullTex->width), static_cast<float>(kPal[pi].fullTex->height)},
+                                           pr, {0, 0}, 0.f, WHITE);
+                        }
+                        if (hov) DrawRectangleRec(pr, Color{255, 255, 255, 36});
+                        DrawRectangleLinesEx(pr, 1.f, hov ? Color{190, 175, 255, 255} : Color{32, 34, 38, 230});
+                        const int lw = MeasureText(kPal[pi].label, 9);
+                        drawTextOutlined(kPal[pi].label, static_cast<int>(px + (palBtnW - lw) * 0.5f), static_cast<int>(wpY + palBtnH + 2.f), 9, LIGHTGRAY);
+                        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                            ws.wireDragging = true;
+                            ws.wireDragCtrlType = kPal[pi].type;
+                            ws.wireDragFromIdx = -1;
+                            ws.wireDragStartPos = mouse;
+                        }
+                    }
+                    const char* palInstr = "Click and drag controls onto the grid below to build your robot controller.";
+                    drawWrappedText(palInstr, {wpX + 132.f, wpY + 4.f, std::max(160.f, wpW - 134.f), 34.f}, 12, Color{225, 228, 234, 255});
+
+                    // 3x3 Controller graphic (wiring_controller.tga).
+                    const float btnRowH = 34.f;
+                    const float availCtrlY = wpY + palBtnH + 16.f;
+                    const float availCtrlH = std::max(240.f, (vpRect.y + vpRect.height) - availCtrlY - btnRowH);
+                    const float ctrlAspect = (texCtrlBg.id && texCtrlBg.height > 0)
+                        ? static_cast<float>(texCtrlBg.width) / static_cast<float>(texCtrlBg.height)
+                        : 1.0f;
+                    float ctrlW = wpW;
+                    float ctrlH = ctrlW / ctrlAspect;
+                    if (ctrlH > availCtrlH) {
+                        ctrlH = availCtrlH;
+                        ctrlW = ctrlH * ctrlAspect;
+                    }
+                    const Rectangle ctrlRect{wpX + (wpW - ctrlW) * 0.5f, availCtrlY + (availCtrlH - ctrlH) * 0.5f, ctrlW, ctrlH};
+                    if (texCtrlBg.id) {
+                        DrawTexturePro(texCtrlBg, {0, 0, static_cast<float>(texCtrlBg.width), static_cast<float>(texCtrlBg.height)},
+                                       ctrlRect, {0, 0}, 0.f, WHITE);
+                    } else {
+                        DrawRectangleRec(ctrlRect, Color{135, 135, 135, 240});
+                        DrawRectangleLinesEx(ctrlRect, 3.f, BLACK);
+                    }
+
+                    const float gx = ctrlRect.x + ctrlRect.width * 0.064f;
+                    const float gy = ctrlRect.y + ctrlRect.height * 0.243f;
+                    const float gw = ctrlRect.width * 0.880f;
+                    const float gh = ctrlRect.height * 0.700f;
+                    const float cellW = gw / static_cast<float>(ra2::wiring::kGridCols);
+                    const float cellH = gh / static_cast<float>(ra2::wiring::kGridRows);
+
+                    int hovCol = -1, hovRow = -1;
+                    for (int row = 0; row < ra2::wiring::kGridRows; ++row) {
+                        for (int col = 0; col < ra2::wiring::kGridCols; ++col) {
+                            const Rectangle cr{gx + col * cellW, gy + row * cellH, cellW, cellH};
+                            if (!gUiInputBlocked && CheckCollisionPointRec(mouse, cr)) {
+                                hovCol = col;
+                                hovRow = row;
+                            }
+                            DrawRectangleLinesEx(cr, 1.f, Color{102, 102, 102, 220});
+                            const int ci = ra2::wiring::findControlAtCell(ws.loadedBot, col, row);
+                            if (ci >= 0) {
+                                const BotControl& bc = ws.loadedBot.controls[static_cast<size_t>(ci)];
+                                const Texture2D& icon = (bc.kind[2] == ra2::wiring::kCtrlSwitch) ? texCtrlSwitch
+                                                      : (bc.kind[2] == ra2::wiring::kCtrlButton) ? texCtrlButton : texCtrlAnalog;
+                                const float maxIw = cellW * 0.72f, maxIh = cellH * 0.56f;
+                                if (icon.id) {
+                                    const float sc = std::min(maxIw / std::max(1.f, static_cast<float>(icon.width)),
+                                                              maxIh / std::max(1.f, static_cast<float>(icon.height)));
+                                    const float iw = icon.width * sc, ih = icon.height * sc;
+                                    DrawTexturePro(icon, {0, 0, static_cast<float>(icon.width), static_cast<float>(icon.height)},
+                                                   {cr.x + (cellW - iw) * 0.5f, cr.y + 4.f + (maxIh - ih) * 0.5f, iw, ih},
+                                                   {0, 0}, 0.f, WHITE);
+                                }
+                                const std::string cname = fitText(bc.name, static_cast<int>(cellW - 6.f), 11);
+                                const int nw = MeasureText(cname.c_str(), 11);
+                                DrawText(cname.c_str(), static_cast<int>(cr.x + (cellW - nw) * 0.5f),
+                                         static_cast<int>(cr.y + cellH * 0.63f), 11, Color{18, 18, 22, 255});
+
+                                std::string kStr;
+                                if (bc.kind[2] == ra2::wiring::kCtrlAnalog) {
+                                    const char* k0 = bc.keys.size() > 0 ? diKeyName(bc.keys[0]) : "";
+                                    const char* k1 = bc.keys.size() > 1 ? diKeyName(bc.keys[1]) : "";
+                                    if (k0[0] && k1[0]) kStr = std::string(k0) + " - " + k1;
+                                    else if (k0[0]) kStr = k0;
+                                    else if (k1[0]) kStr = k1;
+                                } else if (!bc.keys.empty() && bc.keys[0] > 0) {
+                                    kStr = diKeyName(bc.keys[0]);
+                                }
+                                const float barY = cr.y + cellH - 18.f;
+                                const auto sigIt = ws.wirePreviewSignals.find(ra2::wiring::controlSignalKey(col, row));
+                                const bool ctrlActive = (sigIt != ws.wirePreviewSignals.end() && std::fabs(sigIt->second) > 0.1f);
+                                DrawRectangleRec({cr.x + 2.f, barY, cellW - 4.f, 16.f}, Color{24, 24, 24, 245});
+                                if (ctrlActive) {
+                                    DrawCircle(static_cast<int>(cr.x + cr.width - 10.f), static_cast<int>(cr.y + 10.f), 4.5f,
+                                               Color{85, 245, 120, 255});
+                                    DrawCircleLines(static_cast<int>(cr.x + cr.width - 10.f), static_cast<int>(cr.y + 10.f), 4.5f,
+                                                    Color{20, 60, 28, 255});
+                                }
+                                if (!kStr.empty()) {
+                                    const std::string kfit = fitText(kStr, static_cast<int>(cellW - 8.f), 10);
+                                    const int kw = MeasureText(kfit.c_str(), 10);
+                                    DrawText(kfit.c_str(), static_cast<int>(cr.x + (cellW - kw) * 0.5f),
+                                             static_cast<int>(barY) + 3, 10,
+                                             ctrlActive ? Color{110, 255, 130, 255} : Color{255, 118, 68, 255});
+                                }
+                                if (ci == ws.wireSelCtrl) {
+                                    DrawRectangleLinesEx(cr, 2.f, Color{140, 120, 245, 255});
+                                }
+                                // Click unselected -> select; click selected -> edit; drag -> move to empty cell.
+                                if (!gUiInputBlocked && !ws.wireDragging && hovCol == col && hovRow == row &&
+                                    IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                    ws.wireDragging = true;
+                                    ws.wireDragCtrlType = bc.kind[2];
+                                    ws.wireDragFromIdx = ci;
+                                    ws.wireDragStartPos = mouse;
+                                }
+                            }
+                            if (ws.wireDragging && hovCol == col && hovRow == row) {
+                                const bool occupied = (ci >= 0 && ci != ws.wireDragFromIdx);
+                                DrawRectangleLinesEx(cr, 2.f, occupied ? Color{245, 80, 80, 255} : Color{140, 120, 245, 255});
+                            }
+                        }
+                    }
+
+                    // Drag release handling (palette drop, move between cells, or click to select/edit).
+                    if (ws.wireDragging) {
+                        const bool moved = (std::hypot(mouse.x - ws.wireDragStartPos.x, mouse.y - ws.wireDragStartPos.y) > 6.f);
+                        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                            if (ws.wireDragFromIdx < 0) {
+                                if (hovCol >= 0 && hovRow >= 0 && ra2::wiring::findControlAtCell(ws.loadedBot, hovCol, hovRow) < 0) {
+                                    ws.wireCtrlModalOpen = true;
+                                    ws.wireCtrlModalIsNew = true;
+                                    ws.wireCtrlModalIdx = -1;
+                                    ws.wireCtrlModalCol = hovCol;
+                                    ws.wireCtrlModalRow = hovRow;
+                                    ws.wireCtrlModalType = ws.wireDragCtrlType;
+                                    ws.wireCtrlModalName = ra2::wiring::defaultControlName(ws.wireDragCtrlType);
+                                    ws.wireCtrlModalKey0 = 0;
+                                    ws.wireCtrlModalKey1 = 0;
+                                    ws.wireCtrlCaptureSlot = -1;
+                                    activeTextInputId = 71;
+                                    playUiClick();
+                                }
+                            } else if (ws.wireDragFromIdx >= 0 && ws.wireDragFromIdx < static_cast<int>(ws.loadedBot.controls.size())) {
+                                if (moved && hovCol >= 0 && hovRow >= 0 &&
+                                    ra2::wiring::findControlAtCell(ws.loadedBot, hovCol, hovRow) < 0) {
+                                    const int oldCol = ws.loadedBot.controls[static_cast<size_t>(ws.wireDragFromIdx)].kind[0];
+                                    const int oldRow = ws.loadedBot.controls[static_cast<size_t>(ws.wireDragFromIdx)].kind[1];
+                                    if (ra2::wiring::moveControlToCell(ws.loadedBot, ws.wireDragFromIdx, hovCol, hovRow)) {
+                                        const int oldKey = ra2::wiring::controlSignalKey(oldCol, oldRow);
+                                        const int newKey = ra2::wiring::controlSignalKey(hovCol, hovRow);
+                                        if (auto sit = ws.wirePreviewSwitch.find(oldKey); sit != ws.wirePreviewSwitch.end()) {
+                                            const bool v = sit->second;
+                                            ws.wirePreviewSwitch.erase(sit);
+                                            ws.wirePreviewSwitch[newKey] = v;
+                                        }
+                                        ws.wireSelCtrl = ws.wireDragFromIdx;
+                                        ra2::saveBotWiringFile(ws.botPath, ws.loadedBot);
+                                        playUiClick();
+                                    }
+                                } else if (!moved) {
+                                    if (ws.wireSelCtrl == ws.wireDragFromIdx) {
+                                        const BotControl& c = ws.loadedBot.controls[static_cast<size_t>(ws.wireDragFromIdx)];
+                                        ws.wireCtrlModalOpen = true;
+                                        ws.wireCtrlModalIsNew = false;
+                                        ws.wireCtrlModalIdx = ws.wireDragFromIdx;
+                                        ws.wireCtrlModalCol = c.kind[0];
+                                        ws.wireCtrlModalRow = c.kind[1];
+                                        ws.wireCtrlModalType = c.kind[2];
+                                        ws.wireCtrlModalName = c.name;
+                                        ws.wireCtrlModalKey0 = c.keys.size() > 0 ? c.keys[0] : 0;
+                                        ws.wireCtrlModalKey1 = c.keys.size() > 1 ? c.keys[1] : 0;
+                                        ws.wireCtrlCaptureSlot = -1;
+                                        activeTextInputId = 71;
+                                        playUiClick();
+                                    } else {
+                                        ws.wireSelCtrl = ws.wireDragFromIdx;
+                                        playUiClick();
+                                    }
+                                }
+                            }
+                            ws.wireDragging = false;
+                            ws.wireDragFromIdx = -1;
+                        }
+                    }
+
+                    // Bottom-left Auto-Wire, bottom-right Edit Control & Delete Control buttons.
+                    const bool canEditCtrl = (ws.wireSelCtrl >= 0 && ws.wireSelCtrl < static_cast<int>(ws.loadedBot.controls.size()));
+                    const float abY = vpRect.y + vpRect.height - 28.f;
+                    if (uiRa2Button({wpX, abY, 96.f, 24.f}, "Auto-Wire", false, true, 13)) {
+                        if (ws.loadedBot.controls.empty() && ws.loadedBot.links.empty()) {
+                            stopWorkshopWiringAudio();
+                            ws.wirePreviewSwitch.clear();
+                            ws.wirePreviewSignals.clear();
+                            ws.wirePreviewPose.reset();
+                            ws.wireDragging = false;
+                            ws.wireDragFromIdx = -1;
+                            ws.wireCtrlModalOpen = false;
+                            ws.wireConnModalOpen = false;
+                            const auto res = ra2::wiring::autoWireBot(ws.loadedBot, ws.assembled, catalog);
+                            ws.wireSelCtrl = ws.loadedBot.controls.empty() ? -1 : 0;
+                            if (res.controlsCreated == 0) {
+                                showCompAlert("No wireable components found on this robot.");
+                            } else if (!ra2::saveBotWiringFile(ws.botPath, ws.loadedBot)) {
+                                showCompAlert("Failed to save auto-wired controls.");
+                            } else {
+                                playWorkshopSfx("sounds\\point_plotted.wav");
+                            }
+                        } else {
+                            ws.confirmAutoWireModal = true;
+                            playUiClick();
+                        }
+                    }
+                    if (uiRa2Button({wpX + wpW - 216.f, abY, 102.f, 24.f}, "Edit Control", false, canEditCtrl, 13)) {
+                        const BotControl& c = ws.loadedBot.controls[static_cast<size_t>(ws.wireSelCtrl)];
+                        ws.wireCtrlModalOpen = true;
+                        ws.wireCtrlModalIsNew = false;
+                        ws.wireCtrlModalIdx = ws.wireSelCtrl;
+                        ws.wireCtrlModalCol = c.kind[0];
+                        ws.wireCtrlModalRow = c.kind[1];
+                        ws.wireCtrlModalType = c.kind[2];
+                        ws.wireCtrlModalName = c.name;
+                        ws.wireCtrlModalKey0 = c.keys.size() > 0 ? c.keys[0] : 0;
+                        ws.wireCtrlModalKey1 = c.keys.size() > 1 ? c.keys[1] : 0;
+                        ws.wireCtrlCaptureSlot = -1;
+                        activeTextInputId = 71;
+                    }
+                    const bool delCtrlKey = !gUiInputBlocked && canEditCtrl && IsKeyPressed(KEY_DELETE);
+                    if (uiRa2Button({wpX + wpW - 108.f, abY, 108.f, 24.f}, "Delete Control", false, canEditCtrl, 13) || delCtrlKey) {
+                        const int delKey = ra2::wiring::controlSignalKey(
+                            ws.loadedBot.controls[static_cast<size_t>(ws.wireSelCtrl)].kind[0],
+                            ws.loadedBot.controls[static_cast<size_t>(ws.wireSelCtrl)].kind[1]);
+                        ws.wirePreviewSwitch.erase(delKey);
+                        ra2::wiring::removeControl(ws.loadedBot, ws.wireSelCtrl);
+                        if (ws.loadedBot.controls.empty()) ws.wireSelCtrl = -1;
+                        else if (ws.wireSelCtrl >= static_cast<int>(ws.loadedBot.controls.size()))
+                            ws.wireSelCtrl = static_cast<int>(ws.loadedBot.controls.size()) - 1;
+                        playWorkshopSfx("sounds\\cmp_removal.wav");
+                        if (!ra2::saveBotWiringFile(ws.botPath, ws.loadedBot)) {
+                            showCompAlert("Failed to save wiring changes.");
+                        }
+                    }
+
+                    // Floating drag ghost under cursor.
+                    if (ws.wireDragging && (ws.wireDragFromIdx < 0 ||
+                        std::hypot(mouse.x - ws.wireDragStartPos.x, mouse.y - ws.wireDragStartPos.y) > 6.f)) {
+                        const Texture2D& gTex = (ws.wireDragCtrlType == ra2::wiring::kCtrlSwitch) ? texCtrlSwitch
+                                              : (ws.wireDragCtrlType == ra2::wiring::kCtrlButton) ? texCtrlButton : texCtrlAnalog;
+                        if (gTex.id) {
+                            DrawTexturePro(gTex, {0, 0, static_cast<float>(gTex.width), static_cast<float>(gTex.height)},
+                                           {mouse.x - 30.f, mouse.y - 20.f, 60.f, 40.f}, {0, 0}, 0.f, Color{255, 255, 255, 220});
+                        }
+                    }
+
+                    const char* wireTip = ws.loadedBot.controls.empty()
+                        ? "Drag a Switch, Button, or Analog control onto the grid, then click a motor to wire it."
+                        : "Click a motor on your robot to wire it to the selected control, or click the selected control again to edit it.";
+                    const int wtw = MeasureText(wireTip, 15);
+                    const float wtipX = (sw - wtw - 28.f) * 0.5f;
+                    const float wtipY = vpRect.y + vpRect.height + 10.f;
+                    if (texTipIcon.id) DrawTexture(texTipIcon, static_cast<int>(wtipX), static_cast<int>(wtipY), WHITE);
+                    else DrawText("[tip]", static_cast<int>(wtipX), static_cast<int>(wtipY), 13, SKYBLUE);
+                    drawTextOutlined(wireTip, static_cast<int>(wtipX + 26.f), static_cast<int>(wtipY + 1.f), 15, Color{145, 155, 255, 255});
+                } else if (ws.tab == WorkshopState::Tab::PaintShop) {
+                    const float psX = vpRect.x + vpRect.width + 28.f;
+                    const float psW = std::max(360.f, sw - psX - 28.f);
+                    const float psY = vpY;
+
+                    drawTextOutlined("Chassis Appearance", static_cast<int>(psX), static_cast<int>(psY + 2.f), 18, WHITE);
+                    drawTextOutlined("Select an effect from the dropdown menu, and apply it to your chassis to customize its appearance.",
+                                     static_cast<int>(psX), static_cast<int>(psY + 24.f), 12, Color{225, 228, 234, 255});
+
+                    // Effect dropdown bar.
+                    const Rectangle effBar{psX, psY + 46.f, psW, 24.f};
+                    DrawRectangleRec(effBar, Color{32, 34, 38, 235});
+                    DrawRectangleLinesEx(effBar, 1.f, Color{20, 22, 26, 255});
+                    drawTextOutlined("Effect:", static_cast<int>(effBar.x + 8.f), static_cast<int>(effBar.y + 5.f), 13, WHITE);
+                    static constexpr const char* kEffectNames[5] = {
+                        "Color Fill", "Texture Fill", "Surface Layers", "Edge Lines", "Decals"
+                    };
+                    const Rectangle ddBtn{effBar.x + 62.f, effBar.y + 2.f, 180.f, 20.f};
+                    const bool ddHov = !gUiInputBlocked && CheckCollisionPointRec(mouse, ddBtn);
+                    DrawRectangleRec(ddBtn, Color{18, 20, 24, 250});
+                    DrawRectangleLinesEx(ddBtn, 1.f, ddHov ? Color{190, 175, 255, 255} : Color{135, 140, 150, 220});
+                    DrawText(kEffectNames[static_cast<int>(ws.paintEffect)],
+                             static_cast<int>(ddBtn.x + 8.f), static_cast<int>(ddBtn.y + 4.f), 12, Color{125, 235, 130, 255});
+                    if (texDownArrow.id) {
+                        DrawTexture(texDownArrow, static_cast<int>(ddBtn.x + ddBtn.width - 18.f), static_cast<int>(ddBtn.y + 2.f), WHITE);
+                    } else {
+                        DrawText("v", static_cast<int>(ddBtn.x + ddBtn.width - 14.f), static_cast<int>(ddBtn.y + 3.f), 12, LIGHTGRAY);
+                    }
+                    if (ddHov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        playUiClick();
+                        ws.paintEffectDropOpen = !ws.paintEffectDropOpen;
+                    }
+
+                    // Framed effect settings card.
+                    const Rectangle card{psX, effBar.y + effBar.height + 10.f, psW, std::max(260.f, vpRect.height - 130.f)};
+                    DrawRectangleRec(card, Color{140, 142, 146, 175});
+                    DrawRectangleLinesEx(card, 1.f, Color{34, 36, 40, 240});
+                    DrawLine(static_cast<int>(card.x + 12.f), static_cast<int>(card.y + card.height - 64.f),
+                             static_cast<int>(card.x + card.width - 12.f), static_cast<int>(card.y + card.height - 64.f),
+                             Color{78, 80, 86, 220});
+
+                    const bool cardBlocked = gUiInputBlocked || ws.paintEffectDropOpen;
+                    const float footY = card.y + card.height - 54.f;
+                    const float entireW = 144.f;
+                    const Rectangle entireBtn{card.x + card.width - entireW - 18.f, footY + 12.f, entireW, 24.f};
+
+                    auto drawPaintList = [&](Rectangle lr, int count, int& selIdx, float& scroll, auto getLabel) {
+                        DrawRectangleRec(lr, Color{84, 86, 90, 220});
+                        DrawRectangleLinesEx(lr, 1.f, Color{42, 44, 48, 235});
+                        const float rowH = 19.f;
+                        const float contentH = static_cast<float>(count) * rowH;
+                        const float maxScroll = std::max(0.f, contentH - lr.height + 4.f);
+                        if (!cardBlocked && CheckCollisionPointRec(mouse, lr) && std::fabs(wheel) > 1e-4f) {
+                            scroll = std::clamp(scroll - wheel * rowH * 2.5f, 0.f, maxScroll);
+                        }
+                        scroll = std::clamp(scroll, 0.f, maxScroll);
+                        const bool hasBar = (maxScroll > 1.f);
+                        const float listInnerW = lr.width - (hasBar ? 14.f : 4.f);
+                        BeginScissorMode(static_cast<int>(lr.x) + 1, static_cast<int>(lr.y) + 1,
+                                         std::max(1, static_cast<int>(lr.width) - 2), std::max(1, static_cast<int>(lr.height) - 2));
+                        if (count == 0) {
+                            DrawText("No items found", static_cast<int>(lr.x + 10.f), static_cast<int>(lr.y + 10.f), 12, LIGHTGRAY);
+                        } else {
+                            for (int i = 0; i < count; ++i) {
+                                const float ry = lr.y + 2.f + i * rowH - scroll;
+                                if (ry + rowH < lr.y || ry > lr.y + lr.height) continue;
+                                const Rectangle rr{lr.x + 2.f, ry, listInnerW, rowH};
+                                const bool sel = (i == selIdx);
+                                const bool hov = !cardBlocked && CheckCollisionPointRec(mouse, lr) && CheckCollisionPointRec(mouse, rr);
+                                if (sel || hov) {
+                                    DrawRectangleRec(rr, sel ? Color{102, 92, 182, 240} : Color{118, 120, 126, 200});
+                                }
+                                DrawText(fitText(getLabel(i), static_cast<int>(rr.width - 10.f), 12).c_str(),
+                                         static_cast<int>(rr.x + 6.f), static_cast<int>(rr.y + 3.f), 12, WHITE);
+                                if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                    selIdx = i;
+                                    playUiClick();
+                                }
+                            }
+                        }
+                        EndScissorMode();
+                        if (hasBar) {
+                            const float bx = lr.x + lr.width - 11.f;
+                            DrawRectangleRec({bx, lr.y + 2.f, 9.f, lr.height - 4.f}, Color{46, 48, 52, 220});
+                            const float th = std::max(18.f, (lr.height - 4.f) * (lr.height / contentH));
+                            const float ty = lr.y + 2.f + (lr.height - 4.f - th) * (scroll / maxScroll);
+                            DrawRectangleRec({bx + 1.f, ty, 7.f, th}, Color{165, 168, 178, 240});
+                        }
+                    };
+
+                    auto drawPreviewBox = [&](Rectangle pr, Texture2D tex, const char* label, bool overTrans,
+                                              float contentScale = 1.f, float contentRotDeg = 0.f) {
+                        DrawRectangleRec(pr, overTrans ? Color{96, 98, 102, 255} : Color{40, 42, 46, 255});
+                        if (overTrans && texTransPattern.id) {
+                            // Stock surfacelayer.gib uses _Tiling false (UV 0..1) so trans_pattern.bmp renders as a single 2x2 quad;
+                            // soften alpha over mid-grey so subtle semi-transparent surface layers stay easy to read.
+                            DrawTexturePro(texTransPattern,
+                                           {0.f, 0.f, static_cast<float>(texTransPattern.width), static_cast<float>(texTransPattern.height)},
+                                           pr, {0, 0}, 0.f, Color{255, 255, 255, 115});
+                        }
+                        if (tex.id) {
+                            const float sc = std::max(0.05f, contentScale);
+                            const float dw = pr.width * sc;
+                            const float dh = pr.height * sc;
+                            BeginScissorMode(static_cast<int>(pr.x), static_cast<int>(pr.y),
+                                             std::max(1, static_cast<int>(pr.width)), std::max(1, static_cast<int>(pr.height)));
+                            DrawTexturePro(tex, {0, 0, static_cast<float>(tex.width), static_cast<float>(tex.height)},
+                                           {pr.x + pr.width * 0.5f, pr.y + pr.height * 0.5f, dw, dh},
+                                           {dw * 0.5f, dh * 0.5f}, contentRotDeg, WHITE);
+                            EndScissorMode();
+                        }
+                        DrawRectangleLinesEx(pr, 1.f, Color{34, 36, 40, 240});
+                        const int lw = MeasureText(label, 12);
+                        drawTextOutlined(label, static_cast<int>(pr.x + (pr.width - lw) * 0.5f),
+                                         static_cast<int>(pr.y + pr.height + 6.f), 12, WHITE);
+                    };
+
+                    if (ws.paintEffect == ra2::paint::PaintEffect::ColorFill) {
+                        const auto selRgb = ra2::paint::sampleColorPicker(
+                            colorPickerCpu.empty() ? nullptr : &colorPickerCpu,
+                            ws.paintHueU, ws.paintSatV, ws.paintLum);
+                        const Rectangle swRect{card.x + 56.f, card.y + 78.f, 64.f, 64.f};
+                        DrawRectangleRec(swRect, Color{selRgb.r, selRgb.g, selRgb.b, 255});
+                        DrawRectangleLinesEx(swRect, 1.f, Color{24, 26, 30, 255});
+                        drawTextOutlined("Selected Color", static_cast<int>(swRect.x - 10.f),
+                                         static_cast<int>(swRect.y + swRect.height + 6.f), 12, WHITE);
+
+                        const float pickSize = std::clamp(card.width - 210.f, 180.f, 256.f);
+                        const float pickH = std::min(pickSize * 0.78f, card.height - 134.f);
+                        const Rectangle pickRect{card.x + card.width - pickSize - 26.f, card.y + 20.f, pickSize, pickH};
+                        if (texColorPicker.id) {
+                            DrawTexturePro(texColorPicker,
+                                           {0, 0, static_cast<float>(texColorPicker.width), static_cast<float>(texColorPicker.height)},
+                                           pickRect, {0, 0}, 0.f, WHITE);
+                        } else {
+                            DrawRectangleGradientH(static_cast<int>(pickRect.x), static_cast<int>(pickRect.y),
+                                                   static_cast<int>(pickRect.width), static_cast<int>(pickRect.height), RED, BLUE);
+                        }
+                        DrawRectangleLinesEx(pickRect, 1.f, Color{28, 30, 34, 245});
+                        if (!cardBlocked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, pickRect)) {
+                            ws.paintDraggingColor = true;
+                        }
+                        if (ws.paintDraggingColor && !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ws.paintDraggingColor = false;
+                        if (ws.paintDraggingColor) {
+                            ws.paintHueU = std::clamp((mouse.x - pickRect.x) / pickRect.width, 0.f, 1.f);
+                            ws.paintSatV = std::clamp((mouse.y - pickRect.y) / pickRect.height, 0.f, 1.f);
+                        }
+                        const float tx = pickRect.x + ws.paintHueU * pickRect.width;
+                        const float ty = pickRect.y + ws.paintSatV * pickRect.height;
+                        if (texColorTarget.id) {
+                            DrawTexture(texColorTarget, static_cast<int>(tx - texColorTarget.width * 0.5f),
+                                        static_cast<int>(ty - texColorTarget.height * 0.5f), WHITE);
+                        } else {
+                            DrawCircleLines(static_cast<int>(tx), static_cast<int>(ty), 5.f, BLACK);
+                            DrawCircleLines(static_cast<int>(tx), static_cast<int>(ty), 4.f, WHITE);
+                        }
+
+                        // Shade / Tint luminance bar.
+                        const Rectangle lumRect{pickRect.x, pickRect.y + pickRect.height + 16.f, pickRect.width, 12.f};
+                        const Rectangle lumHit{lumRect.x - 4.f, lumRect.y - 6.f, lumRect.width + 8.f, 24.f};
+                        if (texColorLum.id) {
+                            DrawTexturePro(texColorLum,
+                                           {0, 0, static_cast<float>(texColorLum.width), static_cast<float>(texColorLum.height)},
+                                           lumRect, {0, 0}, 0.f, WHITE);
+                        } else {
+                            DrawRectangleGradientH(static_cast<int>(lumRect.x), static_cast<int>(lumRect.y),
+                                                   static_cast<int>(lumRect.width), static_cast<int>(lumRect.height), BLACK, WHITE);
+                        }
+                        DrawRectangleLinesEx(lumRect, 1.f, Color{30, 32, 36, 230});
+                        if (!cardBlocked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, lumHit)) {
+                            ws.paintDraggingLum = true;
+                        }
+                        if (ws.paintDraggingLum && !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ws.paintDraggingLum = false;
+                        if (ws.paintDraggingLum) {
+                            ws.paintLum = std::clamp((mouse.x - lumRect.x) / lumRect.width, 0.f, 1.f);
+                        }
+                        const float lkx = lumRect.x + ws.paintLum * lumRect.width;
+                        if (texSliderMini.id) {
+                            DrawTexturePro(texSliderMini,
+                                           {0, 0, static_cast<float>(texSliderMini.width), static_cast<float>(texSliderMini.height)},
+                                           {lkx - 6.f, lumRect.y - 6.f, 12.f, 24.f}, {0, 0}, 0.f, WHITE);
+                        } else {
+                            DrawRectangleRec({lkx - 4.f, lumRect.y - 5.f, 8.f, 22.f}, Color{190, 194, 202, 255});
+                            DrawRectangleLinesEx({lkx - 4.f, lumRect.y - 5.f, 8.f, 22.f}, 1.f, BLACK);
+                        }
+                        DrawText("Shade", static_cast<int>(lumRect.x), static_cast<int>(lumRect.y + 18.f), 11, WHITE);
+                        DrawText("Tint", static_cast<int>(lumRect.x + lumRect.width - 24.f), static_cast<int>(lumRect.y + 18.f), 11, WHITE);
+
+                        DrawText("Click a panel on your chassis to paint it with this color.",
+                                 static_cast<int>(card.x + 14.f), static_cast<int>(footY + 6.f), 12, Color{24, 26, 30, 255});
+                        if (!cardBlocked && uiRa2Button(entireBtn, "Paint Entire Chassis", false, ws.hasGeometry, 12)) {
+                            pushPaintUndo();
+                            ra2::paint::applyColorFillAll(ws.paintCanvas, ws.paintPanels, selRgb);
+                            commitPaintCanvasToBot();
+                        }
+                    } else if (ws.paintEffect == ra2::paint::PaintEffect::TextureFill ||
+                               ws.paintEffect == ra2::paint::PaintEffect::SurfaceLayers ||
+                               ws.paintEffect == ra2::paint::PaintEffect::EdgeLines ||
+                               ws.paintEffect == ra2::paint::PaintEffect::Decals) {
+                        const Rectangle listRect{card.x + 18.f, card.y + 22.f, std::max(170.f, card.width - 178.f), std::max(140.f, card.height - 108.f)};
+                        const Rectangle pvRect{listRect.x + listRect.width + 24.f, listRect.y + 6.f, 112.f, 112.f};
+                        if (ws.paintEffect == ra2::paint::PaintEffect::TextureFill) {
+                            const int prev = ws.paintTexSel;
+                            drawPaintList(listRect, static_cast<int>(paintLib.textureFills.size()), ws.paintTexSel, ws.paintListScroll,
+                                          [&](int i) { return paintLib.textureFills[i].name; });
+                            if (ws.paintTexSel != prev && ws.paintTexSel >= 0 && ws.paintTexSel < static_cast<int>(paintLib.textureFills.size()))
+                                loadPaintSelTexture(paintLib.textureFills[ws.paintTexSel].fullPath);
+                            drawPreviewBox(pvRect, ws.paintSelTex, "Selected Texture", false);
+                            DrawText("Click a panel on your chassis to paint it with this texture.",
+                                     static_cast<int>(card.x + 14.f), static_cast<int>(footY + 6.f), 12, Color{24, 26, 30, 255});
+                            if (!cardBlocked && uiRa2Button(entireBtn, "Paint Entire Chassis", false, ws.hasGeometry && !ws.paintSelCpu.empty(), 12)) {
+                                pushPaintUndo();
+                                ra2::paint::applyTextureFillAll(ws.paintCanvas, ws.paintPanels, ws.paintSelCpu);
+                                commitPaintCanvasToBot();
+                            }
+                        } else if (ws.paintEffect == ra2::paint::PaintEffect::SurfaceLayers) {
+                            const int prev = ws.paintSurfSel;
+                            drawPaintList(listRect, static_cast<int>(paintLib.surfaceLayers.size()), ws.paintSurfSel, ws.paintListScroll,
+                                          [&](int i) { return paintLib.surfaceLayers[i].name; });
+                            if (ws.paintSurfSel != prev && ws.paintSurfSel >= 0 && ws.paintSurfSel < static_cast<int>(paintLib.surfaceLayers.size()))
+                                loadPaintSelTexture(paintLib.surfaceLayers[ws.paintSurfSel].fullPath);
+                            drawPreviewBox(pvRect, ws.paintSelTex, "Selected Texture", true);
+                            DrawText("Click a panel on your chassis to add this texture layer.",
+                                     static_cast<int>(card.x + 14.f), static_cast<int>(footY + 6.f), 12, Color{24, 26, 30, 255});
+                            if (!cardBlocked && uiRa2Button(entireBtn, "Paint Entire Chassis", false, ws.hasGeometry && !ws.paintSelCpu.empty(), 12)) {
+                                pushPaintUndo();
+                                ra2::paint::applySurfaceLayerAll(ws.paintCanvas, ws.paintPanels, ws.paintSelCpu);
+                                commitPaintCanvasToBot();
+                            }
+                        } else if (ws.paintEffect == ra2::paint::PaintEffect::EdgeLines) {
+                            const int prev = ws.paintEdgeSel;
+                            drawPaintList(listRect, static_cast<int>(paintLib.edgeStyles.size()), ws.paintEdgeSel, ws.paintListScroll,
+                                          [&](int i) { return paintLib.edgeStyles[i].name; });
+                            if (ws.paintEdgeSel != prev && ws.paintEdgeSel >= 0 && ws.paintEdgeSel < static_cast<int>(paintLib.edgeStyles.size())) {
+                                loadPaintSelTexture(paintLib.edgeStyles[ws.paintEdgeSel].tgaPath);
+                                loadPaintEdgePreview(paintLib.edgeStyles[ws.paintEdgeSel].previewPath);
+                            }
+                            drawPreviewBox(pvRect, ws.paintEdgePrevTex.id ? ws.paintEdgePrevTex : ws.paintSelTex, "Preview", false);
+                            DrawText("Click a panel on your chassis to apply this edge style.",
+                                     static_cast<int>(card.x + 14.f), static_cast<int>(footY + 6.f), 12, Color{24, 26, 30, 255});
+                            if (!cardBlocked && uiRa2Button(entireBtn, "Edge Entire Chassis", false,
+                                                            ws.hasGeometry && !ws.paintSelCpu.empty() && !paintLib.edgeStyles.empty(), 12)) {
+                                pushPaintUndo();
+                                ra2::paint::applyEdgeLineAll(ws.paintCanvas, ws.paintPanels,
+                                                             paintLib.edgeStyles[ws.paintEdgeSel], ws.paintSelCpu);
+                                commitPaintCanvasToBot();
+                            }
+                        } else {
+                            const int prev = ws.paintDecalSel;
+                            drawPaintList(listRect, static_cast<int>(paintLib.decals.size()), ws.paintDecalSel, ws.paintListScroll,
+                                          [&](int i) { return paintLib.decals[i].name; });
+                            if (ws.paintDecalSel != prev && ws.paintDecalSel >= 0 && ws.paintDecalSel < static_cast<int>(paintLib.decals.size()))
+                                loadPaintSelTexture(paintLib.decals[ws.paintDecalSel].fullPath);
+                            const float decalPrevScale = (0.25f + std::clamp(ws.paintDecalSize, 0.f, 1.f) * 1.25f) / 1.5f;
+                            drawPreviewBox(pvRect, ws.paintSelTex, "Selected Decal", true, decalPrevScale, ws.paintDecalAngleDeg);
+                            DrawText("Position the decal with your mouse and click to apply it. (Q/E or Shift+Wheel: rotate)",
+                                     static_cast<int>(card.x + 14.f), static_cast<int>(footY + 4.f), 12, Color{24, 26, 30, 255});
+                            DrawText("Size:", static_cast<int>(card.x + card.width - 148.f), static_cast<int>(footY + 18.f), 12, WHITE);
+                            const Rectangle szRect{card.x + card.width - 148.f, footY + 34.f, 128.f, 6.f};
+                            const Rectangle szHit{szRect.x - 4.f, szRect.y - 8.f, szRect.width + 8.f, 22.f};
+                            DrawRectangleRec(szRect, Color{22, 24, 28, 255});
+                            if (!cardBlocked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, szHit)) {
+                                ws.paintDraggingDecalSize = true;
+                            }
+                            if (ws.paintDraggingDecalSize && !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ws.paintDraggingDecalSize = false;
+                            if (ws.paintDraggingDecalSize) {
+                                ws.paintDecalSize = std::clamp((mouse.x - szRect.x) / szRect.width, 0.f, 1.f);
+                            }
+                            const float skx = szRect.x + ws.paintDecalSize * szRect.width;
+                            if (texSliderMini.id) {
+                                DrawTexturePro(texSliderMini,
+                                               {0, 0, static_cast<float>(texSliderMini.width), static_cast<float>(texSliderMini.height)},
+                                               {skx - 6.f, szRect.y - 9.f, 12.f, 24.f}, {0, 0}, 0.f, WHITE);
+                            } else {
+                                DrawRectangleRec({skx - 4.f, szRect.y - 7.f, 8.f, 20.f}, Color{190, 194, 202, 255});
+                                DrawRectangleLinesEx({skx - 4.f, szRect.y - 7.f, 8.f, 20.f}, 1.f, BLACK);
+                            }
+                        }
+                    }
+
+                    // Bottom-right Undo button.
+                    if (!cardBlocked && uiRa2Button({card.x + card.width - 68.f, card.y + card.height + 10.f, 62.f, 24.f},
+                                                    "Undo", false, !ws.paintUndoStack.empty(), 13)) {
+                        ws.paintCanvas = std::move(ws.paintUndoStack.back());
+                        ws.paintUndoStack.pop_back();
+                        commitPaintCanvasToBot();
+                        showPaintStatus("Undid last paint action");
+                    }
+
+                    // Bottom tip / status bar.
+                    const char* psTip = !ws.paintStatusMsg.empty()
+                        ? ws.paintStatusMsg.c_str()
+                        : ((ws.paintEffect == ra2::paint::PaintEffect::Decals)
+                            ? TextFormat("Hover over the chassis to preview your decal (angle %.0f deg). Left-click to stamp.", ws.paintDecalAngleDeg)
+                            : "Select an effect and click a chassis panel, or use the entire-chassis button.");
+                    const int ptw = MeasureText(psTip, 15);
+                    const float ptipX = (sw - ptw - 28.f) * 0.5f;
+                    const float ptipY = vpRect.y + vpRect.height + 10.f;
+                    if (texTipIcon.id) DrawTexture(texTipIcon, static_cast<int>(ptipX), static_cast<int>(ptipY), WHITE);
+                    else DrawText("[tip]", static_cast<int>(ptipX), static_cast<int>(ptipY), 13, SKYBLUE);
+                    drawTextOutlined(psTip, static_cast<int>(ptipX + 26.f), static_cast<int>(ptipY + 1.f), 15, Color{145, 155, 255, 255});
+
+                    // Effect dropdown popup (drawn on top of card).
+                    if (ws.paintEffectDropOpen) {
+                        const float rowH = 22.f;
+                        const Rectangle listR{ddBtn.x, ddBtn.y + ddBtn.height, ddBtn.width, rowH * 5.f};
+                        DrawRectangleRec(listR, Color{20, 22, 26, 252});
+                        DrawRectangleLinesEx(listR, 1.f, Color{190, 195, 205, 240});
+                        bool picked = false;
+                        for (int ei = 0; ei < 5; ++ei) {
+                            const Rectangle row{listR.x, listR.y + ei * rowH, listR.width, rowH};
+                            const bool sel = (static_cast<int>(ws.paintEffect) == ei);
+                            const bool hov = CheckCollisionPointRec(mouse, row);
+                            if (sel || hov) DrawRectangleRec(row, sel ? Color{92, 82, 168, 245} : Color{58, 62, 76, 245});
+                            DrawText(kEffectNames[ei], static_cast<int>(row.x + 8.f), static_cast<int>(row.y + 4.f), 12,
+                                     sel ? Color{125, 235, 130, 255} : WHITE);
+                            if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                playUiClick();
+                                ws.paintEffect = static_cast<ra2::paint::PaintEffect>(ei);
+                                ws.paintListScroll = 0.f;
+                                ws.paintEffectDropOpen = false;
+                                ws.paintHoverPanel = -1;
+                                if (ws.paintPreviewActive) {
+                                    uploadPaintCanvasToGpu(ws.paintCanvas);
+                                    ws.paintPreviewActive = false;
+                                }
+                                picked = true;
+                            }
+                        }
+                        if (!picked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+                            !CheckCollisionPointRec(mouse, ddBtn) && !CheckCollisionPointRec(mouse, listR)) {
+                            ws.paintEffectDropOpen = false;
+                        }
+                    }
+                } else {
+                    const float panelW = std::max(300.f, sw - rx - 32.f);
+                    auto drawIconBtn = [&](Rectangle r, Texture2D texN, Texture2D texS, const char* fallbackLbl, bool enabled) -> bool {
+                        const bool hov = !gUiInputBlocked && enabled && CheckCollisionPointRec(mouse, r);
+                        if (texN.id) {
+                            const Texture2D tex = (hov && texS.id) ? texS : texN;
+                            DrawTexturePro(tex, {0, 0, static_cast<float>(tex.width), static_cast<float>(tex.height)},
+                                           r, {0, 0}, 0.f, enabled ? WHITE : Color{175, 175, 180, 125});
+                            if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                playUiClick();
+                                return true;
+                            }
+                            return false;
+                        }
+                        return uiRa2Button(r, fallbackLbl, false, enabled, 14);
+                    };
+                    if (ws.chassisSub == WorkshopState::ChassisSub::Main) {
+                        drawTextOutlined("Chassis", static_cast<int>(rx), static_cast<int>(vpY + 14.f), 22, WHITE);
+                        drawWrappedText("The chassis is a very important part of your robot. It defines the overall shape of your bot, protects your interior components, and looks pretty cool, too.",
+                                        {rx, vpY + 44.f, panelW, 56.f}, 14, Color{230, 232, 236, 255});
+
+                        const float btnW = 148.f, btnH = 31.f;
+                        if (drawIconBtn({rx, vpY + 114.f, btnW, btnH}, texChStructure, texChStructureS, "Structure Design", true)) {
+                            if (ws.loadedBot.components.size() > 1) {
+                                ws.confirmClearCompsModal = true;
+                            } else {
+                                openStructureDesign();
+                            }
+                        }
+                        drawTextOutlined(ws.hasGeometry ? "Edit chassis shape" : "Build a new chassis shape",
+                                         static_cast<int>(rx + 8.f), static_cast<int>(vpY + 150.f), 13, Color{225, 228, 232, 255});
+
+                        DrawLine(static_cast<int>(rx), static_cast<int>(vpY + 178.f),
+                                 static_cast<int>(rx + panelW), static_cast<int>(vpY + 178.f), Color{195, 198, 204, 210});
+
+                        if (drawIconBtn({rx, vpY + 194.f, btnW, btnH}, texChArmor, texChArmorS, "Armor", ws.hasGeometry)) {
+                            ws.chassisSub = WorkshopState::ChassisSub::Armor;
+                        }
+                        drawTextOutlined("Select a construction material",
+                                         static_cast<int>(rx + 8.f), static_cast<int>(vpY + 228.f), 13,
+                                         ws.hasGeometry ? Color{225, 228, 232, 255} : Color{210, 212, 216, 220});
+                    } else {
+                        drawTextOutlined("Chassis Armor", static_cast<int>(rx), static_cast<int>(vpY + 10.f), 20, WHITE);
+                        const int estHp = static_cast<int>(std::floor(ws.armorStrength * ws.chassisSurfaceArea));
+                        const Rectangle sumBar{rx, vpY + 38.f, std::min(380.f, panelW), 26.f};
+                        DrawRectangleRec(sumBar, Color{34, 36, 40, 215});
+                        DrawRectangleLinesEx(sumBar, 1.f, Color{90, 94, 102, 220});
+                        DrawText(TextFormat("Weight: %.1f kg   Chassis HP: %d", ws.weightKg, estHp),
+                                 static_cast<int>(sumBar.x + 10.f), static_cast<int>(sumBar.y + 6.f), 14, SKYBLUE);
+
+                        struct ArmorChoice { int id; const char* name; const char* desc; float weight; float strength; };
+                        static constexpr ArmorChoice kArmors[4] = {
+                            {0, "Plastic",  "Very lightweight, offers little protection.", 8.f,  80.f},
+                            {1, "Aluminum", "Standard-weight metal with moderate protection.", 12.f, 100.f},
+                            {3, "Titanium", "Heavier than aluminum, greater strength.", 16.f, 150.f},
+                            {2, "Steel",    "Quite heavy, very strong defense.", 20.f, 175.f},
+                        };
+                        float ay = vpY + 76.f;
+                        for (int ai = 0; ai < 4; ++ai) {
+                            const auto& ac = kArmors[ai];
+                            const Rectangle card{rx, ay, std::min(400.f, panelW), 68.f};
+                            const bool sel = (ws.armorId == ac.id && std::fabs(ws.armorStrength - ac.strength) < 1.f);
+                            const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, card);
+                            DrawRectangleRec(card, sel ? Color{44, 48, 86, 240} : (hov ? Color{50, 54, 62, 230} : Color{28, 30, 36, 220}));
+                            DrawRectangleLinesEx(card, sel ? 2.f : 1.f, sel ? Color{155, 145, 255, 255} : Color{110, 114, 122, 220});
+                            if (texArmorImg[ac.id].id) {
+                                DrawTexturePro(texArmorImg[ac.id],
+                                               {0, 0, static_cast<float>(texArmorImg[ac.id].width), static_cast<float>(texArmorImg[ac.id].height)},
+                                               {card.x + 8.f, card.y + 8.f, 52.f, 52.f}, {0, 0}, 0.f, WHITE);
+                            }
+                            drawTextOutlined(ac.name, static_cast<int>(card.x + 70.f), static_cast<int>(card.y + 10.f), 16, sel ? GOLD : WHITE);
+                            DrawText(TextFormat("%.0f kg/m2  |  %.0f str", ac.weight, ac.strength),
+                                     static_cast<int>(card.x + 170.f), static_cast<int>(card.y + 12.f), 13, SKYBLUE);
+                            DrawText(ac.desc, static_cast<int>(card.x + 70.f), static_cast<int>(card.y + 38.f), 13, LIGHTGRAY);
+                            if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                playUiClick();
+                                ws.armorId = ac.id;
+                                ws.armorWeight = ac.weight;
+                                ws.armorStrength = ac.strength;
+                                ws.weightKg = ws.nonChassisMassKg + ws.armorWeight * ws.chassisSurfaceArea;
+                                ws.stockClass = (ws.weightKg < 249.f) ? 0 : (ws.weightKg < 399.f) ? 1 : 2;
+                                if (!ws.loadedBot.components.empty() && ws.loadedBot.components[0].type == "Chassis") {
+                                    ws.loadedBot.components[0].armorId = ac.id;
+                                    ws.loadedBot.components[0].armorWeight = ac.weight;
+                                    ws.loadedBot.components[0].armorStrength = ac.strength;
+                                }
+                                if (ws.applyArmorAppearance && !ws.loadedBot.components.empty() &&
+                                    ws.loadedBot.components[0].type == "Chassis") {
+                                    static constexpr const char* kArmorTexRel[4] = {
+                                        "armor/plastic_tex.bmp",
+                                        "armor/aluminum_tex.bmp",
+                                        "armor/steel_tex.bmp",
+                                        "armor/titanium_tex.bmp",
+                                    };
+                                    if (ac.id >= 0 && ac.id < 4) {
+                                        std::string p;
+                                        if (ac.id == 0) {
+                                            // Retail RA2 uses Texture Library\red_plastic.bmp (deep red), not UI\armor\plastic_tex.bmp (orange).
+                                            std::error_code tec;
+                                            const fs::path redPlastic = fs::path(assets) / "Texture Library" / "red_plastic.bmp";
+                                            if (fs::is_regular_file(redPlastic, tec)) p = redPlastic.string();
+                                        }
+                                        if (p.empty()) p = findUiFile(exeDir, assets, kArmorTexRel[ac.id]);
+                                        if (!p.empty()) {
+                                            std::vector<uint8_t> skinTga = ra2::chassis::loadBmpToChassisSkinTga(p);
+                                            if (!skinTga.empty()) {
+                                                ws.loadedBot.components[0].chassisTga = std::move(skinTga);
+                                                ws.chassisSkinDirty = true;
+                                                rebuildWorkshopGpuFromBot(false);
+                                                initWorkshopPaintState(false);
+                                            }
+                                        }
+                                    }
+                                }
+                                ws.dirty = true;
+                                ws.armorDirty = true;
+                            }
+                            ay += 76.f;
+                        }
+                        uiCheckbox({rx, ay + 10.f, std::min(430.f, panelW), 22.f},
+                                   "When selecting armor, apply default chassis appearance.",
+                                   ws.applyArmorAppearance, texChkOn, texChkOff, 14);
+                        if (uiRa2Button({rx, ay + 46.f, 118.f, 28.f}, "Finished", false, true, 15)) {
+                            saveWorkshopOverviewIfDirty();
+                            refreshHqSlotViews();
+                            ws.chassisSub = WorkshopState::ChassisSub::Main;
+                        }
+                    }
+                }
+            }
+            }
+
+            const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Main Menu", true, "Help", false);
+            if (bnav == 0) openOptions(false);
+            if (bnav == 1) {
+                beginMenuTransition([&]() {
+                    if (ws.testActive) exitTestRobot();
+                    activeTextInputId = -1;
+                    saveWorkshopOverviewIfDirty();
+                    screen = Scr::Main;
+                });
+            }
+            gUiInputBlocked = wsPrevBlocked;
+            if (ws.confirmClearCompsModal) {
+                DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 125});
+                const float dw = 340.f, dh = 186.f;
+                const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                DrawRectangleRec(dlg, Color{58, 60, 62, 250});
+                if (texMetalDots.id) {
+                    DrawTexturePro(texMetalDots,
+                                   {0, 0, dw * 0.5f, dh * 0.5f},
+                                   dlg, {0, 0}, 0.f, Color{255, 255, 255, 55});
+                }
+                const Rectangle hdr{dlg.x, dlg.y, dlg.width, 32.f};
+                DrawRectangleRec(hdr, Color{42, 44, 46, 240});
+                DrawRectangleLinesEx(dlg, 1.f, Color{18, 20, 22, 255});
+                const char* title = "Clear Components";
+                drawTextOutlined(title, static_cast<int>(hdr.x + (hdr.width - MeasureText(title, 18)) * 0.5f),
+                                 static_cast<int>(hdr.y + 7.f), 18, Color{255, 172, 48, 255});
+                drawWrappedText("Continuing will clear all of the components and wiring on this robot.",
+                                {dlg.x + 18.f, dlg.y + 52.f, dlg.width - 36.f, 44.f}, 15, WHITE);
+                drawTextOutlined("Do you want to continue?",
+                                 static_cast<int>(dlg.x + 18.f), static_cast<int>(dlg.y + 96.f), 15, WHITE);
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f - 74.f, dlg.y + dlg.height - 40.f, 68.f, 24.f}, "Yes", false, true, 14)) {
+                    if (ws.loadedBot.components.size() > 1) {
+                        ws.loadedBot.components.resize(1);
+                    }
+                    ws.loadedBot.controls.clear();
+                    ws.loadedBot.links.clear();
+                    ws.wireSelCtrl = -1;
+                    ws.wireHoverComp = -1;
+                    ws.wireDragging = false;
+                    ws.wireCtrlModalOpen = false;
+                    ws.wireConnModalOpen = false;
+                    ws.wirePreviewSwitch.clear();
+                    ws.wirePreviewSignals.clear();
+                    ws.wirePreviewPose.reset();
+                    stopWorkshopWiringAudio();
+                    ws.selPlacedComp = -1;
+                    ws.burstPreviewEnd = false;
+                    ws.placingActive = false;
+                    ws.placeHasPos = false;
+                    ws.placeSnapHostSlot = -1;
+                    ws.placeHasCandidate = false;
+                    rebuildWorkshopGpuFromBot(false);
+                    ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass);
+                    refreshHqSlotViews();
+                    ws.confirmClearCompsModal = false;
+                    openStructureDesign();
+                }
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f + 6.f, dlg.y + dlg.height - 40.f, 68.f, 24.f}, "No", false, true, 14)) {
+                    ws.confirmClearCompsModal = false;
+                }
+            }
+            if (ws.confirmAutoWireModal) {
+                DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 125});
+                const float dw = 360.f, dh = 190.f;
+                const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                DrawRectangleRec(dlg, Color{58, 60, 62, 250});
+                if (texMetalDots.id) {
+                    DrawTexturePro(texMetalDots,
+                                   {0, 0, dw * 0.5f, dh * 0.5f},
+                                   dlg, {0, 0}, 0.f, Color{255, 255, 255, 55});
+                }
+                const Rectangle hdr{dlg.x, dlg.y, dlg.width, 32.f};
+                DrawRectangleRec(hdr, Color{42, 44, 46, 240});
+                DrawRectangleLinesEx(dlg, 1.f, Color{18, 20, 22, 255});
+                const char* title = "Auto-Wire";
+                drawTextOutlined(title, static_cast<int>(hdr.x + (hdr.width - MeasureText(title, 18)) * 0.5f),
+                                 static_cast<int>(hdr.y + 7.f), 18, Color{255, 172, 48, 255});
+                drawWrappedText("Auto-Wiring your bot will remove all previously configured wiring. Do you wish to continue?",
+                                {dlg.x + 18.f, dlg.y + 52.f, dlg.width - 36.f, 72.f}, 15, WHITE);
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f - 74.f, dlg.y + dlg.height - 40.f, 68.f, 24.f}, "Yes", false, true, 14)) {
+                    stopWorkshopWiringAudio();
+                    ws.wirePreviewSwitch.clear();
+                    ws.wirePreviewSignals.clear();
+                    ws.wirePreviewPose.reset();
+                    ws.wireDragging = false;
+                    ws.wireDragFromIdx = -1;
+                    ws.wireCtrlModalOpen = false;
+                    ws.wireConnModalOpen = false;
+                    const auto res = ra2::wiring::autoWireBot(ws.loadedBot, ws.assembled, catalog);
+                    ws.wireSelCtrl = ws.loadedBot.controls.empty() ? -1 : 0;
+                    if (res.controlsCreated == 0) {
+                        showCompAlert("No wireable components found on this robot.");
+                    } else if (!ra2::saveBotWiringFile(ws.botPath, ws.loadedBot)) {
+                        showCompAlert("Failed to save auto-wired controls.");
+                    } else {
+                        playWorkshopSfx("sounds\\point_plotted.wav");
+                    }
+                    ws.confirmAutoWireModal = false;
+                }
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f + 6.f, dlg.y + dlg.height - 40.f, 68.f, 24.f}, "No", false, true, 14)) {
+                    ws.confirmAutoWireModal = false;
+                }
+            }
+            if (ws.wireCtrlModalOpen) {
+                DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 120});
+                const float dw = 460.f, dh = 286.f;
+                const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                drawTiledDialogBg(texDialogPat, dlg);
+
+                const bool isAnalog = (ws.wireCtrlModalType == ra2::wiring::kCtrlAnalog);
+                const bool isSwitch = (ws.wireCtrlModalType == ra2::wiring::kCtrlSwitch);
+                const char* mTitle = isSwitch ? "Switch Control" : (isAnalog ? "Analog Control" : "Button Control");
+                const char* mDesc = isSwitch
+                    ? "A switch toggles between ON and OFF each time the input is activated."
+                    : (isAnalog ? "Analog controls have variable input ranging from -100 to +100."
+                                : "A button control is ON while the input is pressed and OFF when released.");
+                const Texture2D& mIcon = isSwitch ? texCtrlSwitch : (isAnalog ? texCtrlAnalog : texCtrlButton);
+
+                const Rectangle topL{dlg.x + 12.f, dlg.y + 12.f, 212.f, 96.f};
+                const Rectangle topR{dlg.x + 230.f, dlg.y + 12.f, 218.f, 96.f};
+                const Rectangle botB{dlg.x + 12.f, dlg.y + 114.f, 436.f, 126.f};
+                for (const Rectangle& card : {topL, topR, botB}) {
+                    DrawRectangleRec(card, Color{88, 90, 94, 215});
+                    DrawRectangleLinesEx(card, 1.f, Color{36, 38, 42, 235});
+                }
+                drawTextOutlined(mTitle, static_cast<int>(topL.x + 10.f), static_cast<int>(topL.y + 8.f), 16, Color{150, 165, 255, 255});
+                if (mIcon.id) {
+                    DrawTexturePro(mIcon, {0, 0, static_cast<float>(mIcon.width), static_cast<float>(mIcon.height)},
+                                   {topL.x + 10.f, topL.y + 34.f, 66.f, 44.f}, {0, 0}, 0.f, WHITE);
+                }
+                drawWrappedText(mDesc, {topL.x + 84.f, topL.y + 32.f, topL.width - 92.f, 58.f}, 11, WHITE);
+
+                drawWrappedText("Give this control a name to help you remember what it does.",
+                                {topR.x + 10.f, topR.y + 12.f, topR.width - 20.f, 32.f}, 12, WHITE);
+                DrawText("Control Name:", static_cast<int>(topR.x + 10.f), static_cast<int>(topR.y + 56.f), 12, WHITE);
+                uiTextInput({topR.x + 98.f, topR.y + 50.f, topR.width - 108.f, 24.f},
+                            ws.wireCtrlModalName, activeTextInputId, 71, ra2::wiring::kMaxCtrlNameLen,
+                            "Control name", false, SKYBLUE, 12, ws.wireCtrlCaptureSlot < 0);
+
+                if (texGamepad.id) {
+                    DrawTexturePro(texGamepad, {0, 0, static_cast<float>(texGamepad.width), static_cast<float>(texGamepad.height)},
+                                   {botB.x + 12.f, botB.y + 8.f, 40.f, 26.f}, {0, 0}, 0.f, WHITE);
+                }
+                drawTextOutlined("Set Control Input", static_cast<int>(botB.x + 60.f), static_cast<int>(botB.y + 13.f), 15, WHITE);
+                if (texKeyboard.id) {
+                    DrawTexturePro(texKeyboard, {0, 0, static_cast<float>(texKeyboard.width), static_cast<float>(texKeyboard.height)},
+                                   {botB.x + 206.f, botB.y + 7.f, 44.f, 28.f}, {0, 0}, 0.f, WHITE);
+                }
+
+                auto drawKeyBox = [&](Rectangle kr, int slot, int& dikVal) {
+                    const bool cap = (ws.wireCtrlCaptureSlot == slot);
+                    const bool hov = CheckCollisionPointRec(mouse, kr);
+                    DrawRectangleRec(kr, cap ? Color{68, 56, 120, 255} : Color{22, 24, 28, 250});
+                    DrawRectangleLinesEx(kr, cap ? 2.f : 1.f, cap ? YELLOW : (hov ? Color{190, 175, 255, 255} : Color{130, 134, 140, 220}));
+                    const char* lbl = cap ? "<Press key>" : (dikVal > 0 ? diKeyName(dikVal) : "");
+                    DrawText(lbl, static_cast<int>(kr.x + 8.f), static_cast<int>(kr.y + 5.f), 12, cap ? YELLOW : Color{255, 138, 86, 255});
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        activeTextInputId = -1;
+                        ws.wireCtrlCaptureSlot = cap ? -1 : slot;
+                        playUiClick();
+                    }
+                };
+                if (ws.wireCtrlCaptureSlot == 0 || ws.wireCtrlCaptureSlot == 1) {
+                    int& targetKey = (ws.wireCtrlCaptureSlot == 0) ? ws.wireCtrlModalKey0 : ws.wireCtrlModalKey1;
+                    if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_DELETE)) {
+                        targetKey = 0;
+                        ws.wireCtrlCaptureSlot = -1;
+                    } else {
+                        const int captured = capturePressedDiKey();
+                        if (captured > 0) {
+                            targetKey = captured;
+                            ws.wireCtrlCaptureSlot = -1;
+                            playUiClick();
+                        }
+                    }
+                }
+                if (isAnalog) {
+                    DrawText("Note: Keyboard input forces analog control to full positive or full negative.",
+                             static_cast<int>(botB.x + 14.f), static_cast<int>(botB.y + 44.f), 10, Color{220, 222, 228, 230});
+                    DrawText("Positive Axis:", static_cast<int>(botB.x + 14.f), static_cast<int>(botB.y + 74.f), 12, WHITE);
+                    drawKeyBox({botB.x + 106.f, botB.y + 68.f, 96.f, 24.f}, 0, ws.wireCtrlModalKey0);
+                    DrawText("Negative Axis:", static_cast<int>(botB.x + 218.f), static_cast<int>(botB.y + 74.f), 12, WHITE);
+                    drawKeyBox({botB.x + 314.f, botB.y + 68.f, 96.f, 24.f}, 1, ws.wireCtrlModalKey1);
+                } else {
+                    DrawText(isSwitch ? "Switch on/off:" : "Button on/off:",
+                             static_cast<int>(botB.x + 24.f), static_cast<int>(botB.y + 72.f), 12, WHITE);
+                    drawKeyBox({botB.x + 124.f, botB.y + 66.f, 120.f, 24.f}, 0, ws.wireCtrlModalKey0);
+                }
+
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f - 82.f, dlg.y + dlg.height - 36.f, 76.f, 24.f}, "OK", false, true, 14)) {
+                    const std::vector<int> keys = isAnalog
+                        ? std::vector<int>{ws.wireCtrlModalKey0, ws.wireCtrlModalKey1}
+                        : std::vector<int>{ws.wireCtrlModalKey0};
+                    if (ws.wireCtrlModalIsNew) {
+                        const int ni = ra2::wiring::addControl(ws.loadedBot, ws.wireCtrlModalCol, ws.wireCtrlModalRow,
+                                                               ws.wireCtrlModalType, ws.wireCtrlModalName, keys);
+                        if (ni >= 0) ws.wireSelCtrl = ni;
+                    } else {
+                        ra2::wiring::updateControl(ws.loadedBot, ws.wireCtrlModalIdx, ws.wireCtrlModalName, keys);
+                        ws.wireSelCtrl = ws.wireCtrlModalIdx;
+                    }
+                    if (!ra2::saveBotWiringFile(ws.botPath, ws.loadedBot)) {
+                        showCompAlert("Failed to save wiring control.");
+                    }
+                    ws.wireCtrlModalOpen = false;
+                    ws.wireCtrlCaptureSlot = -1;
+                    activeTextInputId = -1;
+                }
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f + 6.f, dlg.y + dlg.height - 36.f, 76.f, 24.f}, "Cancel", false, true, 14)) {
+                    ws.wireCtrlModalOpen = false;
+                    ws.wireCtrlCaptureSlot = -1;
+                    activeTextInputId = -1;
+                }
+            }
+            if (ws.wireConnModalOpen) {
+                const bool validConn = (ws.wireConnCompIdx >= 1 &&
+                                        ws.wireConnCompIdx < static_cast<int>(ws.loadedBot.components.size()) &&
+                                        ws.wireConnCtrlIdx >= 0 &&
+                                        ws.wireConnCtrlIdx < static_cast<int>(ws.loadedBot.controls.size()));
+                if (!validConn) {
+                    ws.wireConnModalOpen = false;
+                } else {
+                    DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 120});
+                    const float dw = 430.f, dh = 290.f;
+                    const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                    drawTiledDialogBg(texDialogPat, dlg);
+
+                    const BotComponent& mc = ws.loadedBot.components[static_cast<size_t>(ws.wireConnCompIdx)];
+                    const BotControl& mctrl = ws.loadedBot.controls[static_cast<size_t>(ws.wireConnCtrlIdx)];
+                    const ComponentStats* mst = catalog.statsFor(mc.file);
+                    const bool isAnalog = (mctrl.kind[2] == ra2::wiring::kCtrlAnalog);
+                    const bool isSwitch = (mctrl.kind[2] == ra2::wiring::kCtrlSwitch);
+
+                    const Rectangle topCard{dlg.x + 12.f, dlg.y + 12.f, dw - 24.f, 84.f};
+                    DrawRectangleRec(topCard, Color{62, 64, 68, 225});
+                    DrawRectangleLinesEx(topCard, 1.f, Color{36, 38, 42, 235});
+                    const Rectangle pvBox{topCard.x + 8.f, topCard.y + 8.f, 92.f, 68.f};
+                    DrawRectangleRec(pvBox, WHITE);
+                    const Texture2D pvTex = mst ? getCompPreviewIcon(mst->previewImage) : Texture2D{};
+                    if (pvTex.id) {
+                        DrawTexturePro(pvTex, {0, 0, static_cast<float>(pvTex.width), static_cast<float>(pvTex.height)},
+                                       {pvBox.x + 2.f, pvBox.y + 2.f, pvBox.width - 4.f, pvBox.height - 4.f}, {0, 0}, 0.f, WHITE);
+                    }
+                    DrawRectangleLinesEx(pvBox, 1.f, Color{40, 42, 46, 230});
+                    const std::string cDisp = (mst && !mst->displayName.empty()) ? mst->displayName : mc.type;
+                    drawTextOutlined(cDisp.c_str(), static_cast<int>(pvBox.x + pvBox.width + 12.f), static_cast<int>(topCard.y + 12.f), 16, WHITE);
+                    drawWrappedText("You'll need to decide how this control will affect the component you have wired it to.",
+                                    {pvBox.x + pvBox.width + 12.f, topCard.y + 34.f, topCard.width - pvBox.width - 28.f, 44.f},
+                                    11, Color{225, 228, 234, 255});
+
+                    const Texture2D& cIcon = isSwitch ? texCtrlSwitch : (isAnalog ? texCtrlAnalog : texCtrlButton);
+                    const Rectangle cBox{dlg.x + 30.f, dlg.y + 144.f, 66.f, 44.f};
+                    if (cIcon.id) {
+                        DrawTexturePro(cIcon, {0, 0, static_cast<float>(cIcon.width), static_cast<float>(cIcon.height)},
+                                       cBox, {0, 0}, 0.f, WHITE);
+                    }
+                    const char* inpLbl = isSwitch ? "Switch Input" : (isAnalog ? "Analog Input" : "Button Input");
+                    drawTextOutlined(inpLbl, static_cast<int>(cBox.x - 4.f), static_cast<int>(cBox.y + cBox.height + 10.f), 13, WHITE);
+
+                    const Rectangle actBox{dlg.x + 172.f, dlg.y + 108.f, 246.f, 132.f};
+                    DrawRectangleRec(actBox, Color{56, 58, 62, 230});
+                    DrawRectangleLinesEx(actBox, 1.f, Color{130, 134, 140, 220});
+                    // Connecting red & black wires.
+                    DrawLineBezier({cBox.x + cBox.width, cBox.y + 18.f}, {actBox.x, actBox.y + 52.f}, 2.5f, Color{225, 45, 45, 255});
+                    DrawLineBezier({cBox.x + cBox.width, cBox.y + 26.f}, {actBox.x, actBox.y + 62.f}, 2.5f, Color{20, 20, 24, 255});
+
+                    std::vector<std::string> opts = {"<none>"};
+                    for (const std::string& a : ra2::wiring::validActionsFor(mc.type, mctrl.kind[2])) {
+                        opts.push_back(a);
+                    }
+                    auto drawDropHdr = [&](Rectangle dr, const std::string& curVal, int slot) {
+                        const bool hov = (ws.wireConnDropOpen < 0) && CheckCollisionPointRec(mouse, dr);
+                        DrawRectangleRec(dr, Color{26, 28, 32, 250});
+                        DrawRectangleLinesEx(dr, 1.f, hov ? Color{190, 175, 255, 255} : Color{145, 150, 160, 220});
+                        const char* disp = curVal.empty() ? "<none>" : curVal.c_str();
+                        DrawText(fitText(disp, static_cast<int>(dr.width - 26.f), 12).c_str(),
+                                 static_cast<int>(dr.x + 8.f), static_cast<int>(dr.y + 6.f), 12, WHITE);
+                        if (texDownArrow.id) {
+                            DrawTexture(texDownArrow, static_cast<int>(dr.x + dr.width - 18.f), static_cast<int>(dr.y + 4.f), WHITE);
+                        } else {
+                            DrawText("v", static_cast<int>(dr.x + dr.width - 14.f), static_cast<int>(dr.y + 5.f), 12, LIGHTGRAY);
+                        }
+                        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                            playUiClick();
+                            ws.wireConnDropOpen = slot;
+                        }
+                    };
+
+                    const char* k0Name = mctrl.keys.size() > 0 ? diKeyName(mctrl.keys[0]) : "";
+                    const char* k1Name = mctrl.keys.size() > 1 ? diKeyName(mctrl.keys[1]) : "";
+                    const Rectangle dd0{actBox.x + 12.f, actBox.y + 30.f, actBox.width - 24.f, 24.f};
+                    const Rectangle dd1{actBox.x + 12.f, actBox.y + 88.f, actBox.width - 24.f, 24.f};
+                    if (isAnalog) {
+                        DrawText(TextFormat("Positive Axis:   %s", k0Name), static_cast<int>(actBox.x + 12.f), static_cast<int>(actBox.y + 12.f), 12, WHITE);
+                        drawDropHdr(dd0, ws.wireConnAct0, 0);
+                        DrawText(TextFormat("Negative Axis:   %s", k1Name), static_cast<int>(actBox.x + 12.f), static_cast<int>(actBox.y + 70.f), 12, WHITE);
+                        drawDropHdr(dd1, ws.wireConnAct1, 1);
+                    } else {
+                        DrawText(TextFormat("%s   %s", isSwitch ? "Switch On:" : "Button On:", k0Name),
+                                 static_cast<int>(actBox.x + 12.f), static_cast<int>(actBox.y + 12.f), 12, WHITE);
+                        drawDropHdr(dd0, ws.wireConnAct0, 0);
+                    }
+
+                    const bool prevConnBlk = gUiInputBlocked;
+                    if (ws.wireConnDropOpen >= 0) gUiInputBlocked = true;
+                    if (uiRa2Button({dlg.x + dlg.width * 0.5f - 82.f, dlg.y + dlg.height - 36.f, 76.f, 24.f}, "OK", false, true, 14)) {
+                        ra2::wiring::setComponentControlLinks(
+                            ws.loadedBot, ws.wireConnCompIdx, mctrl.kind[0], mctrl.kind[1],
+                            ws.wireConnAct0, isAnalog ? ws.wireConnAct1 : std::string{});
+                        if (!ra2::saveBotWiringFile(ws.botPath, ws.loadedBot)) {
+                            showCompAlert("Failed to save wiring connection.");
+                        }
+                        ws.wireConnModalOpen = false;
+                        ws.wireConnDropOpen = -1;
+                    }
+                    if (uiRa2Button({dlg.x + dlg.width * 0.5f + 6.f, dlg.y + dlg.height - 36.f, 76.f, 24.f}, "Cancel", false, true, 14)) {
+                        ws.wireConnModalOpen = false;
+                        ws.wireConnDropOpen = -1;
+                    }
+                    gUiInputBlocked = prevConnBlk;
+
+                    if (ws.wireConnDropOpen == 0 || ws.wireConnDropOpen == 1) {
+                        const Rectangle& anchor = (ws.wireConnDropOpen == 0) ? dd0 : dd1;
+                        std::string& curAct = (ws.wireConnDropOpen == 0) ? ws.wireConnAct0 : ws.wireConnAct1;
+                        const float rowH = 22.f;
+                        const Rectangle listRect{anchor.x, anchor.y + anchor.height, anchor.width, rowH * static_cast<float>(opts.size())};
+                        DrawRectangleRec(listRect, Color{20, 22, 26, 252});
+                        DrawRectangleLinesEx(listRect, 1.f, Color{190, 195, 205, 240});
+                        bool picked = false;
+                        for (size_t oi = 0; oi < opts.size(); ++oi) {
+                            const Rectangle row{listRect.x, listRect.y + oi * rowH, listRect.width, rowH};
+                            const bool sel = (oi == 0 ? curAct.empty() : curAct == opts[oi]);
+                            const bool hov = CheckCollisionPointRec(mouse, row);
+                            if (sel || hov) DrawRectangleRec(row, sel ? Color{92, 82, 168, 245} : Color{56, 60, 74, 245});
+                            DrawText(opts[oi].c_str(), static_cast<int>(row.x + 8.f), static_cast<int>(row.y + 4.f), 12, WHITE);
+                            if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                playUiClick();
+                                curAct = (oi == 0) ? std::string{} : opts[oi];
+                                ws.wireConnDropOpen = -1;
+                                picked = true;
+                            }
+                        }
+                        if (!picked && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+                            !CheckCollisionPointRec(mouse, anchor) &&
+                            !CheckCollisionPointRec(mouse, listRect)) {
+                            ws.wireConnDropOpen = -1;
+                        }
+                    }
+                }
+            }
+            if (ws.paintExportModalOpen) {
+                DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 125});
+                const float dw = 460.f, dh = 268.f;
+                const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                drawTiledDialogBg(texDialogPat, dlg);
+                DrawRectangleRec({dlg.x, dlg.y, dlg.width, 30.f}, Color{42, 44, 48, 240});
+                const char* title = "Export Paint Template";
+                drawTextOutlined(title, static_cast<int>(dlg.x + (dlg.width - MeasureText(title, 18)) * 0.5f),
+                                 static_cast<int>(dlg.y + 6.f), 18, Color{255, 172, 48, 255});
+                drawWrappedText("By exporting a template, you can paint your own custom robot chassis in a graphics program. To apply it to your robot, click Import Custom Paint and choose your file.",
+                                {dlg.x + 18.f, dlg.y + 42.f, dlg.width - 36.f, 54.f}, 12, Color{230, 232, 238, 255});
+                DrawText("Exported file name:", static_cast<int>(dlg.x + 18.f), static_cast<int>(dlg.y + 108.f), 13, WHITE);
+                uiTextInput({dlg.x + 18.f, dlg.y + 128.f, dlg.width - 36.f, 26.f},
+                            ws.paintExportName, activeTextInputId, 75, 60, "My Robot texture", false, SKYBLUE, 13, true);
+                uiCheckbox({dlg.x + 18.f, dlg.y + 166.f, dlg.width - 36.f, 22.f},
+                           "Export the current chassis texture instead of a template",
+                           ws.paintExportCurrent, texChkOn, texChkOff, 13);
+                DrawText("Note: Saved as a 24-bit BMP in OpenRA2_CustomTextures.",
+                         static_cast<int>(dlg.x + 18.f), static_cast<int>(dlg.y + 196.f), 11, LIGHTGRAY);
+
+                auto sanitizeStem = [](const std::string& raw) -> std::string {
+                    std::string out;
+                    out.reserve(raw.size());
+                    for (char c : raw) {
+                        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+                            c == '"' || c == '<' || c == '>' || c == '|' || c == '\r' || c == '\n') {
+                            out.push_back('_');
+                        } else {
+                            out.push_back(c);
+                        }
+                    }
+                    while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
+                    while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '.')) out.pop_back();
+                    if (out.empty()) out = "custom_template";
+                    std::string low = out;
+                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (low.size() < 4 || low.substr(low.size() - 4) != ".bmp") out += ".bmp";
+                    return out;
+                };
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f - 82.f, dlg.y + dlg.height - 38.f, 76.f, 24.f}, "OK", false, true, 14)) {
+                    const fs::path outDir = exeDir / "OpenRA2_CustomTextures";
+                    const fs::path outPath = outDir / sanitizeStem(ws.paintExportName);
+                    const ra2::paint::RgbaImage* curPtr = ws.paintExportCurrent ? &ws.paintCanvas : nullptr;
+                    if (ra2::paint::exportPaintTemplate(outPath.string(), ws.paintPanels, curPtr)) {
+                        showPaintStatus("Exported: " + outPath.filename().string());
+                    } else {
+                        showPaintStatus("Failed to export paint template");
+                    }
+                    ws.paintExportModalOpen = false;
+                    if (activeTextInputId == 75) activeTextInputId = -1;
+                }
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f + 6.f, dlg.y + dlg.height - 38.f, 76.f, 24.f}, "Cancel", false, true, 14)) {
+                    ws.paintExportModalOpen = false;
+                    if (activeTextInputId == 75) activeTextInputId = -1;
+                }
+            }
+            if (ws.paintImportModalOpen) {
+                DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 125});
+                const float dw = 480.f, dh = 290.f;
+                const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                drawTiledDialogBg(texDialogPat, dlg);
+                DrawRectangleRec({dlg.x, dlg.y, dlg.width, 30.f}, Color{42, 44, 48, 240});
+                const char* title = "Import Custom Paint Job";
+                drawTextOutlined(title, static_cast<int>(dlg.x + (dlg.width - MeasureText(title, 18)) * 0.5f),
+                                 static_cast<int>(dlg.y + 6.f), 18, Color{255, 172, 48, 255});
+                DrawText("Note: Importing a custom paint graphic will replace your current chassis appearance.",
+                         static_cast<int>(dlg.x + 18.f), static_cast<int>(dlg.y + 40.f), 11, Color{225, 228, 234, 255});
+
+                const Rectangle lr{dlg.x + 18.f, dlg.y + 64.f, 304.f, 168.f};
+                DrawRectangleRec(lr, Color{64, 66, 70, 230});
+                DrawRectangleLinesEx(lr, 1.f, Color{34, 36, 40, 240});
+                const int cnt = static_cast<int>(ws.paintCustomList.size());
+                const float rowH = 20.f;
+                const float maxSc = std::max(0.f, static_cast<float>(cnt) * rowH - lr.height + 4.f);
+                if (CheckCollisionPointRec(mouse, lr) && std::fabs(wheel) > 1e-4f) {
+                    ws.paintImportScroll = std::clamp(ws.paintImportScroll - wheel * rowH * 2.5f, 0.f, maxSc);
+                }
+                ws.paintImportScroll = std::clamp(ws.paintImportScroll, 0.f, maxSc);
+                BeginScissorMode(static_cast<int>(lr.x) + 1, static_cast<int>(lr.y) + 1,
+                                 std::max(1, static_cast<int>(lr.width) - 2), std::max(1, static_cast<int>(lr.height) - 2));
+                if (cnt == 0) {
+                    DrawText("No .bmp/.tga files found in OpenRA2_CustomTextures",
+                             static_cast<int>(lr.x + 8.f), static_cast<int>(lr.y + 10.f), 11, LIGHTGRAY);
+                } else {
+                    for (int i = 0; i < cnt; ++i) {
+                        const float ry = lr.y + 2.f + i * rowH - ws.paintImportScroll;
+                        if (ry + rowH < lr.y || ry > lr.y + lr.height) continue;
+                        const Rectangle rr{lr.x + 2.f, ry, lr.width - 4.f, rowH};
+                        const bool sel = (i == ws.paintImportSel);
+                        const bool hov = CheckCollisionPointRec(mouse, lr) && CheckCollisionPointRec(mouse, rr);
+                        if (sel || hov) DrawRectangleRec(rr, sel ? Color{102, 92, 182, 240} : Color{112, 114, 120, 200});
+                        DrawText(fitText(ws.paintCustomList[i].name, static_cast<int>(rr.width - 10.f), 12).c_str(),
+                                 static_cast<int>(rr.x + 6.f), static_cast<int>(rr.y + 4.f), 12, WHITE);
+                        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                            ws.paintImportSel = i;
+                            loadPaintImportPreview(ws.paintCustomList[i].fullPath);
+                            playUiClick();
+                        }
+                    }
+                }
+                EndScissorMode();
+
+                const Rectangle pv{lr.x + lr.width + 20.f, lr.y + 16.f, 112.f, 112.f};
+                DrawRectangleRec(pv, Color{34, 36, 40, 255});
+                if (ws.paintImportPrevTex.id) {
+                    DrawTexturePro(ws.paintImportPrevTex,
+                                   {0, 0, static_cast<float>(ws.paintImportPrevTex.width), static_cast<float>(ws.paintImportPrevTex.height)},
+                                   pv, {0, 0}, 0.f, WHITE);
+                }
+                DrawRectangleLinesEx(pv, 1.f, Color{34, 36, 40, 240});
+                DrawText("Preview", static_cast<int>(pv.x + 34.f), static_cast<int>(pv.y + pv.height + 6.f), 12, WHITE);
+
+                const bool canImport = (ws.paintImportSel >= 0 && ws.paintImportSel < cnt);
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f - 82.f, dlg.y + dlg.height - 38.f, 76.f, 24.f}, "OK", false, canImport, 14)) {
+                    ra2::paint::RgbaImage imp;
+                    if (ra2::paint::importCustomPaint(ws.paintCustomList[ws.paintImportSel].fullPath, imp)) {
+                        pushPaintUndo();
+                        ws.paintCanvas = std::move(imp);
+                        commitPaintCanvasToBot();
+                        showPaintStatus("Imported: " + ws.paintCustomList[ws.paintImportSel].name);
+                    } else {
+                        showPaintStatus("Failed to import custom paint image");
+                    }
+                    ws.paintImportModalOpen = false;
+                }
+                if (uiRa2Button({dlg.x + dlg.width * 0.5f + 6.f, dlg.y + dlg.height - 38.f, 76.f, 24.f}, "Cancel", false, true, 14)) {
+                    ws.paintImportModalOpen = false;
+                }
+            }
         } else {
             lastZoneMsgT = std::max(0.f, lastZoneMsgT - dt);
             const int lim = kTimeLimits[timeLimitIdx];
@@ -9634,14 +16693,19 @@ int main(int argc, char** argv) {
                     startDrop();
                 }
                 if (uiRa2Button({box.x + 186.f, box.y + 114.f, 152.f, 38.f}, "SETUP", false, true, 16)) {
-                    announcerQueue.clear(); audio.stopAnnouncer(); matchPhase = MatchPhase::Fighting;
-                    screen = Scr::Setup; pick = PickMode::None; applyFocus(-1); autoOrbit = false; pitch = 28.f;
-                    matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
+                    beginMenuTransition([&]() {
+                        announcerQueue.clear(); audio.stopAnnouncer(); matchPhase = MatchPhase::Fighting;
+                        refreshExhibitionRosters();
+                        screen = Scr::Setup; pick = PickMode::None; applyFocus(-1); autoOrbit = false; pitch = 28.f;
+                        matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
+                    });
                 }
                 if (uiRa2Button({box.x + 354.f, box.y + 114.f, 142.f, 38.f}, "MAIN MENU", false, true, 16)) {
-                    announcerQueue.clear(); audio.stopAnnouncer(); matchPhase = MatchPhase::Fighting;
-                    screen = Scr::Main; pick = PickMode::None; applyFocus(-1); autoOrbit = false; pitch = 28.f;
-                    matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
+                    beginMenuTransition([&]() {
+                        announcerQueue.clear(); audio.stopAnnouncer(); matchPhase = MatchPhase::Fighting;
+                        screen = Scr::Main; pick = PickMode::None; applyFocus(-1); autoOrbit = false; pitch = 28.f;
+                        matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
+                    });
                 }
             }
             if (camMode == CamMode::Free && !matchPaused && !matchOver && matchPhase != MatchPhase::Intro) {
@@ -9727,18 +16791,21 @@ int main(int argc, char** argv) {
                 showPauseMenu = false;
             }
             if (uiRa2Button({bx, py + 104.f, bw, bh}, "End Match", false, true, 16)) {
-                showPauseMenu = false;
-                shutdownArenaScript();
-                motorAudio.destroyAll(audio);
-                crowdAudio.destroyAll(audio);
-                announcerQueue.clear();
-                audio.stopAnnouncer();
-                matchPhase = MatchPhase::Fighting;
-                physics.reset();
-                screen = Scr::Setup;
-                applyFocus(-1);
-                autoOrbit = false;
-                pitch = 28.f;
+                beginMenuTransition([&]() {
+                    showPauseMenu = false;
+                    shutdownArenaScript();
+                    motorAudio.destroyAll(audio);
+                    crowdAudio.destroyAll(audio);
+                    announcerQueue.clear();
+                    audio.stopAnnouncer();
+                    matchPhase = MatchPhase::Fighting;
+                    physics.reset();
+                    refreshExhibitionRosters();
+                    screen = Scr::Setup;
+                    applyFocus(-1);
+                    autoOrbit = false;
+                    pitch = 28.f;
+                });
             }
             if (uiRa2Button({bx, py + 146.f, bw, bh}, "Options", false, true, 16)) {
                 openOptions(true);
@@ -9945,6 +17012,261 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // --- Milestone 6: Team HQ Modals (New/Edit Team, Delete Team, Scrap Bot, Import Bot) ---
+        if (!showOptions && teamModal != TeamModalMode::None) {
+            DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 150});
+            const bool modalInputOk = true;
+            const bool prevBlocked = gUiInputBlocked;
+            gUiInputBlocked = false;
+            if (teamModal == TeamModalMode::NewTeam || teamModal == TeamModalMode::EditTeam) {
+                const bool isEdit = (teamModal == TeamModalMode::EditTeam);
+                const float dw = 560.f, dh = 360.f;
+                const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                drawTiledDialogBg(texMetalDots.id ? texMetalDots : texDialogPat, dlg);
+                DrawRectangle(static_cast<int>(dlg.x) + 1, static_cast<int>(dlg.y) + 1,
+                              static_cast<int>(dw) - 2, 34, Color{48, 50, 56, 235});
+                DrawLine(static_cast<int>(dlg.x) + 1, static_cast<int>(dlg.y) + 35,
+                         static_cast<int>(dlg.x + dw) - 1, static_cast<int>(dlg.y) + 35, Color{155, 160, 168, 220});
+                const char* mTitle = isEdit ? "Edit Robotics Team" : "New Robotics Team";
+                drawTextOutlined(mTitle, static_cast<int>(dlg.x + (dw - MeasureText(mTitle, 20)) * 0.5f),
+                                 static_cast<int>(dlg.y + 8.f), 20, WHITE);
+
+                drawTextOutlined("Team Name:", static_cast<int>(dlg.x + 36.f), static_cast<int>(dlg.y + 62.f), 15, WHITE);
+                uiTextInput({dlg.x + 146.f, dlg.y + 54.f, 356.f, 32.f}, modalTeamName, activeTextInputId, 1, ra2::kMaxTeamNameLen,
+                            "", false, WHITE, 16, modalInputOk);
+                {
+                    const char* nc = TextFormat("%zu/%d", modalTeamName.size(), ra2::kMaxTeamNameLen);
+                    DrawText(nc, static_cast<int>(dlg.x + 506.f), static_cast<int>(dlg.y + 64.f), 12,
+                             static_cast<int>(modalTeamName.size()) >= ra2::kMaxTeamNameLen ? GOLD : LIGHTGRAY);
+                }
+
+                drawTextOutlined("Team Motto:", static_cast<int>(dlg.x + 36.f), static_cast<int>(dlg.y + 106.f), 15, WHITE);
+                uiTextInput({dlg.x + 146.f, dlg.y + 98.f, 356.f, 58.f}, modalTeamMotto, activeTextInputId, 2, ra2::kMaxTeamMottoLen,
+                            "", true, WHITE, 15, modalInputOk);
+                {
+                    const char* mc = TextFormat("%zu/%d", modalTeamMotto.size(), ra2::kMaxTeamMottoLen);
+                    DrawText(mc, static_cast<int>(dlg.x + 506.f), static_cast<int>(dlg.y + 140.f), 12,
+                             static_cast<int>(modalTeamMotto.size()) >= ra2::kMaxTeamMottoLen ? GOLD : LIGHTGRAY);
+                }
+
+                drawTextOutlined("Logo:", static_cast<int>(dlg.x + 36.f), static_cast<int>(dlg.y + 180.f), 15, WHITE);
+                const Rectangle lRect{dlg.x + 110.f, dlg.y + 174.f, 240.f, 126.f};
+                DrawRectangleRec(lRect, Color{6, 8, 10, 252});
+                DrawRectangleLinesEx(lRect, 1.f, Color{165, 170, 178, 240});
+                const float lRowH = 22.f;
+                const float lTotalH = static_cast<float>(teamLogos.size()) * lRowH;
+                if (CheckCollisionPointRec(mouse, lRect)) {
+                    modalLogoScroll = std::clamp(modalLogoScroll - wheel * 36.f, 0.f, std::max(0.f, lTotalH - lRect.height + 4.f));
+                }
+                BeginScissorMode(static_cast<int>(lRect.x) + 1, static_cast<int>(lRect.y) + 1,
+                                 static_cast<int>(lRect.width) - 14, static_cast<int>(lRect.height) - 2);
+                for (int li = 0; li < static_cast<int>(teamLogos.size()); ++li) {
+                    const float ly = lRect.y + 2.f + li * lRowH - modalLogoScroll;
+                    if (ly + lRowH < lRect.y || ly > lRect.y + lRect.height) continue;
+                    const Rectangle lr{lRect.x + 2.f, ly, lRect.width - 16.f, lRowH - 1.f};
+                    const bool sel = (teamLogos[li].filename == modalTeamLogo);
+                    const bool hov = CheckCollisionPointRec(mouse, lr) && CheckCollisionPointRec(mouse, lRect);
+                    if (sel) DrawRectangleRec(lr, Color{48, 52, 168, 255});
+                    else if (hov) DrawRectangleRec(lr, Color{38, 42, 72, 220});
+                    DrawText(fitText(teamLogos[li].filename, static_cast<int>(lr.width) - 8, 14).c_str(),
+                             static_cast<int>(lr.x + 4.f), static_cast<int>(lr.y + 4.f), 14, WHITE);
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        modalTeamLogo = teamLogos[li].filename;
+                        playUiClick();
+                    }
+                }
+                EndScissorMode();
+                const float maxLs = std::max(0.f, lTotalH - lRect.height + 4.f);
+                if (maxLs > 0.f) {
+                    const Rectangle trk{lRect.x + lRect.width - 11.f, lRect.y + 2.f, 8.f, lRect.height - 4.f};
+                    const float th = std::max(24.f, trk.height * lRect.height / lTotalH);
+                    const float ty = trk.y + (trk.height - th) * (modalLogoScroll / maxLs);
+                    DrawRectangleRec(trk, Color{24, 26, 32, 255});
+                    DrawRectangleRec({trk.x, ty, trk.width, th}, Color{130, 138, 156, 255});
+                }
+
+                const Rectangle lpBox{lRect.x + lRect.width + 32.f, lRect.y, 126.f, 126.f};
+                DrawRectangleRec(lpBox, Color{6, 8, 10, 255});
+                const std::string prevPath = teamHqStore.resolveLogoPath(modalTeamLogo, assets);
+                if (!prevPath.empty()) {
+                    Texture2D pt = loadTex(prevPath).tex;
+                    if (pt.id) {
+                        DrawTexturePro(pt, {0, 0, static_cast<float>(pt.width), static_cast<float>(pt.height)},
+                                       lpBox, {0, 0}, 0.f, WHITE);
+                    }
+                }
+                DrawRectangleLinesEx(lpBox, 1.f, Color{185, 190, 198, 255});
+
+                if (uiRa2Button({dlg.x + dw - 210.f, dlg.y + dh - 40.f, 92.f, 26.f}, "OK", false, true, 15)) {
+                    if (isEdit) {
+                        teamHqStore.editTeam(selectedTeamIdx, modalTeamName, modalTeamMotto, modalTeamLogo);
+                        showHqToast("Team updated");
+                    } else {
+                        selectedTeamIdx = teamHqStore.createTeam(modalTeamName, modalTeamMotto, modalTeamLogo);
+                        showHqToast("Team created");
+                    }
+                    teamModal = TeamModalMode::None;
+                    activeTextInputId = -1;
+                }
+                if (uiRa2Button({dlg.x + dw - 108.f, dlg.y + dh - 40.f, 92.f, 26.f}, "Cancel", false, true, 15)) {
+                    teamModal = TeamModalMode::None;
+                    activeTextInputId = -1;
+                }
+            } else if (teamModal == TeamModalMode::DeleteTeam || teamModal == TeamModalMode::ScrapBot) {
+                const bool isDelTeam = (teamModal == TeamModalMode::DeleteTeam);
+                const float dw = 420.f, dh = 166.f;
+                const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                drawTiledDialogBg(texMetalDots.id ? texMetalDots : texDialogPat, dlg);
+                const char* mTitle = isDelTeam ? "Delete Robotics Team?" : "Scrap Robot?";
+                drawTextOutlined(mTitle, static_cast<int>(dlg.x + (dw - MeasureText(mTitle, 20)) * 0.5f),
+                                 static_cast<int>(dlg.y + 18.f), 20, GOLD);
+                const std::string body = isDelTeam
+                    ? (selectedTeamIdx >= 0 && selectedTeamIdx < static_cast<int>(teamHqStore.teams().size())
+                           ? ("Delete team \"" + teamHqStore.teams()[selectedTeamIdx].name + "\" and all of its bots?")
+                           : "Delete selected team?")
+                    : ("Remove \"" + (hqSlotViews[hqSelectedSlot].name.empty() ? std::string("this robot") : hqSlotViews[hqSelectedSlot].name) +
+                       "\" from slot " + std::to_string(hqSelectedSlot + 1) + "?");
+                drawWrappedText(body, {dlg.x + 26.f, dlg.y + 56.f, dw - 52.f, 52.f}, 15, WHITE);
+                if (uiRa2Button({dlg.x + dw - 210.f, dlg.y + dh - 42.f, 92.f, 28.f}, isDelTeam ? "Delete" : "Scrap", false, true, 15)) {
+                    if (isDelTeam) {
+                        teamHqStore.deleteTeam(selectedTeamIdx);
+                        if (selectedTeamIdx >= static_cast<int>(teamHqStore.teams().size()))
+                            selectedTeamIdx = std::max(0, static_cast<int>(teamHqStore.teams().size()) - 1);
+                        showHqToast("Team deleted");
+                    } else {
+                        teamHqStore.scrapBotSlot(selectedTeamIdx, hqSelectedSlot);
+                        refreshHqSlotViews();
+                        showHqToast("Robot scrapped");
+                    }
+                    teamModal = TeamModalMode::None;
+                }
+                if (uiRa2Button({dlg.x + dw - 108.f, dlg.y + dh - 42.f, 92.f, 28.f}, "Cancel", false, true, 15)) {
+                    teamModal = TeamModalMode::None;
+                }
+            } else if (teamModal == TeamModalMode::ImportBot) {
+                const float dw = 588.f, dh = 408.f;
+                const Rectangle dlg{(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh};
+                drawTiledDialogBg(texMetalDots.id ? texMetalDots : texDialogPat, dlg);
+                const char* mTitle = "Import Robot (.bot)";
+                drawTextOutlined(mTitle, static_cast<int>(dlg.x + (dw - MeasureText(mTitle, 20)) * 0.5f),
+                                 static_cast<int>(dlg.y + 12.f), 20, WHITE);
+                const Rectangle lRect{dlg.x + 20.f, dlg.y + 46.f, 344.f, dh - 102.f};
+                DrawRectangleRec(lRect, Color{6, 8, 12, 252});
+                DrawRectangleLinesEx(lRect, 1.f, Color{155, 160, 168, 240});
+                const float rH = 26.f;
+                const float totH = static_cast<float>(importCandidates.size()) * rH;
+                if (CheckCollisionPointRec(mouse, lRect)) {
+                    importListScroll = std::clamp(importListScroll - wheel * 48.f, 0.f, std::max(0.f, totH - lRect.height + 6.f));
+                }
+                bool doImportNow = false;
+                BeginScissorMode(static_cast<int>(lRect.x) + 1, static_cast<int>(lRect.y) + 1,
+                                 static_cast<int>(lRect.width) - 14, static_cast<int>(lRect.height) - 2);
+                if (importCandidates.empty()) {
+                    DrawText("No .bot files in Robot Designs.", static_cast<int>(lRect.x + 12.f), static_cast<int>(lRect.y + 12.f), 14, LIGHTGRAY);
+                }
+                for (int ii = 0; ii < static_cast<int>(importCandidates.size()); ++ii) {
+                    const float iy = lRect.y + 3.f + ii * rH - importListScroll;
+                    if (iy + rH < lRect.y || iy > lRect.y + lRect.height) continue;
+                    const Rectangle ir{lRect.x + 2.f, iy, lRect.width - 16.f, rH - 2.f};
+                    const bool sel = (ii == importSelIdx);
+                    const bool hov = CheckCollisionPointRec(mouse, ir) && CheckCollisionPointRec(mouse, lRect);
+                    if (sel) DrawRectangleRec(ir, Color{48, 52, 168, 255});
+                    else if (hov) DrawRectangleRec(ir, Color{38, 42, 72, 220});
+                    const auto& cand = importCandidates[ii];
+                    const bool isExp = (cand.source == "Exported");
+                    const int srcW = isExp ? (MeasureText(cand.source.c_str(), 11) + 10) : 0;
+                    DrawText(fitText(cand.label, static_cast<int>(ir.width) - srcW - 12, 14).c_str(),
+                             static_cast<int>(ir.x + 6.f), static_cast<int>(ir.y + 5.f), 14, WHITE);
+                    if (isExp) {
+                        DrawText(cand.source.c_str(), static_cast<int>(ir.x + ir.width - srcW), static_cast<int>(ir.y + 6.f), 11, SKYBLUE);
+                    }
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        const double now = GetTime();
+                        playUiClick();
+                        if (lastImportClickIdx == ii && (now - lastImportClickT) < 0.35) {
+                            importSelIdx = ii;
+                            doImportNow = true;
+                            lastImportClickIdx = -1;
+                        } else {
+                            importSelIdx = ii;
+                            refreshImportPreview();
+                            lastImportClickIdx = ii;
+                            lastImportClickT = now;
+                        }
+                    }
+                }
+                EndScissorMode();
+                const float maxIs = std::max(0.f, totH - lRect.height + 6.f);
+                if (maxIs > 0.f) {
+                    const Rectangle trk{lRect.x + lRect.width - 11.f, lRect.y + 2.f, 8.f, lRect.height - 4.f};
+                    const float th = std::max(26.f, trk.height * lRect.height / totH);
+                    const float ty = trk.y + (trk.height - th) * (importListScroll / maxIs);
+                    DrawRectangleRec(trk, Color{24, 26, 32, 255});
+                    DrawRectangleRec({trk.x, ty, trk.width, th}, Color{130, 138, 156, 255});
+                }
+
+                const float pvX = lRect.x + lRect.width + 20.f;
+                const float pvSz = 184.f;
+                const Rectangle pvBox{pvX, lRect.y, pvSz, pvSz};
+                DrawRectangleRec(pvBox, Color{36, 38, 42, 255});
+                if (importPreviewTex.id) {
+                    DrawTexturePro(importPreviewTex,
+                                   {0, 0, static_cast<float>(importPreviewTex.width), static_cast<float>(importPreviewTex.height)},
+                                   pvBox, {0, 0}, 0.f, WHITE);
+                } else {
+                    const char* np = "No Robot Preview";
+                    DrawText(np, static_cast<int>(pvBox.x + (pvBox.width - MeasureText(np, 14)) * 0.5f),
+                             static_cast<int>(pvBox.y + pvBox.height * 0.46f), 14, Color{170, 174, 182, 225});
+                }
+                DrawRectangleLinesEx(pvBox, 1.f, Color{155, 160, 168, 240});
+                if (importSelIdx >= 0 && importSelIdx < static_cast<int>(importCandidates.size())) {
+                    const auto& selC = importCandidates[importSelIdx];
+                    drawWrappedText(importPreviewName.empty() ? selC.label : importPreviewName,
+                                    {pvX, pvBox.y + pvSz + 10.f, pvSz, 44.f}, 15, WHITE);
+                    if (importPreviewCls >= 0) {
+                        DrawText(stockWeightName(importPreviewCls), static_cast<int>(pvX), static_cast<int>(pvBox.y + pvSz + 54.f), 13, Color{225, 92, 92, 255});
+                    }
+                    DrawText(fitText(fs::path(selC.path).filename().string(), static_cast<int>(pvSz), 12).c_str(),
+                             static_cast<int>(pvX), static_cast<int>(pvBox.y + pvSz + 74.f), 12, LIGHTGRAY);
+                }
+
+                const bool canImport = (importSelIdx >= 0 && importSelIdx < static_cast<int>(importCandidates.size()));
+                if (doImportNow || uiRa2Button({dlg.x + dw - 210.f, dlg.y + dh - 42.f, 92.f, 28.f}, "Import", false, canImport, 15)) {
+                    if (canImport && teamHqStore.importBotToSlot(selectedTeamIdx, hqSelectedSlot, importCandidates[importSelIdx].path)) {
+                        refreshHqSlotViews();
+                        showHqToast("Imported: " + importCandidates[importSelIdx].label);
+                    } else if (canImport) {
+                        showHqToast("Import failed");
+                    }
+                    clearImportPreview();
+                    teamModal = TeamModalMode::None;
+                }
+                if (uiRa2Button({dlg.x + dw - 108.f, dlg.y + dh - 42.f, 92.f, 28.f}, "Cancel", false, true, 15)) {
+                    clearImportPreview();
+                    teamModal = TeamModalMode::None;
+                }
+            }
+            gUiInputBlocked = prevBlocked;
+        }
+        if (hqToastT > 0.f && !hqToastText.empty()) {
+            const float a01 = std::min(1.f, hqToastT * 2.f);
+            const unsigned char a = static_cast<unsigned char>(a01 * 240.f);
+            const int tw = MeasureText(hqToastText.c_str(), 15);
+            const Rectangle tb{(sw - tw - 28.f) * 0.5f, sh - 82.f, static_cast<float>(tw + 28), 28.f};
+            DrawRectangleRec(tb, Color{18, 22, 30, a});
+            DrawRectangleLinesEx(tb, 1.f, Color{140, 190, 255, a});
+            DrawText(hqToastText.c_str(), static_cast<int>(tb.x + 14.f), static_cast<int>(tb.y + 6.f), 15, Color{255, 255, 255, a});
+        }
+        if (ws.cheatFlashT > 0.f) {
+            ws.cheatFlashT = std::max(0.f, ws.cheatFlashT - dt);
+            const float fa = std::clamp(ws.cheatFlashT / 0.65f, 0.f, 1.f);
+            DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh),
+                          Color{255, 255, 255, static_cast<unsigned char>(fa * fa * 255.f)});
+        }
+        if (menuFadeAlpha > 0.001f) {
+            const unsigned char fa = static_cast<unsigned char>(std::clamp(menuFadeAlpha, 0.f, 1.f) * 255.f);
+            DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, fa});
+        }
         EndDrawing();
 
         if (benchSecs > 0.f && screen == Scr::Match) {
@@ -9982,6 +17304,19 @@ int main(int argc, char** argv) {
         }
     }
     syncFreeCursor(false);
+    saveWorkshopOverviewIfDirty();
+    clearWorkshopGpu();
+    if (ws.viewportRt.id) { UnloadRenderTexture(ws.viewportRt); ws.viewportRt = {}; }
+    if (ws.testRt.id) { UnloadRenderTexture(ws.testRt); ws.testRt = {}; ws.testRtW = ws.testRtH = 0; }
+    stopWorkshopWiringAudio();
+    if (ws.sdPreviewRt.id) { UnloadRenderTexture(ws.sdPreviewRt); ws.sdPreviewRt = {}; }
+    if (ws.compPreviewRt.id) { UnloadRenderTexture(ws.compPreviewRt); ws.compPreviewRt = {}; }
+    for (auto& [k, t] : compPreviewIconCache) {
+        if (t.id) UnloadTexture(t);
+    }
+    compPreviewIconCache.clear();
+    unloadHqSlotThumbs();
+    clearImportPreview();
     gUiAudio = nullptr;
     audio.shutdown();
     CloseWindow();

@@ -14,7 +14,12 @@ add_library(ra2core STATIC
     src/formats/cfz.cpp
     src/formats/cfz_sinfl.c
     src/game/ai_data.cpp
+    src/game/chassis_builder.cpp
     src/game/combat.cpp
+    src/game/component_placer.cpp
+    src/game/paint_shop.cpp
+    src/game/team_hq.cpp
+    src/game/wiring_editor.cpp
     src/scene/bot_assembly.cpp)
 
 add_library(ra2py STATIC
@@ -73,9 +78,20 @@ if(MSVC)
     target_compile_options(ra2sim PRIVATE /utf-8 /Zi)
 endif()
 
-add_executable(ra2_jolt_smoke simtest/jolt_smoke.cpp src/game/arena_script.cpp)
-target_include_directories(ra2_jolt_smoke PRIVATE src)
+add_executable(ra2_jolt_smoke
+    simtest/jolt_smoke.cpp
+    simtest/tests/test_physics.cpp
+    simtest/tests/test_combat.cpp
+    simtest/tests/test_ai_nav.cpp
+    simtest/tests/test_audio_cfg.cpp
+    simtest/tests/test_arenas.cpp
+    simtest/tests/test_workshop.cpp
+    src/game/arena_script.cpp)
+target_include_directories(ra2_jolt_smoke PRIVATE src simtest)
 target_link_libraries(ra2_jolt_smoke PRIVATE ra2core ra2sim ra2py)
+if(MSVC)
+    target_compile_options(ra2_jolt_smoke PRIVATE /utf-8 /Zi)
+endif()
 
 add_executable(ra2_viewer apps/viewer/main.cpp)
 target_link_libraries(ra2_viewer PRIVATE ra2core raylib)

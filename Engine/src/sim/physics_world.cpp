@@ -10,6 +10,7 @@
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
@@ -177,6 +178,7 @@ struct PhysicsWorld::Impl {
         float inertiaInvScale = 1.f; // joltMass / ra2Mass to recover un-inflated I^-1
         std::vector<int> subShapeComp;
         ArenaSubMaterial arenaSubMat{};
+        bool isCannonBall = false;
     };
     std::vector<BodyImpactMeta> bodyMeta;
     struct DebrisGrace {
@@ -209,7 +211,7 @@ struct PhysicsWorld::Impl {
             const BodyImpactMeta& m1 = owner->bodyMeta[idx1];
             const BodyImpactMeta& m2 = owner->bodyMeta[idx2];
             if (m1.isStatic && m2.isStatic) return;
-            if (m1.botSlot >= 0 && m1.botSlot == m2.botSlot) return;
+            if (!(m1.isCannonBall || m2.isCannonBall) && m1.botSlot >= 0 && m1.botSlot == m2.botSlot) return;
 
             const uint nPts = static_cast<uint>(manifold.mRelativeContactPointsOn1.size());
             RVec3 contactPt = manifold.mBaseOffset;
@@ -270,6 +272,8 @@ struct PhysicsWorld::Impl {
                 ev.arenaDamageScaleB = m2.arenaSubMat.damageScale;
                 ev.arenaSoundTagB = m2.arenaSubMat.soundTag;
             }
+            ev.isCannonBallA = m1.isCannonBall;
+            ev.isCannonBallB = m2.isCannonBall;
             ev.point = V3{static_cast<float>(contactPt.GetX()), static_cast<float>(contactPt.GetY()), static_cast<float>(contactPt.GetZ())};
             ev.normal = fromJ(normal);
             ev.closingSpeed = closingSpeed;
@@ -387,6 +391,7 @@ struct PhysicsWorld::Impl {
     struct BotPowerPool {
         float elecCharge = 0.f, elecMaxCharge = 0.f, elecMaxOut = 0.f, elecDemand = 0.f, elecScale = 1.f;
         float airCharge = 0.f, airMaxCharge = 0.f, airMaxOut = 0.f, airDemand = 0.f, airScale = 1.f;
+        float extraElecDemand = 0.f, extraAirDemand = 0.f;
         float elecSupplyHpScale = 1.f, airSupplyHpScale = 1.f;
         bool hasBattery = false, hasAirTank = false;
         bool configured = false;
@@ -490,9 +495,36 @@ struct PhysicsWorld::Impl {
     void applyArenaPrismaticMotor(ArenaPrismatic& ap);
     ArenaHinge* findArenaHinge(ConstraintId c);
     ArenaPrismatic* findArenaPrismatic(ConstraintId c);
+    struct HovercraftActuator {
+        BodyId hostBody = kInvalidBody;
+        Vec3 localPos = Vec3::sZero();
+        Vec3 localFwd = Vec3(0.f, 0.f, 1.f);
+        Vec3 localUp = Vec3::sAxisY();
+        float power = 14.f;
+        int botSlot = -1;
+        float airRate = 20.f;
+        float fwd = 0.f;
+        float turn = 0.f;
+        float hpScale = 1.f;
+        bool disabled = false;
+    };
+    std::vector<HovercraftActuator> hovercrafts;
+    struct MagnetActuator {
+        BodyId hostBody = kInvalidBody;
+        Vec3 localPos = Vec3::sZero();
+        Vec3 localAxis = Vec3(0.f, 0.f, 1.f);
+        int botSlot = -1;
+        float elecRate = 600.f;
+        float strength = 0.f;
+        float hpScale = 1.f;
+        bool disabled = false;
+    };
+    std::vector<MagnetActuator> magnets;
     void parallelFor(int count, int minChunk, const std::function<void(int, int)>& fn);
     void stepPowerPools();
     void applyMagicDrive();
+    void stepHovercrafts();
+    void stepMagnets();
     void stepBurstMotors();
     void stepBurstPistons();
     void stepAngularDashpots();
@@ -827,6 +859,8 @@ int PhysicsWorld::advance(float dt) {
         m->stepDebrisGrace();
         m->stepPowerPools();
         m->applyMagicDrive();
+        m->stepHovercrafts();
+        m->stepMagnets();
         m->stepBurstMotors();
         m->stepBurstPistons();
         m->stepAngularDashpots();
@@ -1084,6 +1118,12 @@ void PhysicsWorld::removeBody(BodyId id) {
     }
     for (auto& bp : m->pistons) {
         if (bp.bodyA == id || bp.bodyB == id) bp.disabled = true;
+    }
+    for (auto& hc : m->hovercrafts) {
+        if (hc.hostBody == id) hc.disabled = true;
+    }
+    for (auto& mg : m->magnets) {
+        if (mg.hostBody == id) mg.disabled = true;
     }
     for (auto& z : m->zones) {
         if (z.hostBody == id) {
@@ -2128,8 +2168,8 @@ void stepBurstActuator(BodyInterface& bi, PhysicsWorld::BurstState& state, float
 void PhysicsWorld::Impl::stepPowerPools() {
     if (botPowers.empty()) return;
     for (BotPowerPool& p : botPowers) {
-        p.elecDemand = 0.f;
-        p.airDemand = 0.f;
+        p.elecDemand = p.extraElecDemand;
+        p.airDemand = p.extraAirDemand;
     }
     auto addElec = [&](int slot, float d) {
         if (slot >= 0 && slot < static_cast<int>(botPowers.size()) && botPowers[slot].configured)
@@ -2143,6 +2183,17 @@ void PhysicsWorld::Impl::stepPowerPools() {
         return b.powerRate > 0.f &&
                (b.drainTimer > 0.f || (b.state == BurstState::Idle && b.fireRequested && b.cooldownTimer <= 0.f));
     };
+    for (const HovercraftActuator& h : hovercrafts) {
+        if (!h.disabled && h.botSlot >= 0 && h.airRate > 0.f && botCanFireAir(h.botSlot)) {
+            const float th = 0.25f + 0.75f * std::clamp(std::max(std::fabs(h.fwd), std::fabs(h.turn)), 0.f, 1.f);
+            addAir(h.botSlot, h.airRate * th);
+        }
+    }
+    for (const MagnetActuator& mg : magnets) {
+        if (!mg.disabled && mg.botSlot >= 0 && mg.elecRate > 0.f && std::fabs(mg.strength) > 0.01f) {
+            addElec(mg.botSlot, mg.elecRate * std::clamp(std::fabs(mg.strength), 0.f, 1.f));
+        }
+    }
     for (const MagicWheel& w : wheels) {
         if (!w.disabled && w.botSlot >= 0 && w.elecRate > 0.f && (std::fabs(w.drive) > 1e-3f || std::fabs(w.spin) > 1e-3f)) {
             const float th = (std::fabs(w.spin) > 1e-3f) ? std::clamp(std::fabs(w.spin), 0.f, 1.f) : 1.f;
@@ -3011,6 +3062,322 @@ void PhysicsWorld::applyBodyWorldForce(BodyId id, V3 worldForce) {
     if (!bi.IsAdded(bid)) return;
     bi.ActivateBody(bid);
     bi.AddImpulse(bid, toJ(worldForce) * (1.f / 60.f));
+}
+
+void PhysicsWorld::applyBodyWorldImpulse(BodyId id, V3 worldImpulse) {
+    if (id == kInvalidBody) return;
+    const BodyID bid(id);
+    BodyInterface& bi = m->system.GetBodyInterface();
+    if (!bi.IsAdded(bid)) return;
+    bi.ActivateBody(bid);
+    bi.AddImpulse(bid, toJ(worldImpulse));
+}
+
+void PhysicsWorld::setBotExtraPowerDemand(int botSlot, float elecDemand, float airDemand) {
+    if (botSlot < 0) return;
+    if (static_cast<size_t>(botSlot) >= m->botPowers.size()) m->botPowers.resize(static_cast<size_t>(botSlot) + 1);
+    m->botPowers[botSlot].extraElecDemand = std::max(0.f, elecDemand);
+    m->botPowers[botSlot].extraAirDemand = std::max(0.f, airDemand);
+}
+
+BodyId PhysicsWorld::addProjectileSphere(float radius, V3 position, float massKg, V3 linearVel,
+                                         int ownerBotSlot, int ownerCompIndex, float ignoreOwnerSecs) {
+    BodyInterface& bi = m->system.GetBodyInterface();
+    RefConst<Shape> shape = new SphereShape(std::max(0.05f, radius));
+    BodyCreationSettings s(shape, RVec3(position.x, position.y, position.z), Quat::sIdentity(),
+                           EMotionType::Dynamic, Layers::kMoving);
+    s.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+    s.mMassPropertiesOverride.mMass = std::max(0.5f, massKg);
+    s.mFriction = 0.30f;
+    s.mRestitution = 0.35f;
+    s.mLinearDamping = 0.02f;
+    s.mAngularDamping = 0.05f;
+    s.mAllowSleeping = true;
+    s.mMotionQuality = EMotionQuality::LinearCast;
+    if (ownerBotSlot >= 0 && ignoreOwnerSecs > 0.f) {
+        constexpr int kMaxSub = 32;
+        auto& filter = m->groupFilters[ownerBotSlot];
+        if (!filter) {
+            filter = new GroupFilterTable(kMaxSub);
+            for (int i = 0; i < kMaxSub; ++i)
+                for (int j = i + 1; j < kMaxSub; ++j) filter->DisableCollision(i, j);
+        }
+        s.mCollisionGroup = CollisionGroup(filter, static_cast<CollisionGroup::GroupID>(ownerBotSlot),
+                                           static_cast<CollisionGroup::SubGroupID>(kMaxSub - 1));
+    }
+    Body* b = bi.CreateBody(s);
+    if (!b) {
+        logBodyAllocFailure("addProjectileSphere", m->bodies);
+        return kInvalidBody;
+    }
+    const BodyId id = b->GetID().GetIndexAndSequenceNumber();
+    bi.AddBody(b->GetID(), EActivation::Activate);
+    bi.SetLinearVelocity(b->GetID(), toJ(linearVel));
+    if (b->GetID().GetIndex() < m->bodyMeta.size()) {
+        Impl::BodyImpactMeta meta;
+        meta.botSlot = ownerBotSlot;
+        meta.isStatic = false;
+        meta.ra2Mass = std::max(0.5f, massKg);
+        meta.inertiaInvScale = 1.f;
+        meta.subShapeComp = {ownerCompIndex};
+        meta.isCannonBall = true;
+        m->bodyMeta[b->GetID().GetIndex()] = std::move(meta);
+    }
+    if (ownerBotSlot >= 0 && ignoreOwnerSecs > 0.f) {
+        m->debrisGrace.push_back({id, ignoreOwnerSecs});
+    }
+    ++m->bodies;
+    return id;
+}
+
+void PhysicsWorld::resetProjectileSphere(BodyId id, V3 position, V3 linearVel,
+                                         int ownerBotSlot, float ignoreOwnerSecs) {
+    if (id == kInvalidBody) return;
+    const BodyID bid(id);
+    BodyInterface& bi = m->system.GetBodyInterface();
+    if (!bi.IsAdded(bid)) return;
+    bi.SetPositionAndRotation(bid, RVec3(position.x, position.y, position.z), Quat::sIdentity(), EActivation::Activate);
+    bi.SetLinearAndAngularVelocity(bid, toJ(linearVel), Vec3::sZero());
+    if (ownerBotSlot >= 0 && ignoreOwnerSecs > 0.f) {
+        constexpr int kMaxSub = 32;
+        auto& filter = m->groupFilters[ownerBotSlot];
+        if (!filter) {
+            filter = new GroupFilterTable(kMaxSub);
+            for (int i = 0; i < kMaxSub; ++i)
+                for (int j = i + 1; j < kMaxSub; ++j) filter->DisableCollision(i, j);
+        }
+        {
+            BodyLockWrite lock(m->system.GetBodyLockInterface(), bid);
+            if (lock.Succeeded()) {
+                lock.GetBody().SetCollisionGroup(
+                    CollisionGroup(filter, static_cast<CollisionGroup::GroupID>(ownerBotSlot),
+                                   static_cast<CollisionGroup::SubGroupID>(kMaxSub - 1)));
+            }
+        }
+        bool updated = false;
+        for (auto& g : m->debrisGrace) {
+            if (g.body == id) { g.timer = ignoreOwnerSecs; updated = true; break; }
+        }
+        if (!updated) m->debrisGrace.push_back({id, ignoreOwnerSecs});
+    }
+}
+
+PhysicsWorld::HovercraftId PhysicsWorld::addHovercraft(BodyId hostBody, V3 localPos, V3 localFwd, V3 localUp,
+                                                       float power, int botSlot, float airRate) {
+    if (hostBody == kInvalidBody) return -1;
+    Impl::HovercraftActuator h;
+    h.hostBody = hostBody;
+    h.localPos = toJ(localPos);
+    h.localFwd = toJ(localFwd).NormalizedOr(Vec3(0.f, 0.f, 1.f));
+    h.localUp = toJ(localUp).NormalizedOr(Vec3::sAxisY());
+    h.power = power > 0.f ? power : 14.f;
+    h.botSlot = botSlot;
+    h.airRate = std::max(0.f, airRate);
+    m->hovercrafts.push_back(h);
+    return static_cast<HovercraftId>(m->hovercrafts.size()) - 1;
+}
+
+void PhysicsWorld::setHovercraftInput(HovercraftId id, float fwdBack, float leftRight) {
+    if (id < 0 || id >= static_cast<HovercraftId>(m->hovercrafts.size())) return;
+    auto& h = m->hovercrafts[id];
+    h.fwd = std::clamp(fwdBack, -1.f, 1.f);
+    h.turn = std::clamp(leftRight, -1.f, 1.f);
+}
+
+void PhysicsWorld::setHovercraftHpScale(HovercraftId id, float hpScale) {
+    if (id < 0 || id >= static_cast<HovercraftId>(m->hovercrafts.size())) return;
+    m->hovercrafts[id].hpScale = std::clamp(hpScale, 0.f, 1.f);
+}
+
+void PhysicsWorld::disableHovercraft(HovercraftId id) {
+    if (id < 0 || id >= static_cast<HovercraftId>(m->hovercrafts.size())) return;
+    m->hovercrafts[id].disabled = true;
+}
+
+PhysicsWorld::MagnetId PhysicsWorld::addMagnet(BodyId hostBody, V3 localPos, V3 localAxis, int botSlot, float elecRate) {
+    if (hostBody == kInvalidBody) return -1;
+    Impl::MagnetActuator mg;
+    mg.hostBody = hostBody;
+    mg.localPos = toJ(localPos);
+    mg.localAxis = toJ(localAxis).NormalizedOr(Vec3(0.f, 0.f, 1.f));
+    mg.botSlot = botSlot;
+    mg.elecRate = std::max(0.f, elecRate);
+    m->magnets.push_back(mg);
+    return static_cast<MagnetId>(m->magnets.size()) - 1;
+}
+
+void PhysicsWorld::setMagnetInput(MagnetId id, float strength) {
+    if (id < 0 || id >= static_cast<MagnetId>(m->magnets.size())) return;
+    m->magnets[id].strength = std::clamp(strength, -1.f, 1.f);
+}
+
+void PhysicsWorld::setMagnetHpScale(MagnetId id, float hpScale) {
+    if (id < 0 || id >= static_cast<MagnetId>(m->magnets.size())) return;
+    m->magnets[id].hpScale = std::clamp(hpScale, 0.f, 1.f);
+}
+
+void PhysicsWorld::disableMagnet(MagnetId id) {
+    if (id < 0 || id >= static_cast<MagnetId>(m->magnets.size())) return;
+    m->magnets[id].disabled = true;
+}
+
+void PhysicsWorld::Impl::stepHovercrafts() {
+    if (hovercrafts.empty()) return;
+    BodyInterface& bi = system.GetBodyInterface();
+    const NarrowPhaseQuery& npq = system.GetNarrowPhaseQuery();
+
+    struct SkipOwnBotFilter final : public BodyFilter {
+        const std::vector<BodyImpactMeta>* meta = nullptr;
+        int skipSlot = -1;
+        bool ShouldCollideLocked(const Body& b) const override {
+            if (!meta) return true;
+            const uint32_t idx = b.GetID().GetIndex();
+            if (idx < meta->size() && skipSlot >= 0 && (*meta)[idx].botSlot == skipSlot) return false;
+            return b.GetObjectLayer() != Layers::kNoCollide;
+        }
+    };
+
+    for (const HovercraftActuator& h : hovercrafts) {
+        if (h.disabled || h.hostBody == kInvalidBody) continue;
+        const float eff = botAirScale(h.botSlot) * h.hpScale;
+        if (eff <= 0.01f) continue;
+        const BodyID bid(h.hostBody);
+        if (!bi.IsAdded(bid)) continue;
+
+        RVec3 orgPos = RVec3::sZero();
+        Quat rot = Quat::sIdentity();
+        Vec3 comPos = Vec3::sZero();
+        Vec3 vCom = Vec3::sZero();
+        Vec3 omega = Vec3::sZero();
+        float mBody = 60.f;
+        {
+            BodyLockRead lock(system.GetBodyLockInterface(), bid);
+            if (!lock.Succeeded()) continue;
+            const Body& b = lock.GetBody();
+            if (!b.IsDynamic()) continue;
+            orgPos = b.GetPosition();
+            rot = b.GetRotation();
+            comPos = Vec3(b.GetCenterOfMassPosition());
+            vCom = b.GetLinearVelocity();
+            omega = b.GetAngularVelocity();
+            if (b.GetMotionProperties() && b.GetMotionProperties()->GetInverseMass() > 1e-6f) {
+                mBody = 1.f / b.GetMotionProperties()->GetInverseMass();
+            }
+        }
+        const Vec3 worldPos = Vec3(orgPos) + rot * h.localPos;
+        const Vec3 worldFwd = (rot * h.localFwd).NormalizedOr(Vec3(0.f, 0.f, 1.f));
+        const Vec3 worldUp = (rot * h.localUp).NormalizedOr(Vec3::sAxisY());
+
+        constexpr float kRayPad = 0.15f;
+        constexpr float kRayLen = 1.35f;
+        const RRayCast ray(RVec3(worldPos.GetX(), worldPos.GetY() + kRayPad, worldPos.GetZ()),
+                           Vec3(0.f, -kRayLen, 0.f));
+        RayCastResult hit;
+        SkipOwnBotFilter bf;
+        bf.meta = &bodyMeta;
+        bf.skipSlot = h.botSlot;
+        const bool grounded = npq.CastRay(ray, hit, SpecifiedBroadPhaseLayerFilter(BroadLayers::kStatic),
+                                          ObjectLayerFilter(), bf) ||
+                              npq.CastRay(ray, hit, BroadPhaseLayerFilter(), ObjectLayerFilter(), bf);
+        if (!grounded) continue;
+        const float dist = hit.mFraction * kRayLen - kRayPad;
+        if (dist > 1.25f) continue;
+
+        bi.ActivateBody(bid);
+        const Vec3 r = worldPos - comPos;
+        const float vy = vCom.GetY() + omega.Cross(r).GetY();
+        constexpr float kTargetHeight = 0.52f;
+        const float lift = std::clamp(
+            mBody * (9.81f * (1.0f + 2.6f * (kTargetHeight - dist)) - 4.2f * vy) * eff,
+            0.f, mBody * 9.81f * 2.6f);
+        const RVec3 applyPt(comPos.GetX() + r.GetX() * 0.30f,
+                            comPos.GetY() + r.GetY() * 0.30f,
+                            comPos.GetZ() + r.GetZ() * 0.30f);
+        bi.AddImpulse(bid, Vec3(0.f, lift * kStep, 0.f), applyPt);
+
+        // RA2::SelfOrientator uprighting torque + pitch/roll damping.
+        const Vec3 tiltAxis = worldUp.Cross(Vec3::sAxisY());
+        const Vec3 angImp = (tiltAxis * (mBody * 14.0f) - Vec3(omega.GetX(), 0.f, omega.GetZ()) * (mBody * 3.5f)) * (eff * kStep);
+        bi.AddAngularImpulse(bid, angImp);
+
+        // Horizontal thrust + yaw steering + smooth hover drag.
+        const Vec3 fwdXZ = Vec3(worldFwd.GetX(), 0.f, worldFwd.GetZ()).NormalizedOr(Vec3(0.f, 0.f, 1.f));
+        const float vFwd = vCom.Dot(fwdXZ);
+        const float spdFade = (h.fwd * vFwd > 0.f) ? std::clamp(1.f - std::fabs(vFwd) / std::max(1.f, maxSpeed), 0.f, 1.f) : 1.f;
+        const Vec3 thrustImp = fwdXZ * (h.fwd * h.power * mBody * 0.65f * eff * spdFade * kStep);
+        const Vec3 dragImp = -Vec3(vCom.GetX(), 0.f, vCom.GetZ()) * (mBody * 0.9f * kStep);
+        bi.AddImpulse(bid, thrustImp + dragImp);
+
+        const float yawImp = (-h.turn * h.power * mBody * 0.48f * eff - omega.GetY() * (mBody * 1.6f)) * kStep;
+        bi.AddAngularImpulse(bid, Vec3(0.f, yawImp, 0.f));
+    }
+}
+
+void PhysicsWorld::Impl::stepMagnets() {
+    if (magnets.empty()) return;
+    bool anyActive = false;
+    for (const MagnetActuator& mg : magnets) {
+        if (!mg.disabled && std::fabs(mg.strength) > 0.01f && botElecScale(mg.botSlot) * mg.hpScale > 0.01f) {
+            anyActive = true;
+            break;
+        }
+    }
+    if (!anyActive) return;
+
+    BodyIDVector allIds;
+    system.GetBodies(allIds);
+    BodyInterface& bi = system.GetBodyInterface();
+    for (const MagnetActuator& mg : magnets) {
+        if (mg.disabled || mg.hostBody == kInvalidBody) continue;
+        if (std::fabs(mg.strength) <= 0.01f) continue;
+        const float eff = botElecScale(mg.botSlot) * mg.hpScale;
+        if (eff <= 0.01f) continue;
+        const BodyID hbid(mg.hostBody);
+        if (!bi.IsAdded(hbid)) continue;
+
+        Vec3 mPos = Vec3::sZero();
+        Vec3 mAxis = Vec3(0.f, 0.f, 1.f);
+        {
+            BodyLockRead lock(system.GetBodyLockInterface(), hbid);
+            if (!lock.Succeeded()) continue;
+            const Body& hb = lock.GetBody();
+            mPos = Vec3(hb.GetPosition()) + hb.GetRotation() * mg.localPos;
+            mAxis = (hb.GetRotation() * mg.localAxis).NormalizedOr(Vec3(0.f, 0.f, 1.f));
+        }
+
+        for (const BodyID& tid : allIds) {
+            if (tid == hbid) continue;
+            const uint32_t tidx = tid.GetIndex();
+            if (tidx >= bodyMeta.size()) continue;
+            const BodyImpactMeta& tm = bodyMeta[tidx];
+            if (tm.isStatic || (mg.botSlot >= 0 && tm.botSlot == mg.botSlot)) continue;
+            Vec3 tPos = Vec3::sZero();
+            bool validDyn = false;
+            {
+                BodyLockRead lock(system.GetBodyLockInterface(), tid);
+                if (lock.Succeeded()) {
+                    const Body& tb = lock.GetBody();
+                    if (tb.IsDynamic() && tb.GetObjectLayer() != Layers::kNoCollide) {
+                        tPos = Vec3(tb.GetCenterOfMassPosition());
+                        validDyn = true;
+                    }
+                }
+            }
+            if (!validDyn) continue;
+            const Vec3 d = tPos - mPos;
+            const float r = d.Length();
+            if (r <= 0.28f || r >= 8.0f) continue;
+            const Vec3 dir = d / r;
+            if (dir.Dot(mAxis) <= 0.72f) continue;
+            const float forceMag = std::clamp(3800.f / std::max(0.65f, r * r), 0.f, 3200.f) *
+                                   std::fabs(mg.strength) * eff;
+            const Vec3 tgtImp = dir * ((mg.strength > 0.f ? -forceMag : forceMag) * kStep);
+            bi.ActivateBody(tid);
+            bi.ActivateBody(hbid);
+            bi.AddImpulse(tid, tgtImp);
+            bi.AddImpulse(hbid, tgtImp * -0.45f);
+        }
+    }
 }
 
 void PhysicsWorld::setArenaBodySubMaterial(BodyId id, const ArenaSubMaterial& mat) {

@@ -158,6 +158,29 @@ public:
     void disableBurstPiston(PistonId id);
     void disableZone(ZoneId zone);
     BotPowerStatus botPowerStatus(int botSlot) const;
+    void setBotExtraPowerDemand(int botSlot, float elecDemand, float airDemand);
+
+    // Cheatbot2 Cannon projectile body (`Cannon::vt[6]` impact tag via `isCannonBallA/B`).
+    BodyId addProjectileSphere(float radius, V3 position, float massKg, V3 linearVel,
+                               int ownerBotSlot, int ownerCompIndex, float ignoreOwnerSecs = 0.30f);
+    void resetProjectileSphere(BodyId id, V3 position, V3 linearVel,
+                               int ownerBotSlot, float ignoreOwnerSecs = 0.30f);
+    void applyBodyWorldImpulse(BodyId id, V3 worldImpulse);
+
+    // Cheatbot2 Hovercraft (`RA2::FloaterAction` + `RA2::SelfOrientator`).
+    using HovercraftId = int;
+    HovercraftId addHovercraft(BodyId hostBody, V3 localPos, V3 localFwd, V3 localUp,
+                               float power, int botSlot, float airRate);
+    void setHovercraftInput(HovercraftId id, float fwdBack, float leftRight);
+    void setHovercraftHpScale(HovercraftId id, float hpScale);
+    void disableHovercraft(HovercraftId id);
+
+    // Cheatbot2 Magnet (`RA2::MagneticAction`).
+    using MagnetId = int;
+    MagnetId addMagnet(BodyId hostBody, V3 localPos, V3 localAxis, int botSlot, float elecRate);
+    void setMagnetInput(MagnetId id, float strength);
+    void setMagnetHpScale(MagnetId id, float hpScale);
+    void disableMagnet(MagnetId id);
 
     struct ZoneEvent {
         ZoneId zone = -1;
@@ -233,6 +256,7 @@ public:
         int arenaMatKindA = -1, arenaMatKindB = -1;
         float arenaDamageScaleA = -1.f, arenaDamageScaleB = -1.f;
         int arenaSoundTagA = -1, arenaSoundTagB = -1;
+        bool isCannonBallA = false, isCannonBallB = false;
         V3 point{}, normal{};      // world contact point; normal points from A to B
         float closingSpeed = 0.f;  // m/s at contact point (RA2 FUN_0045a510)
         float impulseJ = 0.f;      // calibrated RA2 impulse (FUN_0045a5a0)

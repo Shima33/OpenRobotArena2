@@ -42,6 +42,32 @@ std::string normalizeComponentKey(std::string rel) {
     return rel;
 }
 
+std::string normalizeCanonicalPath(std::string_view rel) {
+    std::string s = trim(rel);
+    std::replace(s.begin(), s.end(), '/', '\\');
+    while (!s.empty() && s.front() == '\\') s.erase(s.begin());
+    const std::string low = lower(s);
+    if (low.rfind("components\\", 0) != 0) s = "Components\\" + s;
+    return s;
+}
+
+std::vector<std::string> splitCommaTrim(const std::string& raw) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t comma = raw.find(',', start);
+        if (comma == std::string::npos) comma = raw.size();
+        std::string tok = trim(std::string_view(raw).substr(start, comma - start));
+        while (!tok.empty() && tok.front() == '"') tok.erase(tok.begin());
+        while (!tok.empty() && tok.back() == '"') tok.pop_back();
+        tok = trim(tok);
+        if (!tok.empty()) out.push_back(std::move(tok));
+        if (comma == raw.size()) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
 std::string stemFromKey(const std::string& key) {
     size_t slash = key.find_last_of("\\/");
     std::string baseName = slash == std::string::npos ? key : key.substr(slash + 1);
@@ -262,6 +288,7 @@ void ComponentCatalog::ingestTxt(const std::string& relPath, std::string_view te
     const std::string key = normalizeComponentKey(relPath);
     RawTxt rt;
     rt.stem = stemFromKey(key);
+    rt.origPath = normalizeCanonicalPath(relPath);
     rt.kv = parseTxtKv(text);
     stemToKey_[rt.stem] = key;
     rawTxts_[key] = std::move(rt);
@@ -458,8 +485,79 @@ void ComponentCatalog::rebuildFromRawTxts() {
         }
         if (auto hd = merged.find("hidden"); hd != merged.end()) {
             const std::string v = lower(hd->second);
-            if (v == "true" || v == "1") st.hidden = true;
-            else if (v == "false" || v == "0") st.hidden = false;
+            if (v == "true" || v == "1") {
+                st.hiddenLevel = 1;
+                st.hidden = true;
+            } else if (v == "false" || v == "0") {
+                st.hiddenLevel = 0;
+                st.hidden = false;
+            } else {
+                const int lv = std::atoi(v.c_str());
+                st.hiddenLevel = lv > 0 ? lv : 0;
+                st.hidden = st.hiddenLevel > 0;
+            }
+        }
+        st.canonicalFile = rt.origPath;
+        st.isStyleVariant = (key.find("\\styles\\") != std::string::npos);
+        if (nit != merged.end() && !nit->second.empty()) {
+            st.displayName = nit->second;
+        } else {
+            st.displayName = rt.stem;
+        }
+        if (auto ds = merged.find("description"); ds != merged.end()) {
+            st.description = ds->second;
+        }
+        if (dit != merged.end() && !dit->second.empty()) {
+            if (auto pv = merged.find("preview"); pv != merged.end() && !pv->second.empty()) {
+                std::string pdir = dit->second;
+                std::string pfile = pv->second;
+                std::replace(pdir.begin(), pdir.end(), '\\', '/');
+                std::replace(pfile.begin(), pfile.end(), '\\', '/');
+                while (!pdir.empty() && pdir.back() == '/') pdir.pop_back();
+                while (!pfile.empty() && pfile.front() == '/') pfile.erase(pfile.begin());
+                if (!pdir.empty() && !pfile.empty()) st.previewImage = pdir + "/" + pfile;
+            }
+        }
+        if (auto as = merged.find("attachsound"); as != merged.end()) {
+            st.attachSound = trim(as->second);
+            while (!st.attachSound.empty() && st.attachSound.front() == '"') st.attachSound.erase(st.attachSound.begin());
+            while (!st.attachSound.empty() && st.attachSound.back() == '"') st.attachSound.pop_back();
+        }
+        if (auto so = merged.find("sort"); so != merged.end()) {
+            st.sortOrder = static_cast<float>(std::atof(so->second.c_str()));
+        }
+        if (auto pt = merged.find("passthru"); pt != merged.end()) {
+            for (auto& tok : splitCommaTrim(pt->second)) {
+                st.passthruMeshes.push_back(lower(tok));
+            }
+        }
+        if (!st.isStyleVariant) {
+            if (auto sy = merged.find("styles"); sy != merged.end()) {
+                const auto toks = splitCommaTrim(sy->second);
+                // Token 0 = label for this base component; remaining tokens alternate (filename, label).
+                if (toks.size() >= 3) {
+                    st.styleOptions.push_back({toks[0], st.canonicalFile});
+                    for (size_t ti = 1; ti + 1 < toks.size(); ti += 2) {
+                        std::string fn = lower(toks[ti]);
+                        std::replace(fn.begin(), fn.end(), '/', '\\');
+                        std::string targetKey;
+                        const std::string kStyles = "components\\styles\\" + fn;
+                        const std::string kRoot = "components\\" + fn;
+                        if (rawTxts_.find(kStyles) != rawTxts_.end()) {
+                            targetKey = kStyles;
+                        } else if (rawTxts_.find(kRoot) != rawTxts_.end()) {
+                            targetKey = kRoot;
+                        } else {
+                            std::string fstem = stemFromKey(fn);
+                            auto sit = stemToKey_.find(fstem);
+                            if (sit != stemToKey_.end()) targetKey = sit->second;
+                        }
+                        if (!targetKey.empty()) {
+                            st.styleOptions.push_back({toks[ti + 1], rawTxts_.at(targetKey).origPath});
+                        }
+                    }
+                }
+            }
         }
         if (auto pi = merged.find("piercing"); pi != merged.end()) {
             st.piercing = static_cast<float>(std::atof(pi->second.c_str()));
@@ -530,6 +628,33 @@ std::string ComponentCatalog::masterFor(const std::string& componentFile) const 
     const std::string key = normalizeComponentKey(componentFile);
     auto it = masters_.find(key);
     return it == masters_.end() ? std::string() : it->second;
+}
+
+std::string ComponentCatalog::canonicalFileFor(const std::string& componentFile) const {
+    const std::string key = normalizeComponentKey(componentFile);
+    auto it = rawTxts_.find(key);
+    if (it != rawTxts_.end() && !it->second.origPath.empty()) return it->second.origPath;
+    return normalizeCanonicalPath(componentFile);
+}
+
+std::vector<ComponentCatalog::CatalogItem> ComponentCatalog::catalogItemsForCategory(int category, bool includeCheatbot2) const {
+    std::vector<CatalogItem> out;
+    for (const auto& [key, st] : stats_) {
+        if (st.isStyleVariant) continue;
+        if (st.hiddenLevel != 0 && !(includeCheatbot2 && st.hiddenLevel == 2)) continue;
+        if (st.base.empty() || ieq(st.base, "Chassis")) continue;
+        if (st.category != category) continue;
+        if (models_.find(key) == models_.end()) continue;
+        out.push_back({key, st.canonicalFile, &st});
+    }
+    std::sort(out.begin(), out.end(), [](const CatalogItem& a, const CatalogItem& b) {
+        if (a.stats->sortOrder != b.stats->sortOrder) return a.stats->sortOrder < b.stats->sortOrder;
+        const std::string na = lower(a.stats->displayName);
+        const std::string nb = lower(b.stats->displayName);
+        if (na != nb) return na < nb;
+        return a.key < b.key;
+    });
+    return out;
 }
 
 AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const std::string& componentsDir) {

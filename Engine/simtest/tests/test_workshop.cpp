@@ -1,0 +1,2304 @@
+#include "test_harness.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "formats/bot.hpp"
+#include "formats/gmf.hpp"
+#include "game/chassis_builder.hpp"
+#include "game/component_placer.hpp"
+#include "game/paint_shop.hpp"
+#include "game/team_hq.hpp"
+#include "game/wiring_editor.hpp"
+#include "scene/bot_assembly.hpp"
+#include "sim/arena_hulls.hpp"
+#include "sim/physics_world.hpp"
+
+using ra2::test::fmtNote;
+using ra2::test::ScopedTempDir;
+
+RA2_TEST(workshop, team_hq_unit, Unit) {
+    namespace fs = std::filesystem;
+    ScopedTempDir tmp("teamhq");
+    std::error_code ec;
+
+    // 1. Canonical blank .bot template & header/thumb round-trip (zero dependency on mutable Teams/).
+    const fs::path blankP = tmp / "blank.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(blankP.string(), "SmokeBlank"));
+    const ra2::Bot b0 = ra2::loadBotFile(blankP.string());
+    RA2_CHECK_EQ(b0.version, std::string("1.12"));
+    RA2_CHECK_EQ(b0.weightClass, 0);
+    RA2_CHECK(!ra2::botHasChassisMesh(b0));
+    RA2_CHECK(b0.thumbTga.empty());
+
+    {
+        std::string hName;
+        int hCls = -1;
+        std::vector<uint8_t> hThumb;
+        RA2_CHECK(ra2::loadBotHeaderAndThumb(blankP.string(), hName, hCls, hThumb));
+        RA2_CHECK_EQ(hName, std::string("SmokeBlank"));
+        RA2_CHECK_EQ(hCls, 0);
+        RA2_CHECK(hThumb.empty());
+    }
+
+    std::vector<uint8_t> rgba(128u * 128u * 4u, 200u);
+    const auto fakeTga = ra2::encodeTga32TopDown(128, 128, rgba.data());
+    RA2_REQUIRE(ra2::updateBotOverviewFile(blankP.string(), "RenamedBlank", 1, 1.57f, &fakeTga));
+    const ra2::Bot b1 = ra2::loadBotFile(blankP.string());
+    RA2_CHECK(!ra2::botHasChassisMesh(b0));
+    RA2_CHECK_EQ(b1.name, std::string("RenamedBlank"));
+    RA2_CHECK_EQ(b1.weightClass, 1);
+    RA2_CHECK_NEAR(b1.orientation, 1.57f, 1e-3f);
+    RA2_CHECK_EQ(b1.thumbTga.size(), fakeTga.size());
+
+    // 2. Synthetic built bot with chassis + thumbnail + armor (used as an immutable import fixture).
+    const fs::path builtFixture = tmp / "fixture_built.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(builtFixture.string(), "FixtureBot"));
+    const auto rect = ra2::chassis::makeRectangleOutline(400.f, 300.f);
+    const ra2::BotArmorSpec alum{1, 10.f, 200.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(builtFixture.string(), rect, rect, 0.50f, alum, 0));
+    RA2_REQUIRE(ra2::updateBotOverviewFile(builtFixture.string(), "FixtureBot", 0, 0.25f, &fakeTga, &alum));
+    {
+        std::string hName;
+        int hCls = -1;
+        std::vector<uint8_t> hThumb;
+        RA2_CHECK(ra2::loadBotHeaderAndThumb(builtFixture.string(), hName, hCls, hThumb));
+        RA2_CHECK_EQ(hName, std::string("FixtureBot"));
+        RA2_CHECK_EQ(hCls, 0);
+        RA2_CHECK_EQ(hThumb.size(), 18u + 128u * 128u * 4u);
+    }
+
+    // 3. TeamHqStore full CRUD + reload + export + scrap + character-cap clamping.
+    const fs::path fakeRetail = tmp / "retail_seed";
+    fs::create_directories(fakeRetail / "Teams", ec);
+    const fs::path storeDir = tmp / "teams";
+    const fs::path exportDir = tmp / "exports";
+
+    ra2::TeamHqStore st;
+    RA2_REQUIRE(st.init(storeDir, fakeRetail));
+    const int seededCount = static_cast<int>(st.teams().size());
+    RA2_CHECK_GE(seededCount, 1);
+
+    const int newIdx = st.createTeam("SmokeSquad", "Testing HQ", "orange_skull.bmp");
+    RA2_REQUIRE_GE(newIdx, 0);
+    RA2_CHECK(st.editTeam(newIdx, "SmokeSquad2", "Updated Motto", "alien head.bmp"));
+    RA2_CHECK(st.ensureBlankBotInSlot(newIdx, 2));
+    RA2_CHECK(st.importBotToSlot(newIdx, 0, builtFixture));
+
+    fs::path exportedP;
+    RA2_CHECK(st.exportBotFromSlot(newIdx, 0, exportDir, exportedP));
+    RA2_CHECK(fs::is_regular_file(exportedP, ec));
+    RA2_CHECK(st.scrapBotSlot(newIdx, 2));
+    RA2_CHECK(!st.teams()[newIdx].hasSlot[2]);
+
+    ra2::TeamHqStore st2;
+    RA2_REQUIRE(st2.init(storeDir, fakeRetail));
+    RA2_CHECK_EQ(static_cast<int>(st2.teams().size()), seededCount + 1);
+    RA2_CHECK_EQ(st2.teams()[newIdx].name, std::string("SmokeSquad2"));
+    RA2_CHECK_EQ(st2.teams()[newIdx].motto, std::string("Updated Motto"));
+    RA2_CHECK(st2.teams()[newIdx].hasSlot[0]);
+    RA2_CHECK(!st2.teams()[newIdx].hasSlot[2]);
+    RA2_CHECK(st2.deleteTeam(newIdx));
+    RA2_CHECK_EQ(static_cast<int>(st2.teams().size()), seededCount);
+
+    // Character caps (30 / 80 / 30)
+    RA2_CHECK_EQ(ra2::kMaxTeamNameLen, 30);
+    RA2_CHECK_EQ(ra2::kMaxTeamMottoLen, 80);
+    RA2_CHECK_EQ(ra2::kMaxBotNameLen, 30);
+    const int capIdx = st2.createTeam(std::string(60, 'A'), std::string(150, 'B'), "orange_skull.bmp");
+    RA2_REQUIRE_GE(capIdx, 0);
+    RA2_CHECK_EQ(st2.teams()[capIdx].name.size(), size_t{30});
+    RA2_CHECK_EQ(st2.teams()[capIdx].motto.size(), size_t{80});
+    RA2_CHECK(st2.editTeam(capIdx, std::string(55, 'C'), std::string(140, 'D'), "orange_skull.bmp"));
+    RA2_CHECK_EQ(st2.teams()[capIdx].name.size(), size_t{30});
+    RA2_CHECK_EQ(st2.teams()[capIdx].motto.size(), size_t{80});
+    RA2_CHECK(st2.deleteTeam(capIdx));
+
+    const fs::path botCapP = tmp / "bot_cap.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botCapP.string(), std::string(50, 'X')));
+    RA2_REQUIRE(ra2::updateBotOverviewFile(botCapP.string(), std::string(50, 'Y'), 0, 0.f, nullptr));
+    RA2_CHECK_EQ(ra2::loadBotFile(botCapP.string()).name.size(), size_t{30});
+}
+
+RA2_TEST(workshop, stock_bot_io, StockAssets) {
+    namespace fs = std::filesystem;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    // Only use immutable shipped AI / Robot Designs bots — never mutable user Teams/.
+    const fs::path fullStock = ctx.env.findImmutableStockBotWithThumb();
+    RA2_SKIP_IF(fullStock.empty(), "No immutable stock .bot with 128x128 thumbnail found");
+
+    ScopedTempDir tmp("stockbot");
+    std::error_code ec;
+    const fs::path fullCopy = tmp / "full.bot";
+    fs::copy_file(fullStock, fullCopy, fs::copy_options::overwrite_existing, ec);
+    RA2_REQUIRE(!ec);
+
+    std::string hName;
+    int hCls = -1;
+    std::vector<uint8_t> hThumb;
+    RA2_CHECK(ra2::loadBotHeaderAndThumb(fullStock.string(), hName, hCls, hThumb));
+    RA2_CHECK_EQ(hThumb.size(), 18u + 128u * 128u * 4u);
+
+    const ra2::Bot orig = ra2::loadBotFile(fullCopy.string());
+    RA2_CHECK_EQ(orig.thumbTga.size(), 18u + 128u * 128u * 4u);
+
+    std::vector<uint8_t> rgba(128u * 128u * 4u, 128u);
+    const auto fakeTga = ra2::encodeTga32TopDown(128, 128, rgba.data());
+    const ra2::BotArmorSpec steelArmor{2, 20.f, 350.f};
+    RA2_REQUIRE(ra2::updateBotOverviewFile(fullCopy.string(), "StockRenamed", orig.weightClass, 2.25f, &fakeTga, &steelArmor));
+
+    const ra2::Bot after = ra2::loadBotFile(fullCopy.string());
+    const ra2::BotComponent* chAfter = nullptr;
+    for (const auto& c : after.components) {
+        if (c.type == "Chassis") { chAfter = &c; break; }
+    }
+    RA2_CHECK_EQ(after.name, std::string("StockRenamed"));
+    RA2_CHECK_EQ(after.version, orig.version);
+    RA2_CHECK_EQ(after.components.size(), orig.components.size());
+    RA2_CHECK_EQ(after.controls.size(), orig.controls.size());
+    RA2_CHECK_EQ(after.links.size(), orig.links.size());
+    RA2_CHECK_NEAR(after.orientation, 2.25f, 1e-3f);
+    RA2_CHECK_EQ(after.thumbTga.size(), fakeTga.size());
+    RA2_REQUIRE(chAfter != nullptr);
+    RA2_CHECK_EQ(chAfter->armorId, 2);
+    RA2_CHECK_NEAR(chAfter->armorWeight, 20.f, 1e-3f);
+    RA2_CHECK_NEAR(chAfter->armorStrength, 350.f, 1e-3f);
+
+    // Armor default appearance BMP -> 256x256 TGA + lossless patch / preserve when nullptr.
+    const std::string steelBmp = (ctx.env.stockRoot / "UI" / "armor" / "steel_tex.bmp").string();
+    const std::vector<uint8_t> steelTga = ra2::chassis::loadBmpToChassisSkinTga(steelBmp);
+    RA2_REQUIRE_EQ(steelTga.size(), size_t{18u + 256u * 256u * 4u});
+    bool hasNonWhite = false;
+    for (size_t i = 18; i + 3 < steelTga.size(); i += 4) {
+        if (steelTga[i] != 255 || steelTga[i + 1] != 255 || steelTga[i + 2] != 255) { hasNonWhite = true; break; }
+    }
+    RA2_CHECK(hasNonWhite);
+    RA2_REQUIRE(ra2::updateBotOverviewFile(fullCopy.string(), "StockRenamed", orig.weightClass, 2.25f, &fakeTga, &steelArmor, &steelTga));
+    const ra2::Bot withSkin = ra2::loadBotFile(fullCopy.string());
+    RA2_REQUIRE(!withSkin.components.empty());
+    RA2_CHECK_EQ(withSkin.components.size(), orig.components.size());
+    RA2_CHECK_EQ(withSkin.links.size(), orig.links.size());
+    RA2_CHECK(withSkin.components[0].chassisTga == steelTga);
+    // Patching with newChassisTga == nullptr (toggle OFF) preserves existing skin intact.
+    RA2_REQUIRE(ra2::updateBotOverviewFile(fullCopy.string(), "StockRenamed2", orig.weightClass, 2.25f, &fakeTga, &steelArmor, nullptr));
+    const ra2::Bot keepSkin = ra2::loadBotFile(fullCopy.string());
+    RA2_REQUIRE(!keepSkin.components.empty());
+    RA2_CHECK_EQ(keepSkin.name, std::string("StockRenamed2"));
+    RA2_CHECK(keepSkin.components[0].chassisTga == steelTga);
+
+    // Plastic armor default texture must be Texture Library\red_plastic.bmp (deep red, not orange UI swatch).
+    {
+        const std::string redPlasticBmp = (ctx.env.stockRoot / "Texture Library" / "red_plastic.bmp").string();
+        const std::vector<uint8_t> redTga = ra2::chassis::loadBmpToChassisSkinTga(redPlasticBmp);
+        RA2_REQUIRE_EQ(redTga.size(), size_t{18u + 256u * 256u * 4u});
+        uint64_t sumR = 0, sumG = 0, pxCount = 0;
+        for (size_t i = 18; i + 3 < redTga.size(); i += 4) {
+            sumG += redTga[i + 1];
+            sumR += redTga[i + 2];
+            ++pxCount;
+        }
+        RA2_CHECK_MSG(pxCount > 0 && (sumR / pxCount) > (sumG / pxCount) * 2u,
+                      "Expected deep red plastic texture, got avgR=" << (sumR / pxCount) << " avgG=" << (sumG / pxCount));
+    }
+
+    // Workshop SFX files exist in stock assets.
+    for (const char* wav : {"point_plotted.wav", "snapshot.wav", "cmp_removal.wav"}) {
+        RA2_CHECK_MSG(fs::is_regular_file(ctx.env.stockRoot / "Sounds" / wav, ec),
+                      "Missing Workshop SFX: Sounds/" << wav);
+    }
+
+    // Clearing all non-chassis components + links (rebuilding chassis confirmation flow) round-trips cleanly.
+    {
+        ra2::Bot cleared = keepSkin;
+        cleared.components.resize(1);
+        cleared.links.clear();
+        RA2_REQUIRE(ra2::saveBotComponentsFile(fullCopy.string(), cleared, 0));
+        const ra2::Bot afterClear = ra2::loadBotFile(fullCopy.string());
+        RA2_CHECK_EQ(afterClear.components.size(), size_t{1});
+        RA2_CHECK(afterClear.links.empty());
+        RA2_CHECK(afterClear.components[0].chassisTga == steelTga);
+    }
+    ctx.setNote(fmtNote("fixture=%s", fullStock.filename().string().c_str()));
+}
+
+RA2_TEST(workshop, chassis_builder, Unit) {
+    using namespace ra2::chassis;
+    auto checkWindingAndUv = [&](const BuiltChassis& bc, const char* label) {
+        RA2_CHECK_MSG(!bc.mesh.points.empty() && !bc.mesh.indices.empty(), label << ": empty mesh");
+        for (const float u : bc.mesh.uvs) {
+            RA2_CHECK_MSG(u >= -1e-4f && u <= 1.0001f, label << ": UV out of range");
+        }
+        for (size_t i = 0; i + 2 < bc.mesh.indices.size(); i += 3) {
+            const int i0 = bc.mesh.indices[i], i1 = bc.mesh.indices[i + 1], i2 = bc.mesh.indices[i + 2];
+            const ra2::Vec3& p0 = bc.mesh.points[i0];
+            const ra2::Vec3& p1 = bc.mesh.points[i1];
+            const ra2::Vec3& p2 = bc.mesh.points[i2];
+            const ra2::Vec3 e1{p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
+            const ra2::Vec3 e2{p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
+            const ra2::Vec3 cr{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+            const ra2::Vec3& n = bc.mesh.normals[i0];
+            RA2_CHECK_MSG(cr.x * n.x + cr.y * n.y + cr.z * n.z > 0.f, label << ": inverted RAW tri winding");
+        }
+        double aBp = 0.0;
+        const size_t nb = bc.bottomBp.size();
+        for (size_t i = 0; i < nb; ++i) {
+            const auto& p = bc.bottomBp[i];
+            const auto& q = bc.bottomBp[(i + 1) % nb];
+            aBp += static_cast<double>(p.x) * q.y - static_cast<double>(q.x) * p.y;
+        }
+        RA2_CHECK_MSG(aBp > 0.0, label << ": expected signedAreaBp > 0");
+        for (size_t i = 0; i < nb; ++i) {
+            const size_t base = 2 * nb + 4 * i;
+            RA2_REQUIRE_MSG(base + 1 < bc.mesh.points.size(), label << ": side wall index out of bounds");
+            const float ex = bc.mesh.points[base + 1].x - bc.mesh.points[base].x;
+            const float ez = bc.mesh.points[base + 1].z - bc.mesh.points[base].z;
+            const ra2::Vec3& n = bc.mesh.normals[base];
+            RA2_CHECK_MSG((-ez) * n.x + ex * n.z > 0.f, label << ": inward side wall normal");
+        }
+    };
+    auto checkExtents = [&](const BuiltChassis& bc, float expX, float expY, float expZ, const char* label) {
+        float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, z0 = 1e9f, z1 = -1e9f;
+        for (const auto& p : bc.mesh.points) {
+            x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+            y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+            z0 = std::min(z0, p.z); z1 = std::max(z1, p.z);
+        }
+        RA2_CHECK_NEAR(x1 - x0, expX, 1e-3f);
+        RA2_CHECK_NEAR(y1 - y0, expY, 1e-3f);
+        RA2_CHECK_NEAR(z1 - z0, expZ, 1e-3f);
+        (void)label;
+    };
+
+    BuiltChassis tiny{}, giant{}, circMin{}, circMax{}, conc{};
+    const auto tinyR = makeRectangleOutline(100.f, 100.f);
+    const auto giantR = makeRectangleOutline(1000.f, 1000.f);
+    const auto circMinR = makeCircleOutline(kMinCircleRadiusBp);
+    const auto circMaxR = makeCircleOutline(kMaxCircleRadiusBp);
+    const std::vector<ra2::BotPoint2> lShape = {
+        {300, 300}, {700, 300}, {700, 500}, {500, 500}, {500, 700}, {300, 700}
+    };
+    std::vector<ra2::BotPoint2> lTop = lShape;
+    lTop[1].x = 650.f; lTop[5].y = 650.f;
+
+    RA2_REQUIRE(buildChassisGeometry(tinyR, tinyR, kMinHeightM, tiny));
+    checkWindingAndUv(tiny, "tiny");
+    checkExtents(tiny, 0.22f, kMinHeightM, 0.22f, "tiny");
+    RA2_CHECK_EQ(tiny.mesh.indices.size(), size_t{36});
+
+    RA2_REQUIRE(buildChassisGeometry(giantR, giantR, kMaxHeightM, giant));
+    checkWindingAndUv(giant, "giant");
+    checkExtents(giant, 2.20f, kMaxHeightM, 2.20f, "giant");
+    RA2_CHECK_NEAR(giant.surfaceArea, 2.f * 2.2f * 2.2f + 4.f * 2.2f * 1.32f, 0.05f);
+
+    RA2_CHECK_EQ(circMinR.size(), size_t{8});
+    RA2_CHECK_EQ(circMaxR.size(), size_t{15});
+    RA2_CHECK_NEAR(circMaxR[0].x, 0.f, 1e-3f);
+    RA2_CHECK_NEAR(circMaxR[0].y, 500.f, 1e-3f);
+    RA2_REQUIRE(buildChassisGeometry(circMinR, circMinR, 0.6f, circMin));
+    checkWindingAndUv(circMin, "circMin");
+    checkExtents(circMin, 0.88f, 0.6f, 0.88f, "circMin");
+    RA2_REQUIRE(buildChassisGeometry(circMaxR, circMaxR, 0.6f, circMax));
+    checkWindingAndUv(circMax, "circMax");
+
+    RA2_REQUIRE(buildChassisGeometry(lShape, lTop, 0.55f, conc));
+    checkWindingAndUv(conc, "concave");
+
+    // Wedge side-wall conformal UV test: trapezoid side walls must keep top/bottom UV edge ratio ~ 1/3,
+    // while rectangular sloped front face keeps top/bottom UV edge ratio ~ 1.0 (zero diagonal shear).
+    {
+        const std::vector<ra2::BotPoint2> wBot = {{200, 200}, {800, 200}, {800, 800}, {200, 800}};
+        const std::vector<ra2::BotPoint2> wTop = {{200, 600}, {800, 600}, {800, 800}, {200, 800}};
+        BuiltChassis wedge{};
+        RA2_REQUIRE(buildChassisGeometry(wBot, wTop, 0.55f, wedge));
+        checkWindingAndUv(wedge, "wedge_uv");
+        auto edgeLen = [](const ra2::BotPoint2& a, const ra2::BotPoint2& b) {
+            return std::hypot(b.x - a.x, b.y - a.y);
+        };
+        // Side wall indices: 2 + i (i=0 front sloped rect, i=1 & i=3 tapered trapezoid sides).
+        const auto& frontPoly = wedge.uvPolys[2 + 0];
+        RA2_REQUIRE_EQ(frontPoly.size(), size_t{4});
+        const float frontBot = edgeLen(frontPoly[0], frontPoly[1]);
+        const float frontTop = edgeLen(frontPoly[3], frontPoly[2]);
+        RA2_CHECK_NEAR(frontTop / frontBot, 1.0f, 0.05f);
+
+        const auto& sidePoly = wedge.uvPolys[2 + 1];
+        RA2_REQUIRE_EQ(sidePoly.size(), size_t{4});
+        const float sideBot = edgeLen(sidePoly[0], sidePoly[1]);
+        const float sideTop = edgeLen(sidePoly[3], sidePoly[2]);
+        RA2_CHECK_NEAR(sideTop / sideBot, 1.0f / 3.0f, 0.06f);
+    }
+
+    const std::vector<ra2::BotPoint2> bowTie = {{300, 300}, {700, 700}, {700, 300}, {300, 700}};
+    const std::vector<ra2::BotPoint2> micro = {{490, 490}, {510, 490}, {510, 510}, {490, 510}};
+    std::vector<ra2::BotPoint2> sixteenPts;
+    for (int i = 0; i < 16; ++i) {
+        const float a = (2.f * 3.14159265358979323846f * static_cast<float>(i)) / 16.f;
+        sixteenPts.push_back({std::round(500.f + 300.f * std::cos(a)), std::round(500.f + 300.f * std::sin(a))});
+    }
+    RA2_CHECK(!validateOutline(bowTie));
+    RA2_CHECK(!validateOutline(micro));
+    RA2_CHECK(!validateOutline(sixteenPts));
+
+    // Wedgebot parity: exact stock topplate shift limit (100 bp minimum clearance from opposite edge).
+    {
+        const std::vector<ra2::BotPoint2> wedgeB = {{1000, 1000}, {0, 1000}, {0, 0}, {1000, 0}};
+        const std::vector<ra2::BotPoint2> wedgeT = {{1000, 100}, {0, 100}, {0, 0}, {1000, 0}};
+        std::string reason;
+        BuiltChassis wedge{};
+        RA2_CHECK(validateOutlinePair(wedgeB, wedgeT, &reason));
+        RA2_REQUIRE(buildChassisGeometry(wedgeB, wedgeT, kMinHeightM, wedge, &reason));
+        checkWindingAndUv(wedge, "wedgebot");
+
+        // Overhanging topplate (outside baseplate bbox, as seen in stock AI bots) remains valid.
+        const std::vector<ra2::BotPoint2> ovB = {{100, 200}, {900, 200}, {900, 800}, {100, 800}};
+        const std::vector<ra2::BotPoint2> ovT = {{100, 100}, {900, 100}, {900, 800}, {100, 800}};
+        BuiltChassis ov{};
+        RA2_CHECK(validateOutlinePair(ovB, ovT, &reason));
+        RA2_REQUIRE(buildChassisGeometry(ovB, ovT, 0.55f, ov, &reason));
+        checkWindingAndUv(ov, "overhang");
+
+        // Freeform proximity & crossing checks.
+        const std::vector<ra2::BotPoint2> openLine = {{0, 0}, {1000, 0}};
+        RA2_CHECK(!canPlaceFreeformPoint(openLine, {50, 0}, &reason));
+        RA2_CHECK_EQ(reason, std::string("Points should not be too close to other points or lines"));
+        RA2_CHECK(!canPlaceFreeformPoint(openLine, {500, 50}, &reason));
+        RA2_CHECK_EQ(reason, std::string("Points should not be too close to other points or lines"));
+        RA2_CHECK(canPlaceFreeformPoint(openLine, {1000, 100}, &reason));
+
+        const std::vector<ra2::BotPoint2> openU = {{0, 0}, {1000, 0}, {1000, 500}, {500, 500}};
+        RA2_CHECK(!canPlaceFreeformPoint(openU, {500, -200}, &reason));
+        RA2_CHECK_EQ(reason, std::string("Outline lines cannot cross"));
+
+        // Single-corner drag clamping on 1000x1000 square stops cleanly at y=450 (atan(550/1000)=28.8 deg <= 30 deg).
+        // Moving the corners alternately reaches exact wedgebot (0,100),(1000,100) cleanly.
+        bool blocked = false;
+        const auto clamped = clampDragPoint(wedgeB, 1, {0, 0}, true, &wedgeB, blocked, &reason);
+        RA2_CHECK(blocked);
+        RA2_CHECK_EQ(reason, std::string("Points should not be too close to other points or lines"));
+        RA2_CHECK_NEAR(clamped.x, 0.f, 1e-3f);
+        RA2_CHECK_NEAR(clamped.y, 450.f, 1e-3f);
+        // Alternating drags reach exact wedgebot without hitting the 30-degree limit.
+        std::vector<ra2::BotPoint2> stepW = wedgeB;
+        stepW[1] = clamped;
+        bool b2 = false, b3 = false;
+        stepW[0] = clampDragPoint(stepW, 0, {1000, 100}, true, &wedgeB, b2, &reason);
+        stepW[1] = clampDragPoint(stepW, 1, {0, 100}, true, &wedgeB, b3, &reason);
+        RA2_CHECK(!b2 && !b3);
+        RA2_CHECK_NEAR(stepW[0].y, 100.f, 1e-3f);
+        RA2_CHECK_NEAR(stepW[1].y, 100.f, 1e-3f);
+
+        // Inverted topplate winding is rejected.
+        const std::vector<ra2::BotPoint2> invT = {{1000, 0}, {0, 0}, {0, 1000}, {1000, 1000}};
+        RA2_CHECK(!validateOutlinePair(wedgeB, invT, &reason));
+        RA2_CHECK_EQ(reason, std::string("Top outline cannot invert"));
+
+        // Stock RA2 Image 2 side-wall bend boundary (26.6 deg valid, 30.3 deg blocked) & Image 1 twisted rejection.
+        const std::vector<ra2::BotPoint2> sqB = {{0, 0}, {1000, 0}, {1000, 1000}, {0, 1000}};
+        const std::vector<ra2::BotPoint2> img2ValidT = {{0, 0}, {1000, 0}, {700, 600}, {200, 600}};
+        BuiltChassis img2{};
+        RA2_CHECK(validateOutlinePair(sqB, img2ValidT, &reason));
+        RA2_REQUIRE(buildChassisGeometry(sqB, img2ValidT, 0.55f, img2, &reason));
+        checkWindingAndUv(img2, "img2Valid");
+
+        const std::vector<ra2::BotPoint2> img2TooBentT = {{0, 0}, {1000, 0}, {650, 600}, {200, 600}};
+        RA2_CHECK(!validateOutlinePair(sqB, img2TooBentT, &reason));
+        RA2_CHECK_EQ(reason, std::string("Can't move that point because it will bend one side too much"));
+
+        const std::vector<ra2::BotPoint2> img1TwistedT = {{0, 0}, {1000, 0}, {550, 600}, {650, 300}};
+        RA2_CHECK(!validateOutlinePair(sqB, img1TwistedT, &reason));
+        RA2_CHECK_EQ(reason, std::string("Can't move that point because it will bend one side too much"));
+
+        bool bendBlocked = false;
+        const auto bendClamped = clampDragPoint(img2ValidT, 2, {650, 600}, true, &sqB, bendBlocked, &reason);
+        RA2_CHECK(bendBlocked);
+        RA2_CHECK_EQ(reason, std::string("Can't move that point because it will bend one side too much"));
+        RA2_CHECK_NEAR(bendClamped.x, 700.f, 1e-3f);
+        RA2_CHECK_NEAR(bendClamped.y, 600.f, 1e-3f);
+
+        // Step 1 base drag keeps paired (bottom, top) valid (small valid move succeeds, excessive bend clamps cleanly).
+        bool baseBlocked = false;
+        std::vector<ra2::BotPoint2> newTop;
+        const auto baseClamped = clampDragBasePoint(sqB, img2ValidT, 2, {1000, 950}, true, newTop, baseBlocked, &reason);
+        RA2_CHECK(!baseBlocked);
+        std::vector<ra2::BotPoint2> updatedB = sqB;
+        updatedB[2] = baseClamped;
+        RA2_CHECK(validateOutlinePair(updatedB, newTop, &reason));
+
+        bool baseBendBlocked = false;
+        std::vector<ra2::BotPoint2> newTop2;
+        const auto baseBendClamped = clampDragBasePoint(sqB, img2ValidT, 2, {900, 900}, true, newTop2, baseBendBlocked, &reason);
+        RA2_CHECK(baseBendBlocked);
+        RA2_CHECK_EQ(reason, std::string("Can't move that point because it will bend one side too much"));
+        std::vector<ra2::BotPoint2> updatedB2 = sqB;
+        updatedB2[2] = baseBendClamped;
+        RA2_CHECK(validateOutlinePair(updatedB2, newTop2, &reason));
+
+        // 10-degree stock angle lock (toggle ON) and 1-degree free step (toggle OFF).
+        constexpr float kPi = 3.14159265358979323846f;
+        RA2_CHECK_NEAR(kAngleLockStepDeg, 10.f, 1e-5f);
+        RA2_CHECK_NEAR(kFreeAngleStepDeg, 1.f, 1e-5f);
+        RA2_CHECK_NEAR(snapAngleDeg(12.4f), 10.f, 1e-4f);
+        RA2_CHECK_NEAR(snapAngleDeg(16.0f), 20.f, 1e-4f);
+        RA2_CHECK_NEAR(snapAngleDeg(-7.6f), -10.f, 1e-4f);
+        RA2_CHECK_NEAR(snapAngleDeg(12.4f, kFreeAngleStepDeg), 12.f, 1e-4f);
+        RA2_CHECK_NEAR(snapAngleDeg(12.6f, kFreeAngleStepDeg), 13.f, 1e-4f);
+        RA2_CHECK_NEAR(snapAngleDeg(5.0f, kFreeAngleStepDeg), 5.f, 1e-4f);
+        RA2_CHECK_NEAR(snapHeadingRad(0.f), 0.f, 1e-5f);
+        RA2_CHECK_NEAR(snapHeadingRad(16.0f * (kPi / 180.f)), 20.f * (kPi / 180.f), 1e-5f);
+        RA2_CHECK_NEAR(snapHeadingRad(23.2f * (kPi / 180.f), kFreeAngleStepDeg), 23.f * (kPi / 180.f), 1e-5f);
+        RA2_CHECK_NEAR(snapHeadingRad(2.f * kPi), 2.f * kPi, 1e-5f);
+    }
+
+    // Round-trip save/reload + strict integer blueprint coordinate check (retail RA2 requirement).
+    ScopedTempDir tmp("chassis");
+    const auto bp = tmp / "built.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(bp.string(), "BuiltBot"));
+    const ra2::BotArmorSpec arm{2, 20.f, 350.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(bp.string(), lShape, lTop, 0.55f, arm, 1));
+    const ra2::Bot loaded = ra2::loadBotFile(bp.string());
+    RA2_REQUIRE(!loaded.components.empty());
+    const auto& ch = loaded.components[0];
+    RA2_CHECK_EQ(loaded.name, std::string("BuiltBot"));
+    RA2_CHECK_EQ(loaded.weightClass, 1);
+    RA2_CHECK(ra2::botHasChassisMesh(loaded));
+    RA2_CHECK_EQ(ch.bottomPlate.size(), lShape.size());
+    RA2_CHECK_EQ(ch.topPlate.size(), lTop.size());
+    RA2_CHECK_NEAR(ch.chassisHeight, 0.55f, 1e-3f);
+    RA2_CHECK_EQ(ch.chassisTga.size(), size_t{262162});
+    RA2_CHECK_EQ(ch.armorId, 2);
+    RA2_CHECK_NEAR(ch.surfaceArea, conc.surfaceArea, 1e-2f);
+
+    std::ifstream rf(bp, std::ios::binary);
+    std::string raw((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+    const size_t cPos = raw.find("\nChassis\n");
+    RA2_REQUIRE_NE(cPos, std::string::npos);
+    std::istringstream iss(raw.substr(cPos + 9));
+    std::string ln;
+    std::getline(iss, ln);
+    std::getline(iss, ln);
+    const int nb = std::atoi(ln.c_str());
+    for (int i = 0; i < nb; ++i) {
+        std::getline(iss, ln);
+        RA2_CHECK_MSG(ln.find('.') == std::string::npos, "non-integer bottomPlate coord: " << ln);
+    }
+    std::getline(iss, ln);
+    const int nt = std::atoi(ln.c_str());
+    for (int i = 0; i < nt; ++i) {
+        std::getline(iss, ln);
+        RA2_CHECK_MSG(ln.find('.') == std::string::npos, "non-integer topPlate coord: " << ln);
+    }
+    ctx.setNote(fmtNote("giant=%.2fm2 circMin=%zu circMax=%zu", giant.surfaceArea, circMinR.size(), circMaxR.size()));
+}
+
+RA2_TEST(workshop, component_catalog_styles, StockAssets) {
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    int totalVisible = 0;
+    for (int c = 1; c <= 6; ++c) {
+        const auto items = cat.catalogItemsForCategory(c);
+        RA2_CHECK_MSG(!items.empty(), "Category " << c << " should be non-empty");
+        totalVisible += static_cast<int>(items.size());
+        for (const auto& it : items) {
+            std::string low = it.key;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            RA2_CHECK_MSG(low.find("\\styles\\") == std::string::npos,
+                          "Style variant leaked into top-level catalog: " << it.canonicalFile);
+        }
+    }
+
+    const auto power = cat.catalogItemsForCategory(1);
+    RA2_REQUIRE(!power.empty());
+    RA2_CHECK_EQ(power[0].stats->base, std::string("ControlBoard"));
+    RA2_CHECK(!power[0].stats->displayName.empty());
+    RA2_CHECK(!power[0].stats->previewImage.empty());
+
+    const ra2::ComponentStats* angler = cat.statsFor("Components\\angler1.txt");
+    RA2_REQUIRE(angler != nullptr);
+    RA2_CHECK_EQ(angler->styleOptions.size(), size_t{4});
+    RA2_CHECK_EQ(angler->styleOptions[0].label, std::string("90 degree"));
+    RA2_CHECK_EQ(angler->styleOptions[3].label, std::string("22.5 degree"));
+
+    const ra2::ComponentStats* ztek = cat.statsFor("Components\\ztek1.txt");
+    RA2_REQUIRE(ztek != nullptr);
+    RA2_CHECK_EQ(ztek->styleOptions.size(), size_t{2});
+    RA2_CHECK_EQ(ztek->styleOptions[0].label, std::string("Standard"));
+    RA2_CHECK_EQ(ztek->styleOptions[1].label, std::string("High Power"));
+    bool hasAxlePassthru = false;
+    for (const std::string& pt : ztek->passthruMeshes) {
+        if (pt == "axle_collision") hasAxlePassthru = true;
+    }
+    RA2_CHECK(hasAxlePassthru);
+    ctx.setNote(fmtNote("visible=%d power0=%s", totalVisible, power[0].canonicalFile.c_str()));
+}
+
+RA2_TEST(workshop, component_placer_and_io, StockAssets) {
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    // 1. AP flag & typo-safe compatibility checks.
+    RA2_CHECK(canAttachToChassis(parseAttachFlags("Base_F")));
+    RA2_CHECK(!canAttachToChassis(parseAttachFlags("Axle_F")));
+    RA2_CHECK(attachPointsCompatible(parseAttachFlags("Axle_M"), parseAttachFlags("Axle_F")));
+    RA2_CHECK(attachPointsCompatible(parseAttachFlags("Generic_F, Generic_MMass = 0.000000"), parseAttachFlags("Generic_F")));
+    RA2_CHECK(!attachPointsCompatible(parseAttachFlags("Axle_M"), parseAttachFlags("Generic_F")));
+    RA2_CHECK(!attachPointsCompatible(parseAttachFlags("Base_F"), parseAttachFlags("Base_F")));
+
+    // 2. Build a sloped wedge chassis in temp dir.
+    ScopedTempDir tmp("placer");
+    const auto botPath = tmp / "wedge_test.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "PlacerBot"));
+    const std::vector<ra2::BotPoint2> botBp = {{150, 150}, {850, 150}, {850, 850}, {150, 850}};
+    const std::vector<ra2::BotPoint2> topBp = {{150, 450}, {850, 450}, {850, 850}, {150, 850}};
+    const ra2::BotArmorSpec alum{1, 12.f, 200.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), botBp, topBp, 0.55f, alum, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    RA2_REQUIRE_EQ(bot.components.size(), size_t{1});
+    const size_t origSkinBytes = bot.components[0].chassisTga.size();
+
+    auto loadMdl = [&](const std::string& cf) -> ra2::GmfModel {
+        return ra2::loadGmfFile(compDir + "/" + cat.modelFor(cf));
+    };
+
+    const std::string cbFile = cat.canonicalFileFor("Components\\controlboard.txt");
+    const std::string batFile = cat.canonicalFileFor("Components\\supervolt battery.txt");
+    const std::string ztekFile = cat.canonicalFileFor("Components\\ztek1.txt");
+    const std::string whlFile = cat.canonicalFileFor("Components\\miniwheel.txt");
+    const ra2::GmfModel cbMdl = loadMdl(cbFile);
+    const ra2::GmfModel batMdl = loadMdl(batFile);
+    const ra2::GmfModel ztekMdl = loadMdl(ztekFile);
+    const ra2::GmfModel whlMdl = loadMdl(whlFile);
+
+    // Place Control Board inside deep rear-left corner (z < 0 in world => y > 500 in bp).
+    ra2::AssembledBot asm0 = ra2::assembleBot(bot, cat, compDir);
+    const auto cbCand = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {-0.45f, 0.f, -0.45f}, 0.f, 0.f);
+    const auto cbVal = validateComponentPlacement(bot, asm0, cbCand, cbMdl, cat);
+    RA2_CHECK_MSG(cbVal.valid, "ControlBoard should fit: " << cbVal.alert);
+    bot.components.push_back(cbCand);
+
+    // Duplicate Control Board must be rejected.
+    ra2::AssembledBot asm1 = ra2::assembleBot(bot, cat, compDir);
+    const auto cbDupVal = validateComponentPlacement(bot, asm1, cbCand, cbMdl, cat);
+    RA2_CHECK(!cbDupVal.valid);
+
+    // Place Battery clearly separated from Control Board on rear-right (valid).
+    const auto batCand = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {0.35f, 0.f, -0.45f}, 0.f, 0.f);
+    const auto batVal = validateComponentPlacement(bot, asm1, batCand, batMdl, cat);
+    RA2_CHECK_MSG(batVal.valid, "Battery should fit beside ControlBoard: " << batVal.alert);
+    bot.components.push_back(batCand);
+
+    // Overlapping second battery must be rejected with stock alert text.
+    ra2::AssembledBot asm2 = ra2::assembleBot(bot, cat, compDir);
+    const auto batOverlapVal = validateComponentPlacement(bot, asm2, batCand, batMdl, cat);
+    RA2_CHECK(!batOverlapVal.valid);
+    RA2_CHECK_EQ(batOverlapVal.alert, std::string("Components should not intersect the chassis or other components."));
+
+    // Battery raised above chassis height limit must be rejected.
+    const auto batHigh = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {0.35f, 0.f, -0.45f}, 0.48f, 0.f);
+    const auto batHighVal = validateComponentPlacement(bot, asm2, batHigh, batMdl, cat);
+    RA2_CHECK(!batHighVal.valid);
+
+    // Battery poking through the sloped front wedge roof (z > 0.45 => sloped ceiling) must be rejected.
+    const auto batSlope = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {0.f, 0.f, 0.50f}, 0.f, 0.f);
+    const auto batSlopeVal = validateComponentPlacement(bot, asm2, batSlope, batMdl, cat);
+    RA2_CHECK(!batSlopeVal.valid);
+
+    // Motor axle clearance regression: Angle Motor flush inside right wall (x=0.77) with axle protruding outside MUST be valid,
+    // while pushing the motor's solid body past the right wall MUST be rejected.
+    {
+        const std::string amFile = cat.canonicalFileFor("Components\\anglemotor1.txt");
+        const ra2::GmfModel amMdl = loadMdl(amFile);
+        const int amMount = defaultMountId(amMdl);
+        const auto amFlush = makeChassisPlacement("SpinMotor", amFile, amMount, {0.66f, 0.f, -0.05f}, 0.f, 270.f);
+        const auto amFlushVal = validateComponentPlacement(bot, asm2, amFlush, amMdl, cat);
+        RA2_CHECK_MSG(amFlushVal.valid, "AngleMotor flush inside wall with protruding axle should fit: " << amFlushVal.alert);
+        const auto amOut = makeChassisPlacement("SpinMotor", amFile, amMount, {0.78f, 0.f, -0.05f}, 0.f, 270.f);
+        const auto amOutVal = validateComponentPlacement(bot, asm2, amOut, amMdl, cat);
+        RA2_CHECK(!amOutVal.valid);
+    }
+
+    // Floating non-chassis part (MiniWheel with Axle_F) must still produce a finite world matrix for red ghost preview,
+    // while validateComponentPlacement rejects it with the AP requirement alert.
+    {
+        const int whlFloatMount = defaultMountId(whlMdl);
+        const auto whlFloat = makeChassisPlacement("Wheel", whlFile, whlFloatMount, {0.f, 0.f, -0.10f}, 0.f, 0.f);
+        const ra2::Mat4 whlW = computeCandidateWorld(bot, asm2, whlFloat, whlMdl, cat);
+        RA2_CHECK(std::isfinite(whlW.m[3][0]) && std::isfinite(whlW.m[3][1]) && std::isfinite(whlW.m[3][2]));
+        const auto whlFloatVal = validateComponentPlacement(bot, asm2, whlFloat, whlMdl, cat);
+        RA2_CHECK(!whlFloatVal.valid);
+        RA2_CHECK_EQ(whlFloatVal.alert, std::string("This component must be attached to a compatible attachment point."));
+    }
+
+    // BurstMotor angle limits: start in [0, 360] and end travel arc clamped to [-135, +135],
+    // supporting both 10 deg stock lock (default ON) and 1 deg free mode (toggle OFF).
+    RA2_CHECK_NEAR(clampBurstStartDeg(-20.f), 0.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstStartDeg(380.f), 360.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstStartDeg(12.6f), 10.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstStartDeg(12.6f, ra2::chassis::kFreeAngleStepDeg), 13.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(180.f), 135.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(135.f), 135.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(-200.f), -135.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(92.4f), 90.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(12.6f, ra2::chassis::kFreeAngleStepDeg), 13.f, 1e-4f);
+
+    // Place Z-Tek motor at 5 deg in free 1-deg mode (verifies non-multiple-of-10 angles round-trip cleanly).
+    const auto ztekCand = makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {-0.35f, 0.f, 0.02f}, 0.f, 5.f,
+                                               ra2::chassis::kFreeAngleStepDeg);
+    const auto ztek23 = makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {-0.35f, 0.f, 0.02f}, 0.f, 23.4f,
+                                             ra2::chassis::kFreeAngleStepDeg);
+    RA2_CHECK_NEAR(ztek23.angle, 23.f * (3.14159265358979323846f / 180.f), 1e-4f);
+    const float expected5Rad = 5.f * (3.14159265358979323846f / 180.f);
+    RA2_CHECK_NEAR(ztekCand.angle, expected5Rad, 1e-4f);
+    bot.components.push_back(ztekCand);
+    const int ztekIdx = static_cast<int>(bot.components.size()) - 1;
+
+    ra2::AssembledBot asm3 = ra2::assembleBot(bot, cat, compDir);
+    int axleMId = -1;
+    for (const auto& ap : listAttachPoints(ztekMdl)) {
+        if (ap.flags & kAttachAxleM) { axleMId = ap.id; break; }
+    }
+    RA2_REQUIRE_GE(axleMId, 0);
+    int whlMountId = -1;
+    for (const auto& ap : listAttachPoints(whlMdl)) {
+        if (ap.flags & kAttachAxleF) { whlMountId = ap.id; break; }
+    }
+    RA2_REQUIRE_GE(whlMountId, 0);
+    const auto whlCand = makeAttachedPlacement("Wheel", whlFile, ztekIdx, axleMId, whlMountId, 0.f);
+    bot.components.push_back(whlCand);
+    const int whlIdx = static_cast<int>(bot.components.size()) - 1;
+
+    // Add a link referencing the motor so subtree removal remapping/pruning is verified.
+    bot.links.push_back({ztekIdx, "Spin Clockwise", 0, 0, 0});
+    bot.links.push_back({1, "Test Keep", 0, 0, 0});
+
+    // Save & reload round-trip.
+    RA2_REQUIRE(ra2::saveBotComponentsFile(botPath.string(), bot, 0));
+    ra2::Bot reloaded = ra2::loadBotFile(botPath.string());
+    RA2_REQUIRE_EQ(reloaded.components.size(), bot.components.size());
+    RA2_CHECK_EQ(reloaded.components[0].chassisTga.size(), origSkinBytes);
+    RA2_CHECK_NEAR(reloaded.components[ztekIdx].angle, expected5Rad, 1e-4f);
+    RA2_CHECK_EQ(reloaded.components[whlIdx].parent, ztekIdx);
+    RA2_CHECK_EQ(reloaded.links.size(), size_t{2});
+    const ra2::AssembledBot asmReloaded = ra2::assembleBot(reloaded, cat, compDir);
+    RA2_CHECK_EQ(asmReloaded.parts.size(), reloaded.components.size());
+
+    // Subtree removal removes both Z-Tek motor and its attached wheel, pruning motor's link and keeping comp 1's link.
+    const int rem = removeComponentSubtree(reloaded, ztekIdx);
+    RA2_CHECK_EQ(rem, 2);
+    RA2_CHECK_EQ(reloaded.components.size(), size_t{3});
+    RA2_CHECK_EQ(reloaded.links.size(), size_t{1});
+    RA2_CHECK_EQ(reloaded.links[0].component, 1);
+    ctx.setNote(fmtNote("compsSaved=%zu removed=%d", bot.components.size(), rem));
+}
+
+RA2_TEST(workshop, component_mirroring, StockAssets) {
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    // Off-center chassis: X in [300..900] => center X = (600-500)*0.0022 = +0.22m, Z = 0.0m.
+    ScopedTempDir tmp("mirror");
+    const auto botPath = tmp / "offcenter.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "MirrorBot"));
+    const std::vector<ra2::BotPoint2> bp = {{300, 150}, {900, 150}, {900, 850}, {300, 850}};
+    const ra2::BotArmorSpec alum{1, 12.f, 200.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), bp, bp, 0.55f, alum, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    const ra2::Vec3 ctr = computeChassisCenterXZ(bot);
+    RA2_CHECK_NEAR(ctr.x, 0.22f, 1e-4f);
+    RA2_CHECK_NEAR(ctr.z, 0.0f, 1e-4f);
+
+    auto loadMdl = [&](const std::string& cf) -> ra2::GmfModel {
+        return ra2::loadGmfFile(compDir + "/" + cat.modelFor(cf));
+    };
+    const std::string cbFile = cat.canonicalFileFor("Components\\controlboard.txt");
+    const std::string batFile = cat.canonicalFileFor("Components\\supervolt battery.txt");
+    const std::string amFile = cat.canonicalFileFor("Components\\anglemotor1.txt");
+    const std::string whlFile = cat.canonicalFileFor("Components\\miniwheel.txt");
+    const ra2::GmfModel cbMdl = loadMdl(cbFile);
+    const ra2::GmfModel batMdl = loadMdl(batFile);
+    const ra2::GmfModel amMdl = loadMdl(amFile);
+    const ra2::GmfModel whlMdl = loadMdl(whlFile);
+
+    const ra2::AssembledBot asm0 = ra2::assembleBot(bot, cat, compDir);
+    constexpr float kDeg = 180.f / 3.14159265358979323846f;
+
+    // 1. Mirror X of SuperVolt Battery clearly separated from centerline => valid pair rotated 180 deg.
+    {
+        const auto pBat = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {ctr.x - 0.35f, 0.f, 0.f}, 0.f, 0.f);
+        const auto grp = buildAndValidateMirroredPlacement(bot, asm0, pBat, batMdl, cat, true, false);
+        RA2_REQUIRE_EQ(grp.items.size(), size_t{2});
+        RA2_CHECK_MSG(grp.allValid, "Expected valid Mirror X battery: " << grp.alert);
+        RA2_CHECK_NEAR(grp.items[1].comp.pos.x, ctr.x + 0.35f, 1e-3f);
+        RA2_CHECK_NEAR(grp.items[1].comp.angle * kDeg, 180.f, 1e-2f);
+    }
+
+    // 2. Self-mirror overlap: Battery straddling centerline => both items invalid.
+    {
+        const auto pBad = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {ctr.x - 0.05f, 0.f, 0.f}, 0.f, 0.f);
+        const auto grp = buildAndValidateMirroredPlacement(bot, asm0, pBad, batMdl, cat, true, false);
+        RA2_REQUIRE_EQ(grp.items.size(), size_t{2});
+        RA2_CHECK(!grp.allValid);
+        RA2_CHECK(!grp.items[0].validation.valid);
+        RA2_CHECK(!grp.items[1].validation.valid);
+        RA2_CHECK_EQ(grp.alert, std::string("Components should not intersect the chassis or other components."));
+    }
+
+    // 3. ControlBoard cannot be mirrored.
+    {
+        const auto pCb = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {ctr.x - 0.30f, 0.f, 0.f}, 0.f, 0.f);
+        const auto grp = buildAndValidateMirroredPlacement(bot, asm0, pCb, cbMdl, cat, true, false);
+        RA2_REQUIRE_EQ(grp.items.size(), size_t{2});
+        RA2_CHECK(!grp.allValid);
+    }
+
+    // 4a. Mirror X of asymmetric Angle Motor.
+    {
+        const auto pAm = makeChassisPlacement("SpinMotor", amFile, defaultMountId(amMdl), {ctr.x - 0.35f, 0.f, 0.f}, 0.f, 90.f);
+        const auto amGrp = buildAndValidateMirroredPlacement(bot, asm0, pAm, amMdl, cat, true, false);
+        RA2_REQUIRE_EQ(amGrp.items.size(), size_t{2});
+        RA2_CHECK_MSG(amGrp.allValid, "Expected valid Mirror X AngleMotor: " << amGrp.alert);
+        RA2_CHECK_NEAR(amGrp.items[1].comp.pos.x, ctr.x + 0.35f, 1e-3f);
+        RA2_CHECK_NEAR(amGrp.items[1].comp.angle * kDeg, 270.f, 1e-2f);
+    }
+
+    // 4b. 4-way Mirror X+Z of symmetric Z-Tek drive motors + 4-way mirrored MiniWheels attached to all 4 motors.
+    const std::string ztekFile = cat.canonicalFileFor("Components\\ztek1.txt");
+    const ra2::GmfModel ztekMdl = loadMdl(ztekFile);
+    const auto pMot = makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {ctr.x - 0.50f, 0.f, -0.38f}, 0.f, 90.f);
+    const auto motGrp = buildAndValidateMirroredPlacement(bot, asm0, pMot, ztekMdl, cat, true, true);
+    RA2_REQUIRE_EQ(motGrp.items.size(), size_t{4});
+    RA2_CHECK_MSG(motGrp.allValid, "Expected valid 4-way Z-Tek motor: " << motGrp.alert);
+    RA2_CHECK_NEAR(motGrp.items[0].comp.angle * kDeg, 90.f, 1e-2f);
+    RA2_CHECK_NEAR(motGrp.items[1].comp.angle * kDeg, 270.f, 1e-2f);
+    RA2_CHECK_NEAR(motGrp.items[2].comp.angle * kDeg, 90.f, 1e-2f);
+    RA2_CHECK_NEAR(motGrp.items[3].comp.angle * kDeg, 270.f, 1e-2f);
+    for (const auto& it : motGrp.items) bot.components.push_back(it.comp);
+
+    const ra2::AssembledBot asm4 = ra2::assembleBot(bot, cat, compDir);
+    int axleMId = -1, whlMountId = -1;
+    for (const auto& ap : listAttachPoints(ztekMdl)) if (ap.flags & kAttachAxleM) { axleMId = ap.id; break; }
+    for (const auto& ap : listAttachPoints(whlMdl)) if (ap.flags & kAttachAxleF) { whlMountId = ap.id; break; }
+    RA2_REQUIRE_GE(axleMId, 0);
+    RA2_REQUIRE_GE(whlMountId, 0);
+    const auto pWhl = makeAttachedPlacement("Wheel", whlFile, 1, axleMId, whlMountId, 0.f);
+    const auto whlGrp = buildAndValidateMirroredPlacement(bot, asm4, pWhl, whlMdl, cat, true, true);
+    RA2_REQUIRE_EQ(whlGrp.items.size(), size_t{4});
+    RA2_CHECK_MSG(whlGrp.allValid, "Expected valid 4-way attached MiniWheel: " << whlGrp.alert);
+    std::set<int> parents;
+    for (const auto& it : whlGrp.items) parents.insert(it.comp.parent);
+    RA2_CHECK_EQ(parents.size(), size_t{4});
+    ctx.setNote(fmtNote("ctrX=%.2f motors=%zu wheels=%zu", ctr.x, motGrp.items.size(), whlGrp.items.size()));
+}
+
+RA2_TEST(workshop, wiring_editor_and_io, StockAssets) {
+    using namespace ra2::wiring;
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    ScopedTempDir tmp("wiring");
+    const auto botPath = tmp / "wired.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "WireBot"));
+    const std::vector<ra2::BotPoint2> bp = {{300, 200}, {700, 200}, {700, 800}, {300, 800}};
+    const ra2::BotArmorSpec alum{1, 12.f, 200.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), bp, bp, 0.55f, alum, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    const size_t origSkinBytes = bot.components[0].chassisTga.size();
+    RA2_CHECK(!botHasControlBoard(bot));
+
+    const std::string cbFile = cat.canonicalFileFor("Components\\controlboard.txt");
+    const std::string ztekFile = cat.canonicalFileFor("Components\\ztek1.txt");
+    const std::string flipFile = cat.canonicalFileFor("Components\\burst motor.txt");
+    const ra2::GmfModel cbMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(cbFile));
+    const ra2::GmfModel ztekMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(ztekFile));
+    const ra2::GmfModel flipMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(flipFile));
+
+    bot.components.push_back(makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {0.f, 0.f, 0.f}, 0.f, 0.f));
+    bot.components.push_back(makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {-0.2f, 0.f, 0.f}, 0.f, 90.f));
+    const int spinIdx = static_cast<int>(bot.components.size()) - 1;
+    bot.components.push_back(makeChassisPlacement("BurstMotor", flipFile, defaultMountId(flipMdl), {0.2f, 0.f, 0.f}, 0.f, 0.f));
+    const int burstIdx = static_cast<int>(bot.components.size()) - 1;
+    RA2_REQUIRE(ra2::saveBotComponentsFile(botPath.string(), bot, 0));
+
+    RA2_CHECK(botHasControlBoard(bot));
+    RA2_CHECK(isWireableComponentType("SpinMotor"));
+    RA2_CHECK(isWireableComponentType("ServoMotor"));
+    RA2_CHECK(isWireableComponentType("BurstMotor"));
+    RA2_CHECK(isWireableComponentType("BurstPiston"));
+    RA2_CHECK(isWireableComponentType("ServoPiston"));
+    RA2_CHECK(isWireableComponentType("Steering"));
+    RA2_CHECK(!isWireableComponentType("Battery"));
+    RA2_CHECK(!isWireableComponentType("ControlBoard"));
+    RA2_CHECK_EQ(validActionsFor("SpinMotor", kCtrlSwitch).size(), size_t{2});
+    RA2_CHECK_EQ(validActionsFor("SpinMotor", kCtrlSwitch)[0], std::string("On/Off Clockwise"));
+    RA2_CHECK_EQ(validActionsFor("SpinMotor", kCtrlButton)[0], std::string("On Clockwise"));
+    RA2_CHECK_EQ(validActionsFor("SpinMotor", kCtrlAnalog)[0], std::string("Spin Clockwise"));
+    RA2_CHECK_EQ(validActionsFor("BurstMotor", kCtrlButton)[0], std::string("Fire"));
+    RA2_CHECK_EQ(validActionsFor("BurstPiston", kCtrlSwitch)[0], std::string("Fire"));
+    RA2_CHECK_EQ(validActionsFor("ServoPiston", kCtrlAnalog).size(), size_t{2});
+    RA2_CHECK_EQ(validActionsFor("Steering", kCtrlAnalog).size(), size_t{4});
+
+    // Add Switch (0,0), Button (1,0), Analog (2,0); duplicate cell rejected.
+    const int swIdx = addControl(bot, 0, 0, kCtrlSwitch, "Spinner", {44});
+    const int btIdx = addControl(bot, 1, 0, kCtrlButton, "Flip", {45});
+    const int anIdx = addControl(bot, 2, 0, kCtrlAnalog, "Drive", {200, 208});
+    RA2_REQUIRE_EQ(swIdx, 0);
+    RA2_REQUIRE_EQ(btIdx, 1);
+    RA2_REQUIRE_EQ(anIdx, 2);
+    RA2_CHECK_EQ(addControl(bot, 0, 0, kCtrlButton, "Dup", {57}), -1);
+
+    // Wire components.
+    setComponentControlLinks(bot, spinIdx, 0, 0, "On/Off Clockwise");
+    setComponentControlLinks(bot, spinIdx, 2, 0, "Spin Clockwise", "Spin Counter-clockwise");
+    setComponentControlLinks(bot, burstIdx, 1, 0, "Fire");
+    RA2_CHECK_EQ(getLinkAction(bot, spinIdx, 0, 0, 0), std::string("On/Off Clockwise"));
+    RA2_CHECK_EQ(getLinkAction(bot, spinIdx, 2, 0, 1), std::string("Spin Counter-clockwise"));
+
+    // Move Switch from (0,0) to (0,1) => its BotLink must remap.
+    RA2_REQUIRE(moveControlToCell(bot, swIdx, 0, 1));
+    RA2_CHECK_EQ(findControlAtCell(bot, 0, 0), -1);
+    RA2_CHECK_EQ(findControlAtCell(bot, 0, 1), swIdx);
+    RA2_CHECK_EQ(getLinkAction(bot, spinIdx, 0, 1, 0), std::string("On/Off Clockwise"));
+    RA2_CHECK_EQ(wiredComponentsForControl(bot, 0, 1).size(), size_t{1});
+
+    // Save & reload lossless round-trip (skin bytes untouched).
+    RA2_REQUIRE(ra2::saveBotWiringFile(botPath.string(), bot));
+    ra2::Bot reloaded = ra2::loadBotFile(botPath.string());
+    RA2_CHECK_EQ(reloaded.components[0].chassisTga.size(), origSkinBytes);
+    RA2_REQUIRE_EQ(reloaded.controls.size(), size_t{3});
+    RA2_CHECK_EQ(reloaded.controls[0].name, std::string("Spinner"));
+    RA2_CHECK_EQ(reloaded.controls[0].kind[0], 0);
+    RA2_CHECK_EQ(reloaded.controls[0].kind[1], 1);
+    RA2_CHECK_EQ(reloaded.controls[0].kind[2], kCtrlSwitch);
+    RA2_REQUIRE_EQ(reloaded.controls[0].keys.size(), size_t{1});
+    RA2_CHECK_EQ(reloaded.controls[0].keys[0], 44);
+    RA2_REQUIRE_EQ(reloaded.controls[2].keys.size(), size_t{2});
+    RA2_CHECK_EQ(reloaded.controls[2].keys[0], 200);
+    RA2_CHECK_EQ(reloaded.controls[2].keys[1], 208);
+    RA2_REQUIRE_EQ(reloaded.links.size(), size_t{4});
+    RA2_CHECK_EQ(getLinkAction(reloaded, spinIdx, 0, 1, 0), std::string("On/Off Clockwise"));
+    RA2_CHECK_EQ(getLinkAction(reloaded, spinIdx, 2, 0, 0), std::string("Spin Clockwise"));
+    RA2_CHECK_EQ(getLinkAction(reloaded, spinIdx, 2, 0, 1), std::string("Spin Counter-clockwise"));
+    RA2_CHECK_EQ(getLinkAction(reloaded, burstIdx, 1, 0, 0), std::string("Fire"));
+
+    // Delete Switch => prunes its 1 link while keeping Analog & Button links.
+    const int pruned = removeControl(reloaded, 0);
+    RA2_CHECK_EQ(pruned, 1);
+    RA2_REQUIRE_EQ(reloaded.controls.size(), size_t{2});
+    RA2_REQUIRE_EQ(reloaded.links.size(), size_t{3});
+    RA2_REQUIRE(ra2::saveBotWiringFile(botPath.string(), reloaded));
+    const ra2::Bot reloaded2 = ra2::loadBotFile(botPath.string());
+    RA2_CHECK_EQ(reloaded2.controls.size(), size_t{2});
+    RA2_CHECK_EQ(reloaded2.links.size(), size_t{3});
+    ctx.setNote(fmtNote("ctrls=%zu links=%zu pruned=%d", reloaded.controls.size(), reloaded.links.size(), pruned));
+}
+
+RA2_TEST(workshop, wiring_live_preview, StockAssets) {
+    using namespace ra2::wiring;
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    ScopedTempDir tmp("wireprev");
+    const auto botPath = tmp / "preview.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "PrevBot"));
+    const std::vector<ra2::BotPoint2> bp = {{300, 200}, {700, 200}, {700, 800}, {300, 800}};
+    const ra2::BotArmorSpec alum{1, 12.f, 200.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), bp, bp, 0.55f, alum, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    const std::string cbFile = cat.canonicalFileFor("Components\\controlboard.txt");
+    const std::string ztekFile = cat.canonicalFileFor("Components\\ztek1.txt");
+    const std::string whlFile = cat.canonicalFileFor("Components\\miniwheel.txt");
+    const std::string flipFile = cat.canonicalFileFor("Components\\burst motor.txt");
+    const std::string pistFile = cat.canonicalFileFor("Components\\burstpiston1.txt");
+
+    const ra2::GmfModel cbMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(cbFile));
+    const ra2::GmfModel ztekMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(ztekFile));
+    const ra2::GmfModel whlMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(whlFile));
+    const ra2::GmfModel flipMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(flipFile));
+
+    bot.components.push_back(makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {0.f, 0.f, 0.f}, 0.f, 0.f));
+    bot.components.push_back(makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {-0.2f, 0.f, 0.f}, 0.f, 90.f));
+    const int spinIdx = static_cast<int>(bot.components.size()) - 1;
+
+    int axleMId = -1, whlMountId = -1;
+    for (const auto& ap : listAttachPoints(ztekMdl)) if (ap.flags & kAttachAxleM) { axleMId = ap.id; break; }
+    for (const auto& ap : listAttachPoints(whlMdl)) if (ap.flags & kAttachAxleF) { whlMountId = ap.id; break; }
+    RA2_REQUIRE_GE(axleMId, 0);
+    RA2_REQUIRE_GE(whlMountId, 0);
+    bot.components.push_back(makeAttachedPlacement("Wheel", whlFile, spinIdx, axleMId, whlMountId, 0.f));
+    const int whlIdx = static_cast<int>(bot.components.size()) - 1;
+
+    auto flipComp = makeChassisPlacement("BurstMotor", flipFile, defaultMountId(flipMdl), {0.2f, 0.f, 0.f}, 0.f, 0.f);
+    flipComp.hasBurstLimits = true;
+    flipComp.burstStart = 0.f;
+    flipComp.burstEnd = 1.0f;
+    bot.components.push_back(std::move(flipComp));
+    const int burstIdx = static_cast<int>(bot.components.size()) - 1;
+
+    int pistIdx = -1;
+    if (!cat.modelFor(pistFile).empty()) {
+        const ra2::GmfModel pistMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(pistFile));
+        bot.components.push_back(makeChassisPlacement("BurstPiston", pistFile, defaultMountId(pistMdl), {0.f, 0.f, 0.25f}, 0.f, 0.f));
+        pistIdx = static_cast<int>(bot.components.size()) - 1;
+    }
+
+    const ra2::AssembledBot asmBot = ra2::assembleBot(bot, cat, compDir);
+    RA2_REQUIRE(addControl(bot, 0, 0, kCtrlSwitch, "SpinSw", {44}) == 0);
+    RA2_REQUIRE(addControl(bot, 1, 0, kCtrlAnalog, "SpinAn", {200, 208}) == 1);
+    RA2_REQUIRE(addControl(bot, 2, 0, kCtrlButton, "FlipBt", {45}) == 2);
+    setComponentControlLinks(bot, spinIdx, 0, 0, "On/Off Clockwise");
+    setComponentControlLinks(bot, spinIdx, 1, 0, "Spin Clockwise", "Spin Counter-clockwise");
+    setComponentControlLinks(bot, burstIdx, 2, 0, "Fire");
+    if (pistIdx >= 0) {
+        RA2_REQUIRE(addControl(bot, 2, 1, kCtrlButton, "PistBt", {46}) == 3);
+        setComponentControlLinks(bot, pistIdx, 2, 1, "Fire");
+    }
+
+    WiringPreviewPose pose;
+    std::vector<ra2::Mat4> bodyD, moveD;
+    std::vector<std::vector<ra2::Mat4>> hubD;
+    auto matDiff = [](const ra2::Mat4& a, const ra2::Mat4& b) {
+        float d = 0.f;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                d = std::max(d, std::fabs(a.m[r][c] - b.m[r][c]));
+        return d;
+    };
+
+    // 1. Spin-up inertia & coasting: SpinMotor ramps smoothly to rated speed (not clamped to 18) and coasts on release.
+    const ra2::ComponentStats* ztekSt = cat.statsFor(ztekFile);
+    const float ratedSpin = (ztekSt && ztekSt->speed > 0.f) ? ztekSt->speed : 24.f;
+    pose.prepare(bot, asmBot, cat);
+    std::map<int, float> sig{{controlSignalKey(0, 0), 1.f}};
+    pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+    const float vEarly = pose.angVel[spinIdx];
+    RA2_CHECK_GT(vEarly, 0.f);
+    RA2_CHECK_LT(vEarly, ratedSpin);  // inertia prevents instantaneous jump to rated speed
+    for (int i = 0; i < 150; ++i) pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+    RA2_CHECK_GT(pose.angVel[spinIdx], vEarly);
+    RA2_CHECK_NEAR(pose.angVel[spinIdx], ratedSpin, 0.25f);
+    RA2_CHECK_GT(pose.angle[spinIdx], 0.5f);
+    pose.computePartDeltas(bot, asmBot, cat, bodyD, moveD, hubD);
+    RA2_CHECK_LT(matDiff(bodyD[spinIdx], ra2::Mat4{}), 1e-4f);
+    RA2_CHECK_GT(matDiff(moveD[spinIdx], ra2::Mat4{}), 1e-2f);
+    RA2_CHECK_LT(matDiff(bodyD[whlIdx], moveD[spinIdx]), 1e-4f);
+
+    // Release Switch -> coasts down gradually rather than snapping immediately to zero.
+    sig.clear();
+    pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+    RA2_CHECK_GT(pose.angVel[spinIdx], 0.1f);
+    RA2_CHECK_LT(pose.angVel[spinIdx], ratedSpin);
+
+    // 2. Analog -1 (Counter-clockwise) -> SpinMotor reverses direction.
+    const float angAfterCw = pose.angle[spinIdx];
+    sig = {{controlSignalKey(1, 0), -1.f}};
+    for (int i = 0; i < 150; ++i) pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+    RA2_CHECK_LT(pose.angVel[spinIdx], 0.f);
+    RA2_CHECK_LT(pose.angle[spinIdx], angAfterCw);
+
+    // 3. True one-shot BurstMotor cycle (Idle -> Firing -> Holding -> Retracting -> Idle) even if key is released after 1 frame.
+    sig = {{controlSignalKey(2, 0), 1.f}};
+    pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+    RA2_CHECK(pose.justFired[burstIdx]);
+    RA2_CHECK_EQ(static_cast<int>(pose.burstState[burstIdx]), static_cast<int>(PreviewBurstState::Firing));
+    sig.clear();
+    bool hitHolding = false, hitRetracting = false;
+    for (int i = 0; i < 120; ++i) {
+        pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+        if (pose.burstState[burstIdx] == PreviewBurstState::Holding) hitHolding = true;
+        if (pose.burstState[burstIdx] == PreviewBurstState::Retracting) hitRetracting = true;
+    }
+    RA2_CHECK(hitHolding);
+    RA2_CHECK(hitRetracting);
+    RA2_CHECK_EQ(static_cast<int>(pose.burstState[burstIdx]), static_cast<int>(PreviewBurstState::Idle));
+    RA2_CHECK_NEAR(pose.angle[burstIdx], 0.0f, 1e-2f);
+
+    // 4. True one-shot BurstPiston cycle with cooldown.
+    RA2_REQUIRE_GE(pistIdx, 0);
+    sig = {{controlSignalKey(2, 1), 1.f}};
+    pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+    RA2_CHECK(pose.justFired[pistIdx]);
+    RA2_CHECK_EQ(static_cast<int>(pose.burstState[pistIdx]), static_cast<int>(PreviewBurstState::Firing));
+    float maxSlide = 0.f;
+    sig.clear();
+    for (int i = 0; i < 120; ++i) {
+        pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+        maxSlide = std::max(maxSlide, pose.slidePos[pistIdx]);
+    }
+    RA2_CHECK_GT(maxSlide, 0.1f);
+    RA2_CHECK_EQ(static_cast<int>(pose.burstState[pistIdx]), static_cast<int>(PreviewBurstState::Idle));
+    RA2_CHECK_NEAR(pose.slidePos[pistIdx], 0.f, 1e-2f);
+
+    ctx.setNote(fmtNote("I=%.3f ratedW=%.1f maxSlide=%.2f", pose.inertia[spinIdx], ratedSpin, maxSlide));
+}
+
+RA2_TEST(workshop, chassis_point_coords, Unit) {
+    using namespace ra2::chassis;
+
+    // 1. Open freeform polyline: valid edit succeeds; out-of-range, too-close, and self-crossing rejected.
+    {
+        std::vector<ra2::BotPoint2> bot = {{200, 200}, {600, 200}, {600, 500}, {300, 500}};
+        std::vector<ra2::BotPoint2> top;
+        std::string err;
+
+        RA2_CHECK(trySetOutlinePoint(bot, top, false, false, 3, {250.4f, 520.6f}, &err));
+        RA2_CHECK_NEAR(bot[3].x, 250.f, 1e-4f);
+        RA2_CHECK_NEAR(bot[3].y, 521.f, 1e-4f);
+
+        const auto snap = bot;
+        err.clear();
+        RA2_CHECK(!trySetOutlinePoint(bot, top, false, false, 0, {-10.f, 200.f}, &err));
+        RA2_CHECK(!err.empty());
+        RA2_CHECK_EQ(bot[0].x, snap[0].x);
+
+        err.clear();
+        RA2_CHECK(!trySetOutlinePoint(bot, top, false, false, 0, {1050.f, 200.f}, &err));
+        RA2_CHECK(!err.empty());
+        RA2_CHECK_EQ(bot[0].x, snap[0].x);
+
+        // Too close to vertex 1 (600, 200).
+        err.clear();
+        RA2_CHECK(!trySetOutlinePoint(bot, top, false, false, 0, {550.f, 200.f}, &err));
+        RA2_CHECK(!err.empty());
+        RA2_CHECK_EQ(bot[0].x, snap[0].x);
+
+        // Move vertex 3 across segment (0)-(1) to create a crossing open polyline.
+        err.clear();
+        RA2_CHECK(!trySetOutlinePoint(bot, top, false, false, 3, {400.f, 100.f}, &err));
+        RA2_CHECK(!err.empty());
+        RA2_CHECK_EQ(bot[3].x, snap[3].x);
+        RA2_CHECK_EQ(bot[3].y, snap[3].y);
+    }
+
+    // 2. Closed Step 1 baseplate: valid edit shifts both bottomBp[i] and topBp[i]; invalid leaves both unchanged.
+    {
+        std::vector<ra2::BotPoint2> bot = {{300, 200}, {700, 200}, {700, 800}, {300, 800}};
+        std::vector<ra2::BotPoint2> top = bot;
+        std::string err;
+
+        RA2_REQUIRE(trySetOutlinePoint(bot, top, true, false, 1, {760.f, 240.f}, &err));
+        RA2_CHECK_NEAR(bot[1].x, 760.f, 1e-4f);
+        RA2_CHECK_NEAR(bot[1].y, 240.f, 1e-4f);
+        RA2_CHECK_NEAR(top[1].x, 760.f, 1e-4f);
+        RA2_CHECK_NEAR(top[1].y, 240.f, 1e-4f);
+        RA2_CHECK(validateOutlinePair(bot, top));
+
+        const auto snapB = bot;
+        const auto snapT = top;
+        err.clear();
+        // Self-crossing / invalid baseplate edit leaves both plates unchanged.
+        RA2_CHECK(!trySetOutlinePoint(bot, top, true, false, 1, {100.f, 900.f}, &err));
+        RA2_CHECK(!err.empty());
+        for (size_t i = 0; i < bot.size(); ++i) {
+            RA2_CHECK_NEAR(bot[i].x, snapB[i].x, 1e-4f);
+            RA2_CHECK_NEAR(bot[i].y, snapB[i].y, 1e-4f);
+            RA2_CHECK_NEAR(top[i].x, snapT[i].x, 1e-4f);
+            RA2_CHECK_NEAR(top[i].y, snapT[i].y, 1e-4f);
+        }
+    }
+
+    // 3. Closed Step 2 topplate: valid inward wedge edit moves only topBp; excessive twist/crossing/OOB rejected.
+    {
+        std::vector<ra2::BotPoint2> bot = {{300, 200}, {700, 200}, {700, 800}, {300, 800}};
+        std::vector<ra2::BotPoint2> top = bot;
+        std::string err;
+
+        // Moving (300, 200) -> (300, 400) bends edge (0)-(1) by atan(200/400) = 26.57 deg (< 30 deg).
+        RA2_REQUIRE(trySetOutlinePoint(bot, top, true, true, 0, {300.f, 400.f}, &err));
+        RA2_CHECK_NEAR(top[0].x, 300.f, 1e-4f);
+        RA2_CHECK_NEAR(top[0].y, 400.f, 1e-4f);
+        RA2_CHECK_NEAR(bot[0].x, 300.f, 1e-4f);
+        RA2_CHECK_NEAR(bot[0].y, 200.f, 1e-4f);
+
+        const auto snapT = top;
+        err.clear();
+        // Excessive twist: atan(350/400) = 41.2 deg (> 30 deg).
+        RA2_CHECK(!trySetOutlinePoint(bot, top, true, true, 0, {300.f, 550.f}, &err));
+        RA2_CHECK(!err.empty());
+        RA2_CHECK_NEAR(top[0].y, snapT[0].y, 1e-4f);
+
+        err.clear();
+        // Crossing top outline.
+        RA2_CHECK(!trySetOutlinePoint(bot, top, true, true, 0, {800.f, 900.f}, &err));
+        RA2_CHECK(!err.empty());
+        RA2_CHECK_NEAR(top[0].x, snapT[0].x, 1e-4f);
+
+        err.clear();
+        // Out of bounds.
+        RA2_CHECK(!trySetOutlinePoint(bot, top, true, true, 0, {300.f, -5.f}, &err));
+        RA2_CHECK(!err.empty());
+        RA2_CHECK_NEAR(top[0].y, snapT[0].y, 1e-4f);
+    }
+
+    ctx.setNote("open+step1+step2 verified");
+}
+
+RA2_TEST(workshop, paint_shop_core, StockAssets) {
+    using namespace ra2::paint;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+
+    // 1. Asset library scanning.
+    const PaintLibrary lib = scanPaintLibrary(ctx.env.stockRoot);
+    RA2_CHECK_GT(lib.textureFills.size(), size_t{10});
+    RA2_CHECK_GT(lib.surfaceLayers.size(), size_t{4});
+    RA2_CHECK_EQ(lib.edgeStyles.size(), size_t{9});
+    RA2_CHECK_GT(lib.decals.size(), size_t{10});
+
+    const EdgeStyle* notches = nullptr;
+    for (const auto& es : lib.edgeStyles) {
+        if (es.name == "notches.tga") { notches = &es; break; }
+    }
+    RA2_REQUIRE(notches != nullptr);
+    RA2_CHECK_NEAR(notches->lengthRatio, 0.1f, 1e-4f);
+    RA2_CHECK_NEAR(notches->widthPx, 5.f, 1e-4f);
+
+    // 2. Stock Bot0.bot retains UV polygons, UV rects, and face groups.
+    const std::filesystem::path bot0Path = ctx.env.stockRoot / "Teams" / "Team3" / "Bot0.bot";
+    if (std::filesystem::exists(bot0Path)) {
+        const ra2::Bot b0 = ra2::loadBotFile(bot0Path.string());
+        RA2_REQUIRE(!b0.components.empty());
+        RA2_CHECK_GT(b0.components[0].uvPolys.size(), size_t{2});
+        RA2_CHECK_GT(b0.components[0].uvRects.size(), size_t{2});
+        RA2_CHECK_GT(b0.components[0].faceGroups.size(), size_t{2});
+    }
+
+    // Freshly built chassis in temp dir.
+    ScopedTempDir tmp("paintshop");
+    const auto botPath = tmp / "paintbot.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "PaintBot"));
+    const std::vector<ra2::BotPoint2> bp = {{300, 200}, {700, 200}, {700, 800}, {300, 800}};
+    const ra2::BotArmorSpec alum{1, 12.f, 200.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), bp, bp, 0.55f, alum, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    RA2_REQUIRE(!bot.components.empty());
+    const ra2::BotComponent& ch = bot.components[0];
+    RA2_REQUIRE_EQ(ch.uvPolys.size(), size_t{6});
+    RA2_REQUIRE_EQ(ch.uvRects.size(), size_t{6});
+    RA2_REQUIRE_GT(ch.faceGroups.size(), size_t{0});
+
+    const ChassisPanelInfo panels = buildChassisPanels(ch);
+    RA2_REQUIRE_EQ(panels.uvRects.size(), size_t{6});
+
+    // 3. Raycast top panel (from above) and side panel (from +X side).
+    const auto hitTop = raycastChassisMesh(ch, panels, {0.f, 3.f, 0.f}, {0.f, -1.f, 0.f});
+    RA2_REQUIRE(hitTop.hit);
+    RA2_CHECK_EQ(hitTop.panelIdx, 1);
+    RA2_CHECK_GT(hitTop.u, 0.f);
+    RA2_CHECK_LT(hitTop.u, 1.f);
+    RA2_CHECK_GT(hitTop.v, 0.f);
+    RA2_CHECK_LT(hitTop.v, 1.f);
+
+    const auto hitSide = raycastChassisMesh(ch, panels, {3.f, 0.25f, 0.f}, {-1.f, 0.f, 0.f});
+    RA2_REQUIRE(hitSide.hit);
+    RA2_CHECK_GE(hitSide.panelIdx, 2);
+
+    // 4. Color Fill modifies only the target panel; Texture Fill & Surface Layers load and apply cleanly.
+    RgbaImage canvas = loadChassisCanvas(ch.chassisTga);
+    RA2_REQUIRE_EQ(canvas.w, kChassisTexSize);
+    RA2_REQUIRE_EQ(canvas.h, kChassisTexSize);
+    RA2_CHECK_EQ(canvas.px[3], static_cast<uint8_t>(255));  // forced opaque from stock A=0
+
+    const auto rcTop = panels.uvRects[1];
+    const auto rcSide = panels.uvRects[hitSide.panelIdx];
+    const int topCx = (rcTop[0] + rcTop[2]) / 2;
+    const int topCy = (rcTop[1] + rcTop[3]) / 2;
+    const int sideCx = (rcSide[0] + rcSide[2]) / 2;
+    const int sideCy = (rcSide[1] + rcSide[3]) / 2;
+
+    applyColorFillPanel(canvas, panels, 1, {200, 40, 20});
+    const size_t topOff = (static_cast<size_t>(topCy) * canvas.w + topCx) * 4u;
+    const size_t sideOff = (static_cast<size_t>(sideCy) * canvas.w + sideCx) * 4u;
+    RA2_CHECK_EQ(canvas.px[topOff + 0], static_cast<uint8_t>(200));
+    RA2_CHECK_EQ(canvas.px[topOff + 1], static_cast<uint8_t>(40));
+    RA2_CHECK_EQ(canvas.px[topOff + 2], static_cast<uint8_t>(20));
+    RA2_CHECK_EQ(canvas.px[sideOff + 0], static_cast<uint8_t>(255));  // untouched
+
+    // Texture fill + surface layer on stock files.
+    RgbaImage texImg, surfImg;
+    RA2_REQUIRE(loadImageFile(lib.textureFills[0].fullPath, texImg));
+    RA2_REQUIRE(loadImageFile(lib.surfaceLayers[0].fullPath, surfImg));
+    applyTextureFillPanel(canvas, panels, hitSide.panelIdx, texImg);
+    applySurfaceLayerPanel(canvas, panels, hitSide.panelIdx, surfImg);
+
+    // 5. Edge Line (notches.tga) alters perimeter of panel 1 without modifying its interior center.
+    RgbaImage notchImg;
+    RA2_REQUIRE(loadImageFile(notches->tgaPath, notchImg));
+    const RgbaImage beforeEdge = canvas;
+    applyEdgeLinePanel(canvas, panels, 1, *notches, notchImg);
+    RA2_CHECK_EQ(canvas.px[topOff + 0], beforeEdge.px[topOff + 0]);
+    RA2_CHECK_EQ(canvas.px[topOff + 1], beforeEdge.px[topOff + 1]);
+    RA2_CHECK_EQ(canvas.px[topOff + 2], beforeEdge.px[topOff + 2]);
+    int edgeDiff = 0;
+    for (int y = rcTop[1]; y <= rcTop[3]; ++y) {
+        for (int x = rcTop[0]; x <= rcTop[2]; ++x) {
+            const size_t o = (static_cast<size_t>(y) * canvas.w + x) * 4u;
+            if (canvas.px[o] != beforeEdge.px[o] || canvas.px[o + 1] != beforeEdge.px[o + 1] ||
+                canvas.px[o + 2] != beforeEdge.px[o + 2]) ++edgeDiff;
+        }
+    }
+    RA2_CHECK_GT(edgeDiff, 20);
+
+    // 6. Decal (Hexes.tga) stamps clipped strictly inside target panel's uvRect.
+    const LibraryItem* hexes = nullptr;
+    for (const auto& d : lib.decals) {
+        if (d.name == "Hexes.tga") { hexes = &d; break; }
+    }
+    RA2_REQUIRE(hexes != nullptr);
+    RgbaImage hexImg;
+    RA2_REQUIRE(loadImageFile(hexes->fullPath, hexImg));
+    const RgbaImage beforeDecal = canvas;
+    applyDecal(canvas, panels, 1, static_cast<float>(rcTop[0]), static_cast<float>(rcTop[1]), 0.8f, hexImg, 0.f);
+    int outsideDiff = 0, insideDiff = 0;
+    for (int y = 0; y < canvas.h; ++y) {
+        for (int x = 0; x < canvas.w; ++x) {
+            const size_t o = (static_cast<size_t>(y) * canvas.w + x) * 4u;
+            const bool diff = (canvas.px[o] != beforeDecal.px[o] || canvas.px[o + 1] != beforeDecal.px[o + 1] ||
+                               canvas.px[o + 2] != beforeDecal.px[o + 2]);
+            if (!diff) continue;
+            const bool inRc = (x >= rcTop[0] && x <= rcTop[2] && y >= rcTop[1] && y <= rcTop[3]);
+            if (inRc) ++insideDiff;
+            else ++outsideDiff;
+        }
+    }
+    RA2_CHECK_GT(insideDiff, 20);
+    RA2_CHECK_EQ(outsideDiff, 0);
+
+    // 7. Export Paint Template -> writeBmp24File -> importCustomPaint round-trip.
+    const auto tmplPath = tmp / "template.bmp";
+    RA2_REQUIRE(exportPaintTemplate(tmplPath.string(), panels, nullptr));
+    RgbaImage reimp;
+    RA2_REQUIRE(importCustomPaint(tmplPath.string(), reimp));
+    RA2_CHECK_EQ(reimp.w, kChassisTexSize);
+    RA2_CHECK_EQ(reimp.h, kChassisTexSize);
+    int greenPx = 0, redPx = 0;
+    for (size_t i = 0; i < reimp.px.size(); i += 4u) {
+        if (reimp.px[i] > 200 && reimp.px[i + 1] < 40 && reimp.px[i + 2] < 40) ++redPx;
+        if (reimp.px[i + 1] > 200 && reimp.px[i] < 40 && reimp.px[i + 2] < 40) ++greenPx;
+    }
+    RA2_CHECK_GT(redPx, 10000);
+    RA2_CHECK_GT(greenPx, 500);
+
+    // 8. Whole-canvas stretch parity vs per-panel stretch.
+    {
+        RgbaImage grad;
+        grad.w = 2; grad.h = 2;
+        grad.px = {
+            255,   0,   0, 255,    0, 255,   0, 255,
+              0,   0, 255, 255,  255, 255,   0, 255,
+        };
+        RgbaImage allCanvas = loadChassisCanvas({});
+        applyColorFillAll(allCanvas, panels, {12, 34, 56});
+        RA2_CHECK_EQ(allCanvas.px[0], static_cast<uint8_t>(12));
+        RA2_CHECK_EQ(allCanvas.px[1], static_cast<uint8_t>(34));
+        RA2_CHECK_EQ(allCanvas.px[2], static_cast<uint8_t>(56));
+        const size_t lastOff = (static_cast<size_t>(allCanvas.h - 1) * allCanvas.w + (allCanvas.w - 1)) * 4u;
+        RA2_CHECK_EQ(allCanvas.px[lastOff + 0], static_cast<uint8_t>(12));
+
+        // applyTextureFillAll stretches full texture over 0..255 (corners match grad corners, including (0,0)).
+        applyTextureFillAll(allCanvas, panels, grad);
+        RA2_CHECK_EQ(allCanvas.px[0], static_cast<uint8_t>(255));
+        RA2_CHECK_EQ(allCanvas.px[1], static_cast<uint8_t>(0));
+        RA2_CHECK_EQ(allCanvas.px[lastOff + 0], static_cast<uint8_t>(255));
+        RA2_CHECK_EQ(allCanvas.px[lastOff + 1], static_cast<uint8_t>(255));
+        RA2_CHECK_EQ(allCanvas.px[lastOff + 2], static_cast<uint8_t>(0));
+
+        // applyTextureFillPanel stretches full texture over only the panel's uvRect without altering (0,0).
+        RgbaImage panelCanvas = loadChassisCanvas({});
+        applyTextureFillPanel(panelCanvas, panels, 1, grad);
+        RA2_CHECK_EQ(panelCanvas.px[0], static_cast<uint8_t>(255));
+        RA2_CHECK_EQ(panelCanvas.px[1], static_cast<uint8_t>(255));
+        RA2_CHECK_EQ(panelCanvas.px[2], static_cast<uint8_t>(255));
+        const size_t pTL = (static_cast<size_t>(rcTop[1]) * panelCanvas.w + rcTop[0]) * 4u;
+        const size_t pBR = (static_cast<size_t>(rcTop[3]) * panelCanvas.w + rcTop[2]) * 4u;
+        RA2_CHECK_EQ(panelCanvas.px[pTL + 0], static_cast<uint8_t>(255));
+        RA2_CHECK_EQ(panelCanvas.px[pTL + 1], static_cast<uint8_t>(0));
+        RA2_CHECK_EQ(panelCanvas.px[pBR + 0], static_cast<uint8_t>(255));
+        RA2_CHECK_EQ(panelCanvas.px[pBR + 1], static_cast<uint8_t>(255));
+        RA2_CHECK_EQ(panelCanvas.px[pBR + 2], static_cast<uint8_t>(0));
+    }
+
+    // 9. Encode & persist painted skin into .bot via updateBotOverviewFile.
+    const std::vector<uint8_t> newTga = encodeChassisTga(canvas);
+    RA2_REQUIRE(ra2::updateBotOverviewFile(botPath.string(), "PaintBot", 0, 0.f, nullptr, nullptr, &newTga));
+    const ra2::Bot reloaded = ra2::loadBotFile(botPath.string());
+    const RgbaImage reloadedCanvas = loadChassisCanvas(reloaded.components[0].chassisTga);
+    RA2_CHECK_EQ(reloadedCanvas.px[topOff + 0], canvas.px[topOff + 0]);
+    RA2_CHECK_EQ(reloadedCanvas.px[topOff + 1], canvas.px[topOff + 1]);
+    RA2_CHECK_EQ(reloadedCanvas.px[topOff + 2], canvas.px[topOff + 2]);
+
+    ctx.setNote(fmtNote("edges=%zu edgeDiff=%d decalIn=%d green=%d", lib.edgeStyles.size(), edgeDiff, insideDiff, greenPx));
+}
+
+RA2_TEST(workshop, subtree_transform, StockAssets) {
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    // Spacious chassis: X, Z in [-0.88..0.88], height 0.90m so a multi-level tower moves freely inside.
+    ScopedTempDir tmp("subtreexf");
+    const auto botPath = tmp / "super.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "SuperBot"));
+    const std::vector<ra2::BotPoint2> bp = {{100, 100}, {900, 100}, {900, 900}, {100, 900}};
+    const ra2::BotArmorSpec alum{1, 12.f, 200.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), bp, bp, 0.90f, alum, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    auto loadMdl = [&](const std::string& cf) -> ra2::GmfModel {
+        return ra2::loadGmfFile(compDir + "/" + cat.modelFor(cf));
+    };
+
+    const std::string ztekFile = cat.canonicalFileFor("Components\\ztek1.txt");
+    const std::string whlFile = cat.canonicalFileFor("Components\\miniwheel.txt");
+    const std::string batFile = cat.canonicalFileFor("Components\\supervolt battery.txt");
+    const std::string braceFile = cat.canonicalFileFor("Components\\angle_bracket.txt");
+    const ra2::GmfModel ztekMdl = loadMdl(ztekFile);
+    const ra2::GmfModel whlMdl = loadMdl(whlFile);
+    const ra2::GmfModel batMdl = loadMdl(batFile);
+
+    // 1. Anchor (parent 0) -> child extender or motor -> grandchild wheel, plus obstacle battery elsewhere.
+    const std::string extFile = cat.modelFor("Components\\short_extender.txt").empty()
+        ? cat.canonicalFileFor("Components\\t_bar.txt")
+        : cat.canonicalFileFor("Components\\short_extender.txt");
+    int anchorIdx = -1, childIdx = -1, grandIdx = -1;
+
+    // Place anchor Z-Tek at (-0.25, 0, -0.20) height 0.05, facing 0 deg.
+    bot.components.push_back(makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {-0.25f, 0.f, -0.20f}, 0.05f, 0.f));
+    anchorIdx = static_cast<int>(bot.components.size()) - 1;
+
+    // Attach wheel onto Z-Tek axle (child).
+    int ztekAxleM = -1, whlAxleF = -1;
+    for (const auto& ap : listAttachPoints(ztekMdl)) if (ap.flags & kAttachAxleM) { ztekAxleM = ap.id; break; }
+    for (const auto& ap : listAttachPoints(whlMdl)) if (ap.flags & kAttachAxleF) { whlAxleF = ap.id; break; }
+    RA2_REQUIRE_GE(ztekAxleM, 0);
+    RA2_REQUIRE_GE(whlAxleF, 0);
+
+    // Optional 3-level chain via an extender if available with both GenericF & GenericM (or AxleM).
+    std::string chosenExtFile;
+    int extMountF = -1, extMountOut = -1;
+    for (const char* cand : {"Components\\angle_bracket.txt", "Components\\short_t.txt", "Components\\ext_short.txt", "Components\\rightangle_drive.txt"}) {
+        const std::string cf = cat.canonicalFileFor(cand);
+        if (cf.empty() || cat.modelFor(cf).empty()) continue;
+        const ra2::GmfModel em = loadMdl(cf);
+        int mf = -1, mo = -1;
+        for (const auto& ap : listAttachPoints(em)) {
+            if (mf < 0 && (ap.flags & kAttachGenericF)) mf = ap.id;
+            if (mo < 0 && (ap.flags & (kAttachAxleM | kAttachGenericM))) mo = ap.id;
+        }
+        if (mf >= 0 && mo >= 0 && mf != mo) {
+            chosenExtFile = cf; extMountF = mf; extMountOut = mo; break;
+        }
+    }
+    if (!chosenExtFile.empty()) {
+        int anchorGenM = -1;
+        for (const auto& ap : listAttachPoints(ztekMdl)) if (ap.flags & kAttachGenericM) { anchorGenM = ap.id; break; }
+        if (anchorGenM >= 0) {
+            bot.components.push_back(makeAttachedPlacement("Extender", chosenExtFile, anchorIdx, anchorGenM, extMountF, 0.f));
+            childIdx = static_cast<int>(bot.components.size()) - 1;
+            const ra2::GmfModel em = loadMdl(chosenExtFile);
+            int extOutFlag = -1;
+            for (const auto& ap : listAttachPoints(em)) if (ap.id == extMountOut) extOutFlag = static_cast<int>(ap.flags);
+            if (extOutFlag & kAttachAxleM) {
+                bot.components.push_back(makeAttachedPlacement("Wheel", whlFile, childIdx, extMountOut, whlAxleF, 0.f));
+                grandIdx = static_cast<int>(bot.components.size()) - 1;
+            }
+        }
+    }
+    if (childIdx < 0) {
+        // Fallback 2-part motor+wheel tower (always available in Stock).
+        bot.components.push_back(makeAttachedPlacement("Wheel", whlFile, anchorIdx, ztekAxleM, whlAxleF, 0.f));
+        childIdx = static_cast<int>(bot.components.size()) - 1;
+    }
+
+    // Separate obstacle battery at (+0.55, 0, +0.45).
+    bot.components.push_back(makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {0.55f, 0.f, 0.45f}, 0.f, 0.f));
+    const int obsIdx = static_cast<int>(bot.components.size()) - 1;
+    (void)braceFile; (void)extFile;
+
+    const ra2::AssembledBot asm0 = ra2::assembleBot(bot, cat, compDir);
+    const std::vector<int> sub = collectComponentSubtree(bot, anchorIdx);
+    const size_t expectedSub = (grandIdx >= 0) ? size_t{3} : size_t{2};
+    RA2_REQUIRE_EQ(sub.size(), expectedSub);
+    RA2_CHECK_EQ(sub[0], anchorIdx);
+    RA2_CHECK_EQ(sub[1], childIdx);
+    if (grandIdx >= 0) RA2_CHECK_EQ(sub[2], grandIdx);
+
+    // 2. Gizmo frame check.
+    const ComponentGizmoFrame fAnchor = computeComponentGizmoFrame(bot, asm0, anchorIdx);
+    RA2_REQUIRE(fAnchor.valid);
+    RA2_CHECK(fAnchor.canTranslate);
+    RA2_CHECK_NEAR(fAnchor.rotAxis.x, 0.f, 1e-4f);
+    RA2_CHECK_NEAR(fAnchor.rotAxis.y, 1.f, 1e-4f);
+    RA2_CHECK_NEAR(fAnchor.rotAxis.z, 0.f, 1e-4f);
+    RA2_CHECK_EQ(fAnchor.subtreeCount, static_cast<int>(expectedSub));
+
+    const ComponentGizmoFrame fChild = computeComponentGizmoFrame(bot, asm0, childIdx);
+    RA2_REQUIRE(fChild.valid);
+    RA2_CHECK(!fChild.canTranslate);
+
+    auto worldPos = [](const ra2::AssembledBot& a, int idx) -> ra2::Vec3 {
+        for (const auto& p : a.parts) {
+            if (p.componentIndex == idx) return {p.world.m[3][0], p.world.m[3][1], p.world.m[3][2]};
+        }
+        return {};
+    };
+    auto worldMat = [](const ra2::AssembledBot& a, int idx) -> ra2::Mat4 {
+        for (const auto& p : a.parts) if (p.componentIndex == idx) return p.world;
+        return {};
+    };
+
+    const ra2::Vec3 anchor0 = worldPos(asm0, anchorIdx);
+    const ra2::Vec3 child0 = worldPos(asm0, childIdx);
+    const ra2::Vec3 grand0 = (grandIdx >= 0) ? worldPos(asm0, grandIdx) : ra2::Vec3{};
+    const ra2::Vec3 obs0 = worldPos(asm0, obsIdx);
+
+    // 3. Preview delta consistency check: origWorld * delta == previewWorld.
+    const ra2::Vec3 dxVec{0.20f, 0.f, -0.15f};
+    const float newH = 0.25f;
+    const SubtreeTransformPreview pv = computeSubtreeTransformPreview(
+        bot, asm0, anchorIdx, {-0.25f + dxVec.x, 0.f, -0.20f + dxVec.z}, newH, 0.f, cat);
+    RA2_REQUIRE_MSG(pv.valid, "Expected valid translation preview: " << pv.alert);
+    const ra2::Mat4 origM = worldMat(asm0, childIdx);
+    const ra2::Mat4 prod = origM * pv.partDeltas[static_cast<size_t>(childIdx)];
+    RA2_CHECK_NEAR(prod.m[3][0], child0.x + dxVec.x, 1e-3f);
+    RA2_CHECK_NEAR(prod.m[3][1], child0.y + (newH - 0.05f), 1e-3f);
+    RA2_CHECK_NEAR(prod.m[3][2], child0.z + dxVec.z, 1e-3f);
+
+    // 4. Commit valid translation -> ALL subtree parts shift exactly, obstacle stays put.
+    std::string err;
+    RA2_REQUIRE_MSG(tryTransformComponentSubtree(
+        bot, asm0, anchorIdx, {-0.25f + dxVec.x, 0.f, -0.20f + dxVec.z}, newH, 0.f, cat,
+        ra2::chassis::kAngleLockStepDeg, &err), err);
+    const ra2::AssembledBot asm1 = ra2::assembleBot(bot, cat, compDir);
+    const ra2::Vec3 anchor1 = worldPos(asm1, anchorIdx);
+    const ra2::Vec3 child1 = worldPos(asm1, childIdx);
+    const ra2::Vec3 obs1 = worldPos(asm1, obsIdx);
+    RA2_CHECK_NEAR(anchor1.x - anchor0.x, dxVec.x, 1e-3f);
+    RA2_CHECK_NEAR(anchor1.y - anchor0.y, newH - 0.05f, 1e-3f);
+    RA2_CHECK_NEAR(anchor1.z - anchor0.z, dxVec.z, 1e-3f);
+    RA2_CHECK_NEAR(child1.x - child0.x, dxVec.x, 1e-3f);
+    RA2_CHECK_NEAR(child1.y - child0.y, newH - 0.05f, 1e-3f);
+    RA2_CHECK_NEAR(child1.z - child0.z, dxVec.z, 1e-3f);
+    if (grandIdx >= 0) {
+        const ra2::Vec3 grand1 = worldPos(asm1, grandIdx);
+        RA2_CHECK_NEAR(grand1.x - grand0.x, dxVec.x, 1e-3f);
+        RA2_CHECK_NEAR(grand1.y - grand0.y, newH - 0.05f, 1e-3f);
+        RA2_CHECK_NEAR(grand1.z - grand0.z, dxVec.z, 1e-3f);
+    }
+    RA2_CHECK_NEAR(obs1.x, obs0.x, 1e-4f);
+    RA2_CHECK_NEAR(obs1.z, obs0.z, 1e-4f);
+
+    // 5. Valid +90 deg rotation preserves child distance from anchor pivot.
+    const float distBefore = std::hypot(child1.x - bot.components[anchorIdx].pos.x,
+                                        child1.z - bot.components[anchorIdx].pos.z);
+    err.clear();
+    RA2_REQUIRE_MSG(tryTransformComponentSubtree(
+        bot, asm1, anchorIdx, bot.components[anchorIdx].pos, bot.components[anchorIdx].height, 90.f, cat,
+        ra2::chassis::kAngleLockStepDeg, &err), err);
+    const ra2::AssembledBot asm2 = ra2::assembleBot(bot, cat, compDir);
+    const ra2::Vec3 child2 = worldPos(asm2, childIdx);
+    const float distAfter = std::hypot(child2.x - bot.components[anchorIdx].pos.x,
+                                       child2.z - bot.components[anchorIdx].pos.z);
+    RA2_CHECK_NEAR(distAfter, distBefore, 1e-3f);
+
+    // 6. Invalid transforms (outside chassis, height > chassisHeight, colliding with obstacle battery) rejected.
+    const auto savedPos = bot.components[anchorIdx].pos;
+    const float savedH = bot.components[anchorIdx].height;
+    const float savedAng = bot.components[anchorIdx].angle;
+
+    err.clear();
+    RA2_CHECK(!tryTransformComponentSubtree(bot, asm2, anchorIdx, {2.5f, 0.f, 0.f}, savedH, 90.f, cat, 10.f, &err));
+    RA2_CHECK(!err.empty());
+    err.clear();
+    RA2_CHECK(!tryTransformComponentSubtree(bot, asm2, anchorIdx, savedPos, 1.50f, 90.f, cat, 10.f, &err));
+    RA2_CHECK(!err.empty());
+    err.clear();
+    RA2_CHECK(!tryTransformComponentSubtree(bot, asm2, anchorIdx, {0.55f, 0.f, 0.45f}, 0.f, 90.f, cat, 10.f, &err));
+    RA2_CHECK(!err.empty());
+    RA2_CHECK_NEAR(bot.components[anchorIdx].pos.x, savedPos.x, 1e-4f);
+    RA2_CHECK_NEAR(bot.components[anchorIdx].height, savedH, 1e-4f);
+    RA2_CHECK_NEAR(bot.components[anchorIdx].angle, savedAng, 1e-4f);
+
+    // 7. Rotating host-attached child does not move anchor (50 deg respects 10 deg angle lock).
+    err.clear();
+    RA2_REQUIRE_MSG(tryTransformComponentSubtree(
+        bot, asm2, childIdx, {99.f, 0.f, 99.f}, 99.f, 50.f, cat,
+        ra2::chassis::kAngleLockStepDeg, &err), err);
+    RA2_CHECK_NEAR(bot.components[anchorIdx].pos.x, savedPos.x, 1e-4f);
+    RA2_CHECK_NEAR(bot.components[childIdx].angle, 50.f * (3.14159265358979323846f / 180.f), 1e-4f);
+
+    // 8. Save & reload round-trip.
+    RA2_REQUIRE(ra2::saveBotComponentsFile(botPath.string(), bot, 0));
+    const ra2::Bot reloaded = ra2::loadBotFile(botPath.string());
+    RA2_REQUIRE_EQ(reloaded.components.size(), bot.components.size());
+    RA2_CHECK_NEAR(reloaded.components[anchorIdx].pos.x, savedPos.x, 1e-4f);
+    RA2_CHECK_NEAR(reloaded.components[anchorIdx].height, savedH, 1e-4f);
+    RA2_CHECK_NEAR(reloaded.components[anchorIdx].angle, savedAng, 1e-4f);
+    ctx.setNote(fmtNote("sub=%zu dist=%.3f h=%.2f", sub.size(), distAfter, savedH));
+}
+
+RA2_TEST(workshop, test_robot_practice_arena, StockAssets) {
+    namespace fs = std::filesystem;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const fs::path assetsRoot = ctx.env.stockRoot;
+
+    auto ieq = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) return false;
+        }
+        return true;
+    };
+    auto xformPt = [](const ra2::Mat4& m, const ra2::Vec3& v) -> ra2::Vec3 {
+        return {
+            v.x * m.m[0][0] + v.y * m.m[1][0] + v.z * m.m[2][0] + m.m[3][0],
+            v.x * m.m[0][1] + v.y * m.m[1][1] + v.z * m.m[2][1] + m.m[3][1],
+            v.x * m.m[0][2] + v.y * m.m[1][2] + v.z * m.m[2][2] + m.m[3][2]
+        };
+    };
+    auto appendStaticObj = [&](const ra2::GmfObject& o, const ra2::Mat4& tm,
+                               const std::vector<ra2::Vec3>* spawns,
+                               std::vector<float>& verts, std::vector<std::uint32_t>& idx) {
+        if (o.mesh.verts.empty() || o.mesh.faces.empty()) return;
+        const std::uint32_t base = static_cast<std::uint32_t>(verts.size() / 3);
+        std::vector<ra2::Vec3> pv;
+        pv.reserve(o.mesh.verts.size());
+        ra2::Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+        for (const ra2::Vec3& v : o.mesh.verts) {
+            ra2::Vec3 p = xformPt(tm, v);
+            p.z = -p.z;
+            pv.push_back(p);
+            lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+            hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+            verts.push_back(p.x);
+            verts.push_back(p.y);
+            verts.push_back(p.z);
+        }
+        const ra2::Vec3 ctr{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+        std::vector<std::array<std::uint32_t, 3>> tris;
+        tris.reserve(o.mesh.faces.size());
+        for (size_t fi = 0; fi < o.mesh.faces.size(); ++fi) {
+            const auto& f = o.mesh.faces[fi];
+            std::uint32_t i0 = static_cast<std::uint32_t>(f[0]);
+            std::uint32_t i1 = static_cast<std::uint32_t>(f[1]);
+            std::uint32_t i2 = static_cast<std::uint32_t>(f[2]);
+            if (i0 >= pv.size() || i1 >= pv.size() || i2 >= pv.size()) continue;
+            const ra2::Vec3 &a = pv[i0], &b = pv[i1], &c = pv[i2];
+            const float cx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+            const float cy = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+            const float cz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            if (cx * cx + cy * cy + cz * cz < 1e-12f) continue;
+            if (fi < o.mesh.normals.size()) {
+                const ra2::Vec3& fn0 = o.mesh.normals[fi][0];
+                const ra2::Vec3 fn{
+                    fn0.x * tm.m[0][0] + fn0.y * tm.m[1][0] + fn0.z * tm.m[2][0],
+                    fn0.x * tm.m[0][1] + fn0.y * tm.m[1][1] + fn0.z * tm.m[2][1],
+                    -(fn0.x * tm.m[0][2] + fn0.y * tm.m[1][2] + fn0.z * tm.m[2][2]),
+                };
+                if (fn.x * fn.x + fn.y * fn.y + fn.z * fn.z > 1e-12f && (cx * fn.x + cy * fn.y + cz * fn.z) < 0.f)
+                    std::swap(i1, i2);
+            }
+            tris.push_back({i0, i1, i2});
+        }
+        double vol6 = 0.0;
+        for (const auto& t : tris) {
+            const ra2::Vec3 &pa = pv[t[0]], &pb = pv[t[1]], &pc = pv[t[2]];
+            const double ax = pa.x - ctr.x, ay = pa.y - ctr.y, az = pa.z - ctr.z;
+            const double bx = pb.x - ctr.x, by = pb.y - ctr.y, bz = pb.z - ctr.z;
+            const double cx = pc.x - ctr.x, cy = pc.y - ctr.y, cz = pc.z - ctr.z;
+            vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        }
+        bool flipInward = spawns && !spawns->empty() && vol6 > 0.0;
+        if (flipInward) {
+            for (const ra2::Vec3& sp : *spawns) {
+                if (sp.x < lo.x || sp.x > hi.x || sp.y < lo.y || sp.y > hi.y || sp.z < lo.z || sp.z > hi.z) {
+                    flipInward = false;
+                    break;
+                }
+            }
+        }
+        for (const auto& t : tris) {
+            idx.push_back(base + t[0]);
+            idx.push_back(base + (flipInward ? t[2] : t[1]));
+            idx.push_back(base + (flipInward ? t[1] : t[2]));
+        }
+    };
+
+    // 1. Practice arena base GMF.
+    const fs::path arenaPath = assetsRoot / "Arenas" / "practice arena" / "practice_arena.gmf";
+    RA2_REQUIRE(fs::is_regular_file(arenaPath));
+    const ra2::GmfModel arenaMdl = ra2::loadGmfFile(arenaPath.string());
+    std::vector<ra2::Vec3> startPts;
+    for (const ra2::GmfObject& o : arenaMdl.objects) {
+        if (o.type == 21 && ieq(o.attachType, "startpoint")) {
+            startPts.push_back({o.tm.m[3][0], o.tm.m[3][1], -o.tm.m[3][2]});
+        }
+    }
+    const int startCount = static_cast<int>(startPts.size());
+    RA2_CHECK(startCount >= 1);
+
+    std::vector<float> baseVerts;
+    std::vector<std::uint32_t> baseIdx;
+    for (const ra2::GmfBodyTm& b : arenaMdl.allBodies) {
+        if (b.isInfinitePlane || b.noCollision) continue;
+        const ra2::GmfObject* colObj = nullptr;
+        for (const ra2::GmfObject& o : arenaMdl.objects) {
+            if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() &&
+                (!b.geoproxy.empty() ? ieq(o.name, b.geoproxy) : ieq(o.name, b.name))) {
+                colObj = &o;
+                break;
+            }
+        }
+        if (colObj) appendStaticObj(*colObj, b.tm, &startPts, baseVerts, baseIdx);
+    }
+    if (baseIdx.empty()) {
+        for (const ra2::GmfObject& o : arenaMdl.objects) {
+            if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty()) {
+                appendStaticObj(o, o.tm, &startPts, baseVerts, baseIdx);
+            }
+        }
+    }
+    RA2_REQUIRE(!baseVerts.empty());
+    RA2_REQUIRE(!baseIdx.empty());
+
+    // 2. All 5 obstacle sets from Scripts/Practice.py.
+    struct ObsExpect {
+        const char* relGmf;
+        int expectDyn;
+        int expectStatic;
+        bool expectInactive;
+    };
+    static constexpr ObsExpect kObs[5] = {
+        {"Arenas/crates/crates.gmf",       3, 0, false},
+        {"Arenas/cinderblocks/blocks.gmf", 14, 0, true},
+        {"Arenas/barrels/barrels.gmf",     3, 0, true},
+        {"Arenas/cones/cones.gmf",         3, 0, false},
+        {"Arenas/ramps/ramps.gmf",         0, 2, false},
+    };
+
+    int totalDynTested = 0;
+    for (int oi = 0; oi < 5; ++oi) {
+        const ObsExpect& ex = kObs[oi];
+        const fs::path obsPath = assetsRoot / ex.relGmf;
+        RA2_REQUIRE_MSG(fs::is_regular_file(obsPath), ex.relGmf);
+        const ra2::GmfModel obsMdl = ra2::loadGmfFile(obsPath.string());
+
+        ra2::sim::PhysicsWorld world;
+        const auto floorId = world.addStaticMesh(baseVerts, baseIdx);
+        RA2_REQUIRE(floorId != ra2::sim::kInvalidBody);
+
+        int dynCount = 0;
+        int staticCount = 0;
+        std::vector<ra2::sim::BodyId> dynIds;
+        for (const ra2::GmfBodyTm& b : obsMdl.allBodies) {
+            if (b.isInfinitePlane) continue;
+            const ra2::GmfObject* colObj = nullptr;
+            if (!b.geoproxy.empty()) {
+                for (const ra2::GmfObject& o : obsMdl.objects) {
+                    if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieq(o.name, b.geoproxy)) {
+                        colObj = &o;
+                        break;
+                    }
+                }
+            }
+            if (!colObj) {
+                for (const ra2::GmfObject& o : obsMdl.objects) {
+                    if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && ieq(o.name, b.name)) {
+                        colObj = &o;
+                        break;
+                    }
+                }
+            }
+            RA2_REQUIRE_MSG(colObj != nullptr, b.name);
+
+            if (b.mass > 0.f || b.inactive) {
+                RA2_CHECK_EQ(b.inactive, ex.expectInactive);
+                const ra2::sim::V3 origin0{b.tm.m[3][0], b.tm.m[3][1], -b.tm.m[3][2]};
+                const auto hulls = ra2::sim::buildDynamicArenaHulls(
+                    *colObj, b.tm, origin0, b.friction > 0.f ? b.friction : 0.4f, b.shapeType == 5);
+                RA2_REQUIRE_MSG(!hulls.empty(), b.name);
+
+                ra2::sim::PhysicsWorld::ArenaBodyOptions opts;
+                opts.friction = b.friction > 0.f ? b.friction : 0.4f;
+                opts.restitution = std::clamp(b.elasticity, 0.f, 0.9f);
+                opts.noCollision = b.noCollision;
+                opts.startInactive = b.inactive;
+                opts.allowSleeping = b.inactive;
+                const auto bid = world.addDynamicArenaBody(hulls, origin0, b.mass, opts);
+                RA2_REQUIRE_MSG(bid != ra2::sim::kInvalidBody, b.name);
+
+                ra2::sim::PhysicsWorld::ArenaSubMaterial sub;
+                sub.hasOverride = true;
+                sub.materialKind = 0;
+                sub.damageScale = 0.f;
+                sub.soundTag = oi + 1;
+                world.setArenaBodySubMaterial(bid, sub);
+
+                if (ex.expectInactive) {
+                    RA2_CHECK(world.isSleeping(bid));
+                }
+                dynIds.push_back(bid);
+                ++dynCount;
+            } else {
+                std::vector<float> sv;
+                std::vector<std::uint32_t> si;
+                appendStaticObj(*colObj, b.tm, &startPts, sv, si);
+                RA2_REQUIRE_MSG(!si.empty(), b.name);
+                const auto sid = world.addStaticMesh(sv, si);
+                RA2_REQUIRE_MSG(sid != ra2::sim::kInvalidBody, b.name);
+                ++staticCount;
+            }
+        }
+        RA2_CHECK_EQ(dynCount, ex.expectDyn);
+        RA2_CHECK_EQ(staticCount, ex.expectStatic);
+
+        for (int f = 0; f < 60; ++f) {
+            world.advance(1.f / 60.f);
+        }
+        for (ra2::sim::BodyId bid : dynIds) {
+            const auto p = world.position(bid);
+            RA2_CHECK(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z));
+            RA2_CHECK(p.y > -1.0f);
+        }
+        totalDynTested += dynCount;
+    }
+    ctx.setNote(fmtNote("starts=%d dynObs=%d", startCount, totalDynTested));
+}
+
+RA2_TEST(workshop, cheatbot2_unlock_and_physics, StockAssets) {
+    namespace fs = std::filesystem;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const fs::path assetsRoot = ctx.env.stockRoot;
+
+    // 1. Verify hidden=2 Cheatbot2 unlock in catalog (hidden=1 SmartZone stays hidden).
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((assetsRoot / "Components.cfz").string()));
+    const auto lockedItems = cat.catalogItemsForCategory(3, false);
+    const auto unlockedItems = cat.catalogItemsForCategory(3, true);
+    auto countBase = [](const std::vector<ra2::ComponentCatalog::CatalogItem>& list, const char* base) {
+        int c = 0;
+        for (const auto& it : list) if (it.stats && it.stats->base == base) ++c;
+        return c;
+    };
+    RA2_CHECK_EQ(countBase(lockedItems, "Cannon"), 0);
+    RA2_CHECK_EQ(countBase(lockedItems, "Flamethrower"), 0);
+    RA2_CHECK_EQ(countBase(lockedItems, "Hovercraft"), 0);
+    RA2_CHECK_EQ(countBase(lockedItems, "Magnet"), 0);
+    RA2_CHECK_EQ(countBase(unlockedItems, "Cannon"), 1);
+    RA2_CHECK_EQ(countBase(unlockedItems, "Flamethrower"), 1);
+    RA2_CHECK_EQ(countBase(unlockedItems, "Hovercraft"), 1);
+    RA2_CHECK_EQ(countBase(unlockedItems, "Magnet"), 1);
+    RA2_CHECK_EQ(countBase(cat.catalogItemsForCategory(1, true), "SmartZone"), 0);
+
+    // 2. Verify all 6 Misc_SinisterLaugh tracks & Cheatbot2 component sounds exist.
+    std::error_code ec;
+    for (int i = 1; i <= 6; ++i) {
+        const fs::path lp = assetsRoot / "Sounds" / "announcers" / ("Misc_SinisterLaugh" + std::to_string(i) + ".wav");
+        RA2_CHECK_MSG(fs::is_regular_file(lp, ec), lp.string());
+    }
+    for (const char* wav : {"cannon_fire.wav", "cannon_ball.wav", "flame_thrower.wav", "hovercraft.wav", "magnet.wav"}) {
+        const fs::path wp = assetsRoot / "Sounds" / wav;
+        RA2_CHECK_MSG(fs::is_regular_file(wp, ec), wp.string());
+    }
+
+    // 3. Verify retail-exact wiring action sets.
+    RA2_CHECK(ra2::wiring::isWireableComponentType("Cannon"));
+    RA2_CHECK(ra2::wiring::isWireableComponentType("Flamethrower"));
+    RA2_CHECK(ra2::wiring::isWireableComponentType("Hovercraft"));
+    RA2_CHECK(ra2::wiring::isWireableComponentType("Magnet"));
+    RA2_CHECK_EQ(ra2::wiring::validActionsFor("Cannon", ra2::wiring::kCtrlButton).size(), size_t{1});
+    RA2_CHECK_EQ(ra2::wiring::validActionsFor("Cannon", ra2::wiring::kCtrlButton)[0], std::string("Fire"));
+    RA2_CHECK_EQ(ra2::wiring::validActionsFor("Flamethrower", ra2::wiring::kCtrlButton)[0], std::string("Fire burst"));
+    RA2_CHECK_EQ(ra2::wiring::validActionsFor("Flamethrower", ra2::wiring::kCtrlAnalog)[0], std::string("Fire burst"));
+    RA2_CHECK_EQ(ra2::wiring::validActionsFor("Hovercraft", ra2::wiring::kCtrlAnalog).size(), size_t{4});
+    RA2_CHECK_EQ(ra2::wiring::validActionsFor("Magnet", ra2::wiring::kCtrlAnalog)[0], std::string("Attract"));
+    RA2_CHECK_EQ(ra2::wiring::validActionsFor("Magnet", ra2::wiring::kCtrlSwitch)[0], std::string("Attract On/Off"));
+    RA2_CHECK_EQ(ra2::wiring::validActionsFor("Magnet", ra2::wiring::kCtrlButton)[1], std::string("Repel On"));
+
+    // 4. Hovercraft physics: lifts 60kg body, thrusts forward, drains air, drops when out of air.
+    float hoverY = 0.f;
+    float hoverZ = 0.f;
+    {
+        ra2::sim::PhysicsWorld pw;
+        pw.addStaticBox({40.f, 0.5f, 40.f}, {0.f, -0.5f, 0.f});
+        const auto hb = pw.addDynamicBox({0.6f, 0.2f, 0.6f}, {0.f, 0.25f, 0.f}, 60.f);
+        pw.setBotPowerSources(0, 1000.f, 500.f, 2000.f, 500.f, true, true);
+        const auto hid = pw.addHovercraft(hb, {0.f, 0.f, 0.f}, {0.f, 0.f, 1.f}, {0.f, 1.f, 0.f}, 14.f, 0, 20.f);
+        pw.setHovercraftInput(hid, 1.f, 0.f);
+        for (int f = 0; f < 90; ++f) pw.advance(1.f / 60.f);
+        const auto p = pw.position(hb);
+        hoverY = p.y;
+        hoverZ = p.z;
+        RA2_CHECK(p.y > 0.35f);
+        RA2_CHECK(p.z > 0.50f);
+        const auto st = pw.botPowerStatus(0);
+        RA2_CHECK(st.airCharge < st.airMaxCharge);
+        pw.updateBotPowerCapacity(0, 1000.f, 500.f, 0.f, 0.f, true, false);
+        for (int f = 0; f < 60; ++f) pw.advance(1.f / 60.f);
+        RA2_CHECK(pw.position(hb).y < hoverY - 0.1f);
+    }
+
+    // 5. Magnet physics: attracts (+1) and repels (-1) a nearby dynamic body inside its cone & drains battery.
+    {
+        ra2::sim::PhysicsWorld pw;
+        pw.addStaticBox({40.f, 0.5f, 40.f}, {0.f, -0.5f, 0.f});
+        const auto host = pw.addDynamicBox({0.6f, 0.3f, 0.6f}, {0.f, 0.3f, 0.f}, 200.f);
+        const auto tgt = pw.addDynamicBox({0.4f, 0.3f, 0.4f}, {0.f, 0.3f, 3.0f}, 30.f);
+        pw.setBotPowerSources(0, 5000.f, 2000.f, 0.f, 0.f, true, false);
+        const auto mid = pw.addMagnet(host, {0.f, 0.f, 0.2f}, {0.f, 0.f, 1.f}, 0, 600.f);
+        const float d0 = pw.position(tgt).z - pw.position(host).z;
+        pw.setMagnetInput(mid, 1.f);
+        for (int f = 0; f < 30; ++f) pw.advance(1.f / 60.f);
+        const float dAttract = pw.position(tgt).z - pw.position(host).z;
+        RA2_CHECK(dAttract < d0 - 0.05f);
+        RA2_CHECK(pw.botPowerStatus(0).elecCharge < 5000.f);
+
+        pw.setMagnetInput(mid, -1.f);
+        for (int f = 0; f < 45; ++f) pw.advance(1.f / 60.f);
+        const float dRepel = pw.position(tgt).z - pw.position(host).z;
+        RA2_CHECK(dRepel > dAttract + 0.05f);
+    }
+
+    // 6. Cannon projectile: clears owner grace and delivers isCannonBallA/B impact event on hit.
+    {
+        ra2::sim::PhysicsWorld pw;
+        pw.addStaticBox({40.f, 0.5f, 40.f}, {0.f, -0.5f, 0.f});
+        const auto tgt = pw.addDynamicBox({0.6f, 0.6f, 0.6f}, {0.f, 0.6f, 3.5f}, 60.f);
+        const auto ball = pw.addProjectileSphere(0.24f, {0.f, 0.6f, 0.f}, 25.f, {0.f, 0.f, 22.f}, 0, 1, 0.25f);
+        RA2_REQUIRE(tgt != ra2::sim::kInvalidBody);
+        RA2_REQUIRE(ball != ra2::sim::kInvalidBody);
+        bool sawBallHit = false;
+        for (int f = 0; f < 40; ++f) {
+            pw.advance(1.f / 60.f);
+            for (const auto& ev : pw.drainImpacts()) {
+                if ((ev.isCannonBallA || ev.isCannonBallB) && !ev.staticA && !ev.staticB) {
+                    sawBallHit = true;
+                }
+            }
+        }
+        RA2_CHECK(sawBallHit);
+    }
+    ctx.setNote(fmtNote("hoverY=%.2f hoverZ=%.2f unlocked=%zu", hoverY, hoverZ, unlockedItems.size()));
+}
+
+RA2_TEST(workshop, rule_of_7_and_component_freedom, StockAssets) {
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    // 1. Verify "component freedom" announcer WAV exists on disk.
+    const std::filesystem::path freedomWav = ctx.env.stockRoot / "Sounds" / "announcers" / "Intro_PowerIsAtYourFingertips.wav";
+    RA2_CHECK_MSG(std::filesystem::exists(freedomWav), "Missing freedom WAV: " << freedomWav.string());
+
+    // 2. Build a large flat square chassis in temp dir so a 7-part chain fits comfortably inside or cleanly outside.
+    ScopedTempDir tmp("rule_of_7");
+    const auto botPath = tmp / "r7_test.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "RuleOf7Bot"));
+    const std::vector<ra2::BotPoint2> sq = {{100, 100}, {900, 100}, {900, 900}, {100, 900}};
+    const ra2::BotArmorSpec alum{1, 12.f, 100.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), sq, sq, 1.20f, alum, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    RA2_REQUIRE_EQ(bot.components.size(), size_t{1});
+
+    auto loadMdl = [&](const std::string& cf) -> ra2::GmfModel {
+        return ra2::loadGmfFile(compDir + "/" + cat.modelFor(cf));
+    };
+
+    // Find a stock (anchor, extender) pair (or self-mounting extender) that forms a collision-free 7-part chain.
+    std::string anchorFile, extFile;
+    ra2::GmfModel anchorMdl, extMdl;
+    int baseMountId = -1;
+    int anchorOutMount = -1;
+    int extFirstMount = -1;
+    int chainParentMount = -1;
+    int chainChildMount = -1;
+    float anchorHeight = 0.0f;
+
+    const auto extItems = cat.catalogItemsForCategory(2, false);
+    std::vector<std::pair<std::string, std::string>> anchorCandidates;
+    for (const auto& item : extItems) {
+        const std::string rel = cat.modelFor(item.canonicalFile);
+        if (rel.empty()) continue;
+        anchorCandidates.push_back({item.canonicalFile, item.stats ? item.stats->base : std::string("Extender")});
+    }
+    // Also explicitly include the stock anchor used in AI\Team1\Bot0.bot.
+    const std::string stockAnchor5 = cat.canonicalFileFor("Components\\Styles\\anchor5.txt");
+    if (!cat.modelFor(stockAnchor5).empty()) {
+        anchorCandidates.insert(anchorCandidates.begin(), {stockAnchor5, "Extender"});
+    }
+    std::vector<std::pair<std::string, std::string>> linkCandidates;
+    const std::string stockExt1 = cat.canonicalFileFor("Components\\extender1.txt");
+    if (!cat.modelFor(stockExt1).empty()) {
+        linkCandidates.push_back({stockExt1, "Extender"});
+    }
+    for (const auto& item : extItems) {
+        if (!cat.modelFor(item.canonicalFile).empty()) {
+            linkCandidates.push_back({item.canonicalFile, item.stats ? item.stats->base : std::string("Extender")});
+        }
+    }
+
+    for (const auto& [aFile, aType] : anchorCandidates) {
+        ra2::GmfModel am = loadMdl(aFile);
+        const auto aAps = listAttachPoints(am);
+        int bId = -1;
+        for (const auto& ap : aAps) {
+            if (canAttachToChassis(ap.flags)) { bId = ap.id; break; }
+        }
+        if (bId < 0) continue;
+        for (float ah : {0.95f, 0.55f, 0.0f}) {
+            ra2::Bot baseBot = bot;
+            auto first = makeChassisPlacement(aType, aFile, bId, {0.f, 0.f, 0.f}, ah, 0.f);
+            ra2::AssembledBot ba = ra2::assembleBot(baseBot, cat, compDir);
+            if (!validateComponentPlacement(baseBot, ba, first, am, cat, false).valid) continue;
+            baseBot.components.push_back(first);
+            ra2::AssembledBot ba1 = ra2::assembleBot(baseBot, cat, compDir);
+
+            for (const auto& [lFile, lType] : linkCandidates) {
+                ra2::GmfModel lm = loadMdl(lFile);
+                const auto lAps = listAttachPoints(lm);
+                for (const auto& aOut : aAps) {
+                    if (aOut.id == bId) continue;
+                    for (const auto& lIn0 : lAps) {
+                        if (!attachPointsCompatible(aOut.flags, lIn0.flags)) continue;
+                        ra2::Bot probe2 = baseBot;
+                        auto c2 = makeAttachedPlacement(lType, lFile, 1, aOut.id, lIn0.id, 0.f);
+                        if (!validateComponentPlacement(probe2, ba1, c2, lm, cat, false).valid) continue;
+                        probe2.components.push_back(c2);
+
+                        // Try extending links 3..7 using compatible attach points on lFile.
+                        for (const auto& lp : lAps) {
+                            if (lp.id == lIn0.id) continue;
+                            for (const auto& lc : lAps) {
+                                if (lc.id == lp.id) continue;
+                                if (!attachPointsCompatible(lp.flags, lc.flags)) continue;
+                                ra2::Bot probe = probe2;
+                                bool chainOk = true;
+                                for (int depth = 3; depth <= kMaxChainDepth; ++depth) {
+                                    ra2::AssembledBot da = ra2::assembleBot(probe, cat, compDir);
+                                    const int parentIdx = static_cast<int>(probe.components.size()) - 1;
+                                    auto cand = makeAttachedPlacement(lType, lFile, parentIdx, lp.id, lc.id, 0.f);
+                                    if (!validateComponentPlacement(probe, da, cand, lm, cat, false).valid) {
+                                        chainOk = false;
+                                        break;
+                                    }
+                                    probe.components.push_back(cand);
+                                }
+                                if (chainOk) {
+                                    anchorFile = aFile;
+                                    extFile = lFile;
+                                    anchorMdl = std::move(am);
+                                    extMdl = std::move(lm);
+                                    baseMountId = bId;
+                                    anchorOutMount = aOut.id;
+                                    extFirstMount = lIn0.id;
+                                    chainParentMount = lp.id;
+                                    chainChildMount = lc.id;
+                                    anchorHeight = ah;
+                                    break;
+                                }
+                            }
+                            if (!extFile.empty()) break;
+                        }
+                        if (!extFile.empty()) break;
+                    }
+                    if (!extFile.empty()) break;
+                }
+                if (!extFile.empty()) break;
+            }
+            if (!extFile.empty()) break;
+        }
+        if (!extFile.empty()) break;
+    }
+    RA2_REQUIRE_MSG(!extFile.empty(), "No stock (anchor, extender) pair found capable of a collision-free 7-part chain");
+
+    const ra2::ComponentStats* anchorStats = cat.statsFor(anchorFile);
+    const std::string anchorType = (anchorStats && !anchorStats->base.empty()) ? anchorStats->base : std::string("Extender");
+    const ra2::ComponentStats* extStats = cat.statsFor(extFile);
+    const std::string extType = (extStats && !extStats->base.empty()) ? extStats->base : std::string("Extender");
+
+    // 3. Build chain 1..7 and verify componentChainDepth + Rule of 7 enforcement on #8.
+    RA2_CHECK_EQ(componentChainDepth(bot, 0), 0);
+    {
+        ra2::AssembledBot asm0 = ra2::assembleBot(bot, cat, compDir);
+        const auto c1 = makeChassisPlacement(anchorType, anchorFile, baseMountId, {0.f, 0.f, 0.f}, anchorHeight, 0.f);
+        const auto v1 = validateComponentPlacement(bot, asm0, c1, anchorMdl, cat, false);
+        RA2_CHECK_MSG(v1.valid, "Chain link 1 should be valid: " << v1.alert);
+        bot.components.push_back(c1);
+        RA2_CHECK_EQ(componentChainDepth(bot, 1), 1);
+    }
+    {
+        ra2::AssembledBot asm1 = ra2::assembleBot(bot, cat, compDir);
+        const auto c2 = makeAttachedPlacement(extType, extFile, 1, anchorOutMount, extFirstMount, 0.f);
+        const auto v2 = validateComponentPlacement(bot, asm1, c2, extMdl, cat, false);
+        RA2_CHECK_MSG(v2.valid, "Chain link 2 should be valid: " << v2.alert);
+        bot.components.push_back(c2);
+        RA2_CHECK_EQ(componentChainDepth(bot, 2), 2);
+    }
+    for (int depth = 3; depth <= kMaxChainDepth; ++depth) {
+        ra2::AssembledBot asmCur = ra2::assembleBot(bot, cat, compDir);
+        const int parentIdx = static_cast<int>(bot.components.size()) - 1;
+        const auto ck = makeAttachedPlacement(extType, extFile, parentIdx, chainParentMount, chainChildMount, 0.f);
+        const auto vk = validateComponentPlacement(bot, asmCur, ck, extMdl, cat, false);
+        RA2_CHECK_MSG(vk.valid, "Chain link " << depth << " should be valid: " << vk.alert);
+        bot.components.push_back(ck);
+        RA2_CHECK_EQ(componentChainDepth(bot, static_cast<int>(bot.components.size()) - 1), depth);
+    }
+
+    // Link #8 must be rejected under normal rules and allowed under componentFreedom.
+    {
+        ra2::AssembledBot asm7 = ra2::assembleBot(bot, cat, compDir);
+        const int parentIdx = static_cast<int>(bot.components.size()) - 1;
+        const auto c8 = makeAttachedPlacement(extType, extFile, parentIdx, chainParentMount, chainChildMount, 0.f);
+        const auto v8Normal = validateComponentPlacement(bot, asm7, c8, extMdl, cat, false);
+        RA2_CHECK(!v8Normal.valid);
+        RA2_CHECK_MSG(v8Normal.alert.find('7') != std::string::npos, "Expected Rule of 7 alert, got: " << v8Normal.alert);
+        const auto v8Free = validateComponentPlacement(bot, asm7, c8, extMdl, cat, true);
+        RA2_CHECK_MSG(v8Free.valid, "Chain link 8 should pass with componentFreedom: " << v8Free.alert);
+    }
+
+    // 4. Overlap, out-of-bounds/height, mirror self-overlap, and subtree transform bypass under componentFreedom.
+    const std::string batFile = cat.canonicalFileFor("Components\\supervolt battery.txt");
+    const std::string cbFile = cat.canonicalFileFor("Components\\controlboard.txt");
+    const ra2::GmfModel batMdl = loadMdl(batFile);
+    const ra2::GmfModel cbMdl = loadMdl(cbFile);
+
+    ra2::Bot freeBot = ra2::loadBotFile(botPath.string());
+    const auto batA = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {0.45f, 0.f, -0.45f}, 0.f, 0.f);
+    freeBot.components.push_back(batA);
+    ra2::AssembledBot freeAsm = ra2::assembleBot(freeBot, cat, compDir);
+
+    // Exact overlap with existing battery.
+    RA2_CHECK(!validateComponentPlacement(freeBot, freeAsm, batA, batMdl, cat, false).valid);
+    RA2_CHECK(validateComponentPlacement(freeBot, freeAsm, batA, batMdl, cat, true).valid);
+
+    // Completely outside chassis polygon AND above chassis height.
+    const auto batOut = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {2.5f, 0.f, 2.5f}, 1.8f, 0.f);
+    RA2_CHECK(!validateComponentPlacement(freeBot, freeAsm, batOut, batMdl, cat, false).valid);
+    RA2_CHECK(validateComponentPlacement(freeBot, freeAsm, batOut, batMdl, cat, true).valid);
+
+    // Mirrored self-overlap at chassis center (mirrorX = true).
+    const auto batCenter = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {0.f, 0.f, 0.f}, 0.f, 0.f);
+    const auto mirNormal = buildAndValidateMirroredPlacement(freeBot, freeAsm, batCenter, batMdl, cat, true, false, 10.f, false);
+    const auto mirFree = buildAndValidateMirroredPlacement(freeBot, freeAsm, batCenter, batMdl, cat, true, false, 10.f, true);
+    RA2_CHECK(!mirNormal.allValid);
+    RA2_CHECK_MSG(mirFree.allValid, "Mirror self-overlap should pass with componentFreedom: " << mirFree.alert);
+
+    // Subtree transform moving battery outside bounds & above chassis height.
+    std::string err;
+    RA2_CHECK(!tryTransformComponentSubtree(freeBot, freeAsm, 1, {2.5f, 0.f, 2.5f}, 1.8f, 0.f, cat, 10.f, &err, false));
+    RA2_CHECK(tryTransformComponentSubtree(freeBot, freeAsm, 1, {2.5f, 0.f, 2.5f}, 1.8f, 0.f, cat, 10.f, &err, true));
+    RA2_CHECK_NEAR(freeBot.components[1].height, 1.8f, 1e-4f);
+    RA2_CHECK_NEAR(freeBot.components[1].pos.x, 2.5f, 1e-4f);
+
+    // 5. ControlBoard uniqueness is STILL enforced even with componentFreedom = true.
+    const auto cbCand = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {-0.45f, 0.f, -0.45f}, 0.f, 0.f);
+    freeBot.components.push_back(cbCand);
+    ra2::AssembledBot freeAsmCb = ra2::assembleBot(freeBot, cat, compDir);
+    RA2_CHECK(!validateComponentPlacement(freeBot, freeAsmCb, cbCand, cbMdl, cat, true).valid);
+
+    ctx.setNote(fmtNote("ext=%s depth=%d", extFile.c_str(), kMaxChainDepth));
+}
+
+RA2_TEST(workshop, auto_wire, StockAssets) {
+    using namespace ra2::wiring;
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    auto loadMdl = [&](const std::string& cf) -> ra2::GmfModel {
+        return ra2::loadGmfFile(compDir + "/" + cat.modelFor(cf));
+    };
+
+    auto findAxleSlot = [&](const ra2::GmfModel& m, std::uint32_t wantFlag) -> int {
+        for (const auto& ap : listAttachPoints(m)) {
+            if (ap.flags & wantFlag) return ap.id;
+        }
+        return -1;
+    };
+
+    const std::string cbFile = cat.canonicalFileFor("Components\\controlboard.txt");
+    const std::string amFile = cat.canonicalFileFor("Components\\anglemotor1.txt");
+    const std::string whlFile = cat.canonicalFileFor("Components\\miniwheel.txt");
+    const std::string ztekFile = cat.canonicalFileFor("Components\\ztek1.txt");
+    const std::string flipFile = cat.canonicalFileFor("Components\\burst motor.txt");
+    const ra2::GmfModel cbMdl = loadMdl(cbFile);
+    const ra2::GmfModel amMdl = loadMdl(amFile);
+    const ra2::GmfModel whlMdl = loadMdl(whlFile);
+    const ra2::GmfModel ztekMdl = loadMdl(ztekFile);
+    const ra2::GmfModel flipMdl = loadMdl(flipFile);
+
+    const int amAxleM = findAxleSlot(amMdl, kAttachAxleM);
+    const int whlAxleF = findAxleSlot(whlMdl, kAttachAxleF);
+    RA2_REQUIRE(amAxleM >= 0 && whlAxleF >= 0);
+
+    // 1. Symmetric 2-wheel drive bot + weapon spinner + BurstMotor.
+    ScopedTempDir tmp("auto_wire");
+    const auto botPath = tmp / "autowire.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "AutoWireBot"));
+    const std::vector<ra2::BotPoint2> sq = {{200, 200}, {800, 200}, {800, 800}, {200, 800}};
+    const ra2::BotArmorSpec alum{1, 12.f, 100.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), sq, sq, 0.55f, alum, 0));
+
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    bot.orientation = 0.f;
+    bot.components.push_back(makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {0.f, 0.f, 0.f}, 0.f, 0.f));
+
+    // Add left & right drive motors oriented sideways (90 / 270 deg) so axles point along +/-X, and attach wheels onto their moving axles.
+    const int rightMotor = static_cast<int>(bot.components.size());
+    bot.components.push_back(makeChassisPlacement("SpinMotor", amFile, defaultMountId(amMdl), {0.45f, 0.f, 0.f}, 0.f, 270.f));
+    bot.components.push_back(makeAttachedPlacement("Wheel", whlFile, rightMotor, amAxleM, whlAxleF, 0.f));
+
+    const int leftMotor = static_cast<int>(bot.components.size());
+    bot.components.push_back(makeChassisPlacement("SpinMotor", amFile, defaultMountId(amMdl), {-0.45f, 0.f, 0.f}, 0.f, 90.f));
+    bot.components.push_back(makeAttachedPlacement("Wheel", whlFile, leftMotor, amAxleM, whlAxleF, 0.f));
+
+    // Add weapon spinner (no wheel) and BurstMotor.
+    const int wepSpin = static_cast<int>(bot.components.size());
+    bot.components.push_back(makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {0.f, 0.f, 0.35f}, 0.1f, 0.f));
+    const int burstIdx = static_cast<int>(bot.components.size());
+    bot.components.push_back(makeChassisPlacement("BurstMotor", flipFile, defaultMountId(flipMdl), {0.f, 0.f, -0.35f}, 0.1f, 0.f));
+
+    // Pre-populate stale custom control to verify full replacement.
+    addControl(bot, 2, 2, kCtrlButton, "OldCtrl", {44});
+    RA2_REQUIRE_EQ(bot.controls.size(), size_t{1});
+
+    ra2::AssembledBot asm0 = ra2::assembleBot(bot, cat, compDir);
+    const AutoWireResult r0 = autoWireBot(bot, asm0, cat);
+    RA2_CHECK_EQ(r0.driveComponents, 2);
+    RA2_CHECK_EQ(r0.weaponComponents, 2);
+    RA2_REQUIRE_EQ(bot.controls.size(), size_t{4});
+
+    // Stock RA2 control names, types, cells, and DIK keys.
+    RA2_CHECK_EQ(bot.controls[0].name, std::string("Forward"));
+    RA2_CHECK_EQ(bot.controls[0].kind[0], 0);
+    RA2_CHECK_EQ(bot.controls[0].kind[1], 0);
+    RA2_CHECK_EQ(bot.controls[0].kind[2], kCtrlAnalog);
+    RA2_REQUIRE_EQ(bot.controls[0].keys.size(), size_t{2});
+    RA2_CHECK_EQ(bot.controls[0].keys[0], 17);  // W
+    RA2_CHECK_EQ(bot.controls[0].keys[1], 31);  // S
+
+    RA2_CHECK_EQ(bot.controls[1].name, std::string("LeftRight"));
+    RA2_CHECK_EQ(bot.controls[1].kind[0], 1);
+    RA2_CHECK_EQ(bot.controls[1].kind[1], 0);
+    RA2_CHECK_EQ(bot.controls[1].kind[2], kCtrlAnalog);
+    RA2_REQUIRE_EQ(bot.controls[1].keys.size(), size_t{2});
+    RA2_CHECK_EQ(bot.controls[1].keys[0], 30);  // A
+    RA2_CHECK_EQ(bot.controls[1].keys[1], 32);  // D
+
+    RA2_CHECK_EQ(bot.controls[2].name, std::string("Spin"));
+    RA2_CHECK_EQ(bot.controls[2].kind[2], kCtrlSwitch);
+    RA2_REQUIRE_EQ(bot.controls[2].keys.size(), size_t{1});
+    RA2_CHECK_EQ(bot.controls[2].keys[0], 57);  // Space
+    RA2_CHECK_EQ(getLinkAction(bot, wepSpin, 2, 0, 0), std::string("On/Off Clockwise"));
+
+    RA2_CHECK_EQ(bot.controls[3].name, std::string("Fire"));
+    RA2_CHECK_EQ(bot.controls[3].kind[2], kCtrlButton);
+    RA2_REQUIRE_EQ(bot.controls[3].keys.size(), size_t{1});
+    RA2_CHECK(bot.controls[3].keys[0] != 57 && bot.controls[3].keys[0] != 0);
+    RA2_CHECK_EQ(getLinkAction(bot, burstIdx, 0, 1, 0), std::string("Fire"));
+
+    // Drive polarity check: left & right motors must get opposite Forward actions, and matching LeftRight actions.
+    const std::string rightFwd0 = getLinkAction(bot, rightMotor, 0, 0, 0);
+    const std::string leftFwd0  = getLinkAction(bot, leftMotor, 0, 0, 0);
+    const std::string rightTurn0 = getLinkAction(bot, rightMotor, 1, 0, 0);
+    const std::string leftTurn0  = getLinkAction(bot, leftMotor, 1, 0, 0);
+    RA2_REQUIRE(!rightFwd0.empty() && !leftFwd0.empty());
+    RA2_CHECK(rightFwd0 != leftFwd0);
+    RA2_CHECK_EQ(rightTurn0, leftTurn0);
+    // Physically right motor's Forward action == its LeftRight (turn left) action, while left motor's Forward != LeftRight.
+    RA2_CHECK_EQ(rightFwd0, rightTurn0);
+    RA2_CHECK(leftFwd0 != leftTurn0);
+
+    // 2. Orientation = PI (bot built facing backwards): Forward polarity must flip, LeftRight stays turning left!
+    bot.orientation = 3.14159265f;
+    const AutoWireResult rPi = autoWireBot(bot, asm0, cat);
+    RA2_CHECK_EQ(rPi.controlsCreated, 4);
+    const std::string rightFwdPi = getLinkAction(bot, rightMotor, 0, 0, 0);
+    const std::string leftFwdPi  = getLinkAction(bot, leftMotor, 0, 0, 0);
+    const std::string rightTurnPi = getLinkAction(bot, rightMotor, 1, 0, 0);
+    const std::string leftTurnPi  = getLinkAction(bot, leftMotor, 1, 0, 0);
+    RA2_CHECK(rightFwdPi != rightFwd0);
+    RA2_CHECK(leftFwdPi != leftFwd0);
+    RA2_CHECK_EQ(rightTurnPi, leftTurnPi);
+    // Now leftMotor (after 180 deg heading flip) is on the physical right side!
+    RA2_CHECK_EQ(leftFwdPi, leftTurnPi);
+    RA2_CHECK(rightFwdPi != rightTurnPi);
+
+    // 3. Round-trip save & reload preserves all Auto-Wire controls and links.
+    RA2_REQUIRE(ra2::saveBotComponentsFile(botPath.string(), bot, 0));
+    RA2_REQUIRE(ra2::saveBotWiringFile(botPath.string(), bot));
+    const ra2::Bot loaded = ra2::loadBotFile(botPath.string());
+    RA2_CHECK_EQ(loaded.controls.size(), bot.controls.size());
+    RA2_CHECK_EQ(loaded.links.size(), bot.links.size());
+
+    // 4. Multi-type bot (Steering + BurstPiston + Cheatbot2 parts) wires with zero key collisions.
+    ra2::Bot combo = ra2::loadBotFile(botPath.string());
+    combo.orientation = 0.f;
+    combo.components.resize(2);  // Chassis + ControlBoard
+    auto pushTyped = [&](const char* type, const char* file) -> int {
+        const std::string cf = cat.canonicalFileFor(file);
+        const int idx = static_cast<int>(combo.components.size());
+        ra2::BotComponent c;
+        c.parent = 0; c.parentMount = 0; c.mount = 1;
+        c.type = type; c.file = cf;
+        combo.components.push_back(std::move(c));
+        return idx;
+    };
+    const int stIdx = pushTyped("Steering", "Components\\carsteering1.txt");
+    const int bpIdx = pushTyped("BurstPiston", "Components\\piston1.txt");
+    const int cnIdx = pushTyped("Cannon", "Components\\cannon.txt");
+    const int flIdx = pushTyped("Flamethrower", "Components\\flamethrower.txt");
+    const int hvIdx = pushTyped("Hovercraft", "Components\\hovercraft.txt");
+    const int mgIdx = pushTyped("Magnet", "Components\\magnet.txt");
+    const ra2::AssembledBot comboAsm = ra2::assembleBot(combo, cat, compDir);
+    const AutoWireResult rc = autoWireBot(combo, comboAsm, cat);
+    RA2_CHECK_EQ(rc.driveComponents, 2);
+    RA2_CHECK_EQ(rc.weaponComponents, 4);
+    RA2_CHECK(combo.controls.size() <= 9);
+    std::set<int> seenKeys;
+    for (const auto& ctrl : combo.controls) {
+        for (int k : ctrl.keys) {
+            RA2_CHECK_MSG(k > 0 && seenKeys.insert(k).second, "Duplicate or zero DIK key: " << k);
+        }
+    }
+    RA2_CHECK_EQ(getLinkAction(combo, stIdx, 0, 0, 0), std::string("Forward"));
+    RA2_CHECK_EQ(getLinkAction(combo, hvIdx, 1, 0, 0), std::string("Left"));
+    RA2_CHECK_EQ(getLinkAction(combo, bpIdx, 2, 0, 0), std::string("Fire"));
+    RA2_CHECK_EQ(getLinkAction(combo, cnIdx, 0, 1, 0), std::string("Fire"));
+    RA2_CHECK_EQ(getLinkAction(combo, flIdx, 1, 1, 0), std::string("Fire burst"));
+    RA2_CHECK_EQ(getLinkAction(combo, mgIdx, 2, 1, 0), std::string("Attract"));
+    RA2_CHECK_EQ(getLinkAction(combo, mgIdx, 2, 1, 1), std::string("Repel"));
+    ctx.setNote(fmtNote("ctrls=%zu comboCtrls=%zu", bot.controls.size(), combo.controls.size()));
+}
