@@ -18,6 +18,7 @@
 #include "audio/crowd_director.hpp"
 #include "audio/music_playlist.hpp"
 #include "formats/cfz.hpp"
+#include "game/install_scan.hpp"
 #include "game/ra2_config.hpp"
 #include "scene/bot_assembly.hpp"
 
@@ -481,4 +482,41 @@ RA2_TEST(integration, music_folders, StockAssets) {
         RA2_CHECK(spl.isSingleTrackLooping());
     }
     ctx.setNote(fmtNote("dsl=%s", dslChecked ? "3/2/2" : "skip"));
+}
+
+RA2_TEST(config, install_scan_unicode_and_safety, Unit) {
+    namespace fs = std::filesystem;
+    ScopedTempDir tmp("ra2_install_scan");
+    std::error_code ec;
+
+    const fs::path root = tmp.path();
+    const fs::path mockRa2 = root / "MockRA2";
+    const fs::path exeDir = mockRa2 / "RA2_Simtest";
+    const fs::path unicodeSibling = root / std::filesystem::path(u8"\u65E5\u672C\u8A9E_\u0422\u0435\u0441\u0442_\U0001F3AE");
+    const fs::path partialDir = root / "IncompleteRA2";
+
+    fs::create_directories(mockRa2 / "Components", ec);
+    fs::create_directories(mockRa2 / "AI", ec);
+    fs::create_directories(mockRa2 / "Arenas", ec);
+    fs::create_directories(exeDir, ec);
+    fs::create_directories(unicodeSibling, ec);
+    fs::create_directories(partialDir / "Components", ec);
+    fs::create_directories(partialDir / "AI", ec);
+
+    RA2_CHECK(ra2::looksLikeGameRoot(mockRa2));
+    RA2_CHECK(!ra2::looksLikeGameRoot(partialDir));
+    RA2_CHECK(!ra2::looksLikeGameRoot(unicodeSibling));
+
+    // Pass exeDir with a trailing separator (matches GetApplicationDirectory()).
+    const fs::path exeDirWithSlash = fs::path(exeDir.wstring() + L"\\");
+    std::vector<fs::path> autoFound;
+    const auto found = ra2::scanGameRootCandidates(exeDirWithSlash, exeDirWithSlash, {}, &autoFound);
+    RA2_REQUIRE_EQ(found.size(), size_t{1});
+    RA2_REQUIRE_EQ(autoFound.size(), size_t{1});
+    std::error_code eqEc;
+    RA2_CHECK(fs::equivalent(found[0], mockRa2, eqEc) && !eqEc);
+
+    // Calling safePathToString on the Unicode sibling must never throw.
+    const std::string uniStr = ra2::safePathToString(unicodeSibling);
+    RA2_CHECK(!uniStr.empty());
 }

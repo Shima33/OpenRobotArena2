@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cstdarg>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -70,6 +71,26 @@ using namespace ra2;
 #include "match_audio.hpp"
 #include "opaque_batcher.hpp"
 #include "sim_script_host.hpp"
+namespace {
+void ra2RaylibTraceLog(int logLevel, const char* text, va_list args) {
+    char buf[1024] = {};
+    if (text) std::vsnprintf(buf, sizeof(buf), text, args);
+    if (logLevel >= LOG_WARNING) recordGraphicsLogLine(logLevel, buf);
+    const bool verbose = (std::getenv("RA2_RAYLIB_LOG") != nullptr);
+    if (verbose || logLevel >= LOG_WARNING) {
+        const char* tag = (logLevel == LOG_TRACE) ? "TRACE"
+                        : (logLevel == LOG_DEBUG) ? "DEBUG"
+                        : (logLevel == LOG_INFO) ? "INFO"
+                        : (logLevel == LOG_WARNING) ? "WARNING"
+                        : (logLevel == LOG_ERROR) ? "ERROR"
+                        : (logLevel == LOG_FATAL) ? "FATAL" : "LOG";
+        std::fprintf(stderr, "%s: %s\n", tag, buf);
+        std::fflush(stderr);
+    }
+    // Deliberately do NOT call exit(1) on LOG_FATAL so IsWindowReady() can show a clear dialog/fallback.
+}
+}  // namespace
+
 int main(int argc, char** argv) {
     bool wantConsoleAlloc = (std::getenv("RA2_CONSOLE") != nullptr);
     for (int i = 1; i < argc; ++i) {
@@ -80,7 +101,8 @@ int main(int argc, char** argv) {
     }
     installCrashHandler();
     setCrashStage("init");
-    if (!std::getenv("RA2_RAYLIB_LOG")) SetTraceLogLevel(LOG_WARNING);
+    SetTraceLogCallback(ra2RaylibTraceLog);
+    SetTraceLogLevel(std::getenv("RA2_RAYLIB_LOG") ? LOG_ALL : LOG_WARNING);
     try {
     std::string botPath, arenaPath, assets, data, shot, outPath, cliMode, benchOutPath;
     std::vector<std::string> botPaths;
@@ -88,7 +110,7 @@ int main(int argc, char** argv) {
     float shotYaw = 35, shotPitch = 25;
     int spawnIdx = 0, headlessRuns = 1, shotStatic = 0, shotWatch = 0, cliBots = 0;
     float headlessSecs = 3.f, cliBenchSecs = 0.f;
-    bool noChassis = false, explicitBot = false, menuShot = false, setupShot = false, setupArenaShot = false, setupRobotsShot = false;
+    bool noChassis = false, explicitBot = false, menuShot = false, setupShot = false, setupArenaShot = false, setupRobotsShot = false, forceLauncher = false;
     bool chooseShot = false, meshesShot = false, overviewShot = false, ghostShot = false, fourShot = false, dropShot = false, headless = false, untilOver = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -120,6 +142,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench" && i + 1 < argc) cliBenchSecs = std::max(0.5f, static_cast<float>(std::atof(argv[++i])));
         else if (a == "--bench-out" && i + 1 < argc) benchOutPath = argv[++i];
         else if (a == "--console") {}
+        else if (a == "--launcher") forceLauncher = true;
         else if (a == "--meshes") meshesShot = true;
         else if (a == "--menu") menuShot = true;
         else if (a == "--setup") { menuShot = true; setupShot = true; }
@@ -133,6 +156,7 @@ int main(int argc, char** argv) {
     const float benchSecs = (cliBenchSecs > 0.f) ? cliBenchSecs
                           : (benchEnv ? std::max(0.5f, static_cast<float>(std::atof(benchEnv))) : 0.f);
     if (benchSecs > 0.f) dropShot = true;
+    setCrashHeadless(headless || !shot.empty() || benchSecs > 0.f);
     struct BenchProf {
         bool enabled = false;
         double loadBotsMs = 0.0, startDropMs = 0.0;
@@ -175,13 +199,20 @@ int main(int argc, char** argv) {
     auto benchDeltaMs = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
-    const fs::path exeDir = fs::path(GetApplicationDirectory());
+    fs::path exeDir = getExecutableDirectory();
+    if (exeDir.empty()) {
+        try { exeDir = fs::path(GetApplicationDirectory()); } catch (...) {}
+    }
     if (assets.empty()) {
         setCrashStage("findGameInstalls");
         std::vector<std::string> autoFound;
         std::vector<Install> installs = findGameInstalls(exeDir, autoFound);
-        if (installs.size() == 1 || (!installs.empty() && (!shot.empty() || headless))) assets = installs[0].path;
-        else if (installs.size() > 1) {
+        const bool nonInteractive = (!shot.empty() || headless || benchSecs > 0.f);
+        if (nonInteractive) {
+            if (!installs.empty()) assets = installs[0].path;
+        } else if (!forceLauncher && installs.size() == 1) {
+            assets = installs[0].path;
+        } else {
             setCrashStage("pickInstall");
             assets = pickInstall(installs, autoFound, exeDir);
             if (assets.empty()) return 0;
@@ -245,11 +276,27 @@ int main(int argc, char** argv) {
     Texture2D texSplash{};
     bool splashActive = !headless;
     if (!headless) {
+        setCrashStage("initWindow");
         unsigned int winFlags = FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE;
         if (appliedVsync) winFlags |= FLAG_VSYNC_HINT;
         SetConfigFlags(winFlags);
         InitWindow(1280, 720, "RA2 simtest (physics)");
-        applyFramePacing(ra2Cfg.vsync, true);
+        if (!IsWindowReady()) {
+            // Fallback for AMD/overlay drivers that reject 4x MSAA or VSync hints during context creation.
+            recordGraphicsLogLine(LOG_WARNING, "Initial InitWindow failed; retrying without MSAA/VSync hints.");
+            appliedVsync = false;
+            SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+            InitWindow(1280, 720, "RA2 simtest (physics)");
+        }
+        if (!IsWindowReady()) {
+            reportStartupFatal(
+                "OpenRobotArena2 — Graphics Initialization Failed",
+                "Could not create an OpenGL 3.3 window (even after disabling MSAA/VSync).\n\n"
+                "Please install the latest GPU drivers (e.g. AMD Software: Adrenalin Edition) "
+                "and try disabling graphics overlays (RTSS/Afterburner/Discord).");
+            return 1;
+        }
+        applyFramePacing(appliedVsync ? ra2Cfg.vsync : false, true);
         applyScreenMode(ra2Cfg.borderless);
         shader = LoadShaderFromMemory(kVs, kFs);
         shader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(shader, "matModel");

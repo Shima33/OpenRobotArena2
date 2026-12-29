@@ -16,7 +16,9 @@
 
 #include "formats/bot.hpp"
 #include "formats/cfz.hpp"
+#include "game/install_scan.hpp"
 #include "game/weight_class.hpp"
+#include "crash_dump.hpp"
 
 namespace fs = std::filesystem;
 using namespace ra2;
@@ -694,8 +696,7 @@ bool hasMusicFolderTracks(const std::string& assetsRoot, const std::string& fold
 // Locations are discovered at run time so the same build works from any folder: the viewer can sit in the
 // Robot Arena 2 folder itself or in a sub-folder of it (or anywhere, with --assets).
 bool looksLikeGameRoot(const fs::path& d) {
-    std::error_code ec;
-    return fs::is_directory(d / "Components", ec) && fs::is_directory(d / "AI", ec) && fs::is_directory(d / "Arenas", ec);
+    return ra2::looksLikeGameRoot(d);
 }
 
 
@@ -732,13 +733,25 @@ Install describeInstall(const fs::path& root) {
     } else {
         auto countTeamDirs = [&](const fs::path& dir) {
             std::set<int> ids;
-            for (const auto& e : fs::directory_iterator(dir, ec)) {
-                if (!e.is_directory(ec)) continue;
-                std::string n = e.path().filename().string();
-                if (n.size() > 4 && (n.compare(0, 4, "Team") == 0 || n.compare(0, 4, "team") == 0) &&
-                    std::all_of(n.begin() + 4, n.end(), [](unsigned char c) { return std::isdigit(c); })) {
-                    ids.insert(std::atoi(n.c_str() + 4));
+            try {
+                std::error_code dirEc;
+                fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, dirEc);
+                fs::directory_iterator end;
+                while (!dirEc && it != end) {
+                    try {
+                        std::error_code entEc;
+                        if (it->is_directory(entEc) && !entEc) {
+                            std::string n = ra2::safePathToString(it->path().filename());
+                            if (n.size() > 4 && (n.compare(0, 4, "Team") == 0 || n.compare(0, 4, "team") == 0) &&
+                                std::all_of(n.begin() + 4, n.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                                ids.insert(std::atoi(n.c_str() + 4));
+                            }
+                        }
+                    } catch (...) {
+                    }
+                    it.increment(dirEc);
                 }
+            } catch (...) {
             }
             return static_cast<int>(ids.size());
         };
@@ -757,17 +770,27 @@ Install describeInstall(const fs::path& root) {
     };
     // Scan all top-level *.cfz component archives (skipping ra2.cfz).
     std::vector<fs::path> cfzPaths;
-    for (const auto& e : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-        if (ec) { ec.clear(); continue; }
-        std::error_code fe;
-        if (!e.is_regular_file(fe) || fe) continue;
-        std::string ext = e.path().extension().string();
-        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (ext != ".cfz") continue;
-        std::string fname = e.path().filename().string();
-        for (char& c : fname) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (fname == "ra2.cfz") continue;
-        cfzPaths.push_back(e.path());
+    try {
+        std::error_code dirEc;
+        fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, dirEc);
+        fs::directory_iterator end;
+        while (!dirEc && it != end) {
+            try {
+                std::error_code fe;
+                if (it->is_regular_file(fe) && !fe) {
+                    std::string ext = ra2::safePathToString(it->path().extension());
+                    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (ext == ".cfz") {
+                        std::string fname = ra2::safePathToString(it->path().filename());
+                        for (char& c : fname) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        if (fname != "ra2.cfz") cfzPaths.push_back(it->path());
+                    }
+                }
+            } catch (...) {
+            }
+            it.increment(dirEc);
+        }
+    } catch (...) {
     }
     std::sort(cfzPaths.begin(), cfzPaths.end());
     for (const fs::path& cfzPath : cfzPaths) {
@@ -784,21 +807,46 @@ Install describeInstall(const fs::path& root) {
         }
     }
     const fs::path compDir = root / "Components";
-    if (fs::exists(compDir, ec)) {
-        for (const auto& e : fs::recursive_directory_iterator(compDir, fs::directory_options::skip_permission_denied, ec)) {
-            if (!e.is_regular_file(ec)) continue;
-            const std::string rel = fs::relative(e.path(), compDir, ec).generic_string();
-            if (!ec) addCompKey(rel);
+    if (fs::exists(compDir, ec) && !ec) {
+        try {
+            std::error_code dirEc;
+            fs::recursive_directory_iterator it(compDir, fs::directory_options::skip_permission_denied, dirEc);
+            fs::recursive_directory_iterator end;
+            while (!dirEc && it != end) {
+                try {
+                    std::error_code fe;
+                    if (it->is_regular_file(fe) && !fe) {
+                        std::error_code relEc;
+                        const fs::path relPath = fs::relative(it->path(), compDir, relEc);
+                        if (!relEc) addCompKey(ra2::safePathToString(relPath));
+                    }
+                } catch (...) {
+                }
+                it.increment(dirEc);
+            }
+        } catch (...) {
         }
     }
     if (!compKeys.empty()) {
         in.components = static_cast<int>(compKeys.size());
-    } else if (fs::exists(compDir, ec)) {
-        for (const auto& e : fs::directory_iterator(compDir, ec)) {
-            if (!e.is_directory(ec)) continue;
-            std::string fn = e.path().filename().string();
-            std::transform(fn.begin(), fn.end(), fn.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (fn != "styles") ++in.components;
+    } else if (fs::exists(compDir, ec) && !ec) {
+        try {
+            std::error_code dirEc;
+            fs::directory_iterator it(compDir, fs::directory_options::skip_permission_denied, dirEc);
+            fs::directory_iterator end;
+            while (!dirEc && it != end) {
+                try {
+                    std::error_code entEc;
+                    if (it->is_directory(entEc) && !entEc) {
+                        std::string fn = ra2::safePathToString(it->path().filename());
+                        std::transform(fn.begin(), fn.end(), fn.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (fn != "styles") ++in.components;
+                    }
+                } catch (...) {
+                }
+                it.increment(dirEc);
+            }
+        } catch (...) {
         }
     }
     return in;
@@ -808,42 +856,44 @@ Install describeInstall(const fs::path& root) {
 // side-by-side copies and mods are found), and any folders remembered from earlier drag-and-drops.
 std::vector<Install> findGameInstalls(const fs::path& exeDir, std::vector<std::string>& autoFound) {
     std::error_code ec;
+    fs::path cwd;
+    try { cwd = fs::current_path(ec); } catch (...) { cwd.clear(); }
+    if (ec) cwd.clear();
+
+    std::vector<fs::path> autoPaths;
+    std::vector<std::string> saved;
+    try { saved = loadSavedInstalls(exeDir); } catch (...) {}
+
+    const std::vector<fs::path> candidates = ra2::scanGameRootCandidates(exeDir, cwd, saved, &autoPaths);
+    for (const fs::path& p : autoPaths) {
+        std::string s = ra2::safePathToString(p);
+        if (!s.empty()) autoFound.push_back(std::move(s));
+    }
     std::vector<Install> out;
-    auto add = [&](const fs::path& p) {
-        std::error_code e2;
-        fs::path c = fs::weakly_canonical(p, e2);
-        if (e2) c = p;
-        std::string s = c.string();
-        for (const Install& i : out) if (i.path == s) return;
-        if (looksLikeGameRoot(c)) out.push_back(describeInstall(c));
-    };
-    for (fs::path start : {exeDir, fs::current_path(ec)}) {
-        fs::path d = start;
-        for (int up = 0; up < 6 && !d.empty(); ++up) {
-            add(d);
-            fs::path p = d.parent_path();
-            if (p == d) break;
-            d = p;
+    for (const fs::path& c : candidates) {
+        try {
+            Install in = describeInstall(c);
+            if (in.path.empty()) in.path = ra2::safePathToString(c);
+            if (!in.path.empty()) out.push_back(std::move(in));
+        } catch (...) {
+            Install in;
+            in.path = ra2::safePathToString(c);
+            if (!in.path.empty()) out.push_back(std::move(in));
         }
     }
-    for (fs::path start : {exeDir, fs::current_path(ec)}) {
-        fs::path d = start;
-        for (int up = 0; up < 4 && !d.empty(); ++up) {
-            for (const auto& e : fs::directory_iterator(d, fs::directory_options::skip_permission_denied, ec))
-                if (e.is_directory(ec)) add(e.path());
-            fs::path p = d.parent_path();
-            if (p == d) break;
-            d = p;
-        }
-    }
-    for (const Install& i : out) autoFound.push_back(i.path);
-    for (const std::string& s : loadSavedInstalls(exeDir)) add(s);
     return out;
 }
 
 // Separate start-up window: choose which Robot Arena 2 install (or mod) to load. Returns the chosen path, or "" if closed.
 std::string pickInstall(std::vector<Install>& installs, const std::vector<std::string>& autoFound, const fs::path& exeDir) {
     InitWindow(960, 560, "RA2 simtest - choose a game folder");
+    if (!IsWindowReady()) {
+        reportStartupFatal(
+            "OpenRobotArena2 — Graphics Initialization Failed",
+            "Failed to create the launcher OpenGL 3.3 window. Update your GPU drivers "
+            "(e.g. AMD Software: Adrenalin Edition) or disable graphics overlays.");
+        return {};
+    }
     SetTargetFPS(60);
     int sel = 0;
     float scroll = 0;
@@ -853,15 +903,25 @@ std::string pickInstall(std::vector<Install>& installs, const std::vector<std::s
         if (IsFileDropped()) {
             FilePathList f = LoadDroppedFiles();
             for (unsigned i = 0; i < f.count; ++i) {
-                fs::path p = f.paths[i];
-                std::error_code ec;
-                if (!fs::is_directory(p, ec)) p = p.parent_path();
-                if (looksLikeGameRoot(p)) {
-                    std::string s = fs::weakly_canonical(p, ec).string();
-                    auto it = std::find_if(installs.begin(), installs.end(), [&](const Install& x) { return x.path == s; });
-                    if (it == installs.end()) { installs.push_back(describeInstall(s)); sel = static_cast<int>(installs.size()) - 1; }
-                    else sel = static_cast<int>(it - installs.begin());
-                    saveInstalls(exeDir, installs, autoFound);
+                try {
+                    fs::path p = f.paths[i];
+                    std::error_code ec;
+                    if (!fs::is_directory(p, ec)) p = p.parent_path();
+                    if (ra2::looksLikeGameRoot(p)) {
+                        fs::path canon = fs::weakly_canonical(p, ec);
+                        std::string s = ra2::safePathToString((ec || canon.empty()) ? p : canon);
+                        if (!s.empty()) {
+                            auto it = std::find_if(installs.begin(), installs.end(), [&](const Install& x) { return x.path == s; });
+                            if (it == installs.end()) {
+                                installs.push_back(describeInstall((ec || canon.empty()) ? p : canon));
+                                sel = static_cast<int>(installs.size()) - 1;
+                            } else {
+                                sel = static_cast<int>(it - installs.begin());
+                            }
+                            saveInstalls(exeDir, installs, autoFound);
+                        }
+                    }
+                } catch (...) {
                 }
             }
             UnloadDroppedFiles(f);
@@ -871,9 +931,14 @@ std::string pickInstall(std::vector<Install>& installs, const std::vector<std::s
         scroll = std::clamp(scroll - GetMouseWheelMove() * 40.f, 0.f, maxScroll);
         const Vector2 m = GetMousePosition();
         bool launch = IsKeyPressed(KEY_ENTER);
-        if (IsKeyPressed(KEY_DOWN)) sel = std::min(sel + 1, static_cast<int>(installs.size()) - 1);
-        if (IsKeyPressed(KEY_UP)) sel = std::max(sel - 1, 0);
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && m.y >= top && m.y < top + viewH) {
+        if (!installs.empty()) {
+            if (IsKeyPressed(KEY_DOWN)) sel = std::min(sel + 1, static_cast<int>(installs.size()) - 1);
+            if (IsKeyPressed(KEY_UP)) sel = std::max(sel - 1, 0);
+            sel = std::clamp(sel, 0, static_cast<int>(installs.size()) - 1);
+        } else {
+            sel = 0;
+        }
+        if (!installs.empty() && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && m.y >= top && m.y < top + viewH) {
             int idx = static_cast<int>((m.y - top + scroll) / rowH);
             if (idx >= 0 && idx < static_cast<int>(installs.size())) {
                 static double lastClick = 0; static int lastIdx = -1;
@@ -883,19 +948,27 @@ std::string pickInstall(std::vector<Install>& installs, const std::vector<std::s
         }
         const Rectangle btn{static_cast<float>(GetScreenWidth()) - 200.f, static_cast<float>(GetScreenHeight()) - 50.f, 180.f, 38.f};
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(m, btn)) launch = true;
-        if (launch && sel >= 0 && sel < static_cast<int>(installs.size())) { chosen = installs[sel].path; break; }
+        if (launch && !installs.empty() && sel >= 0 && sel < static_cast<int>(installs.size())) { chosen = installs[sel].path; break; }
         BeginDrawing();
         ClearBackground(Color{20, 22, 28, 255});
-        DrawText("Multiple Robot Arena 2 folders found", 24, 18, 26, WHITE);
-        DrawText("Pick one to load. Drag another game folder onto this window to add it.", 24, 54, 16, LIGHTGRAY);
+        if (installs.empty()) {
+            DrawText("No Robot Arena 2 folder found", 24, 18, 26, WHITE);
+            DrawText("Drag your Robot Arena 2 folder onto this window to add it, then click Load.", 24, 54, 16, LIGHTGRAY);
+        } else {
+            DrawText("Multiple Robot Arena 2 folders found", 24, 18, 26, WHITE);
+            DrawText("Pick one to load. Drag another game folder onto this window to add it.", 24, 54, 16, LIGHTGRAY);
+        }
         BeginScissorMode(0, top, GetScreenWidth(), viewH);
+        if (installs.empty()) {
+            DrawText("Waiting for a Robot Arena 2 folder (containing Components, AI, and Arenas)...", 30, top + 30, 18, GRAY);
+        }
         for (int i = 0; i < static_cast<int>(installs.size()); ++i) {
             const float y = top + i * rowH - scroll;
             const Rectangle r{16, y + 4, static_cast<float>(GetScreenWidth()) - 32.f, rowH - 8.f};
             const bool hot = CheckCollisionPointRec(m, r);
             DrawRectangleRec(r, i == sel ? Color{40, 70, 120, 255} : (hot ? Color{36, 40, 52, 255} : Color{28, 31, 40, 255}));
             const fs::path p = installs[i].path;
-            std::string name = p.filename().string();
+            std::string name = ra2::safePathToString(p.filename());
             if (name.empty()) name = installs[i].path;
             DrawText(name.c_str(), 30, static_cast<int>(y) + 10, 22, WHITE);
             DrawText(TextFormat("%d teams   %d components", installs[i].teams, installs[i].components), 30, static_cast<int>(y) + 40, 16, Color{140, 200, 255, 255});
@@ -903,8 +976,8 @@ std::string pickInstall(std::vector<Install>& installs, const std::vector<std::s
             DrawText(installs[i].path.c_str(), std::max(300, GetScreenWidth() - 36 - w), static_cast<int>(y) + 42, 14, GRAY);
         }
         EndScissorMode();
-        DrawRectangleRec(btn, Color{50, 120, 200, 255});
-        DrawText("Load (Enter)", static_cast<int>(btn.x) + 36, static_cast<int>(btn.y) + 10, 18, WHITE);
+        DrawRectangleRec(btn, installs.empty() ? Color{60, 65, 76, 255} : Color{50, 120, 200, 255});
+        DrawText("Load (Enter)", static_cast<int>(btn.x) + 36, static_cast<int>(btn.y) + 10, 18, installs.empty() ? GRAY : WHITE);
         DrawText("Up/Down or click to select, double-click to load", 24, GetScreenHeight() - 40, 16, GRAY);
         EndDrawing();
     }
@@ -928,6 +1001,10 @@ std::string findDataDir(const fs::path& exeDir) {
 // Shown when the game folder can't be found, instead of exiting silently.
 void showFatal(const std::string& line1, const std::string& line2) {
     InitWindow(900, 220, "RA2 simtest");
+    if (!IsWindowReady()) {
+        showFatalMessageBox("OpenRobotArena2", (line1 + "\n\n" + line2).c_str());
+        return;
+    }
     SetTargetFPS(30);
     while (!WindowShouldClose()) {
         BeginDrawing();
