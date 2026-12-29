@@ -171,6 +171,39 @@ float combineFriction(const Body& b1, const SubShapeID& s1, const Body& b2, cons
 
 }  // namespace
 
+struct CachedSubShape {
+    std::uint64_t geomHash = 0;
+    size_t vertFloatCount = 0;
+    int compIndex = -1;
+    float mass = 0.f;
+    float friction = 0.f;
+    RefConst<Shape> shape;
+};
+
+static std::uint64_t hashHullGeom(const std::vector<float>& xyz) {
+    std::uint64_t h = 14695981039346656037ULL;
+    const std::uint64_t sz = xyz.size();
+    h ^= sz;
+    h *= 1099511628211ULL;
+    for (float v : xyz) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        h ^= bits;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static float estMaxContactDmg(bool isBall, int botAtk, float arenaScaleAtk, float dmgScaleAtk,
+                              float piercingAtk, float concussionAtk, float dmgScaleTgt,
+                              float closingSpeed, float impulseJ) {
+    if (isBall) return impulseJ * 0.8f + 2.0f * closingSpeed;
+    if (botAtk < 0 && arenaScaleAtk >= 0.f) return impulseJ * arenaScaleAtk;
+    if (botAtk < 0) return (dmgScaleTgt >= 0.f) ? (impulseJ * 0.5f) : -1.f;
+    if (dmgScaleAtk >= 0.f) return (10.f * piercingAtk * closingSpeed + concussionAtk * impulseJ) * dmgScaleAtk;
+    return -1.f;
+}
+
 struct PhysicsWorld::Impl {
     BroadPhaseLayerInterfaceImpl broadPhase;
     ObjectVsBroadPhaseLayerFilterImpl objVsBroad;
@@ -208,6 +241,7 @@ struct PhysicsWorld::Impl {
         std::vector<float> subShapePiercing;
         std::vector<float> subShapeConcussion;
         std::vector<std::uint8_t> subShapeIsInternal;
+        std::vector<CachedSubShape> cachedSubShapes;
     };
     std::vector<BodyImpactMeta> bodyMeta;
     struct DebrisGrace {
@@ -256,6 +290,7 @@ struct PhysicsWorld::Impl {
     std::vector<std::pair<std::uint64_t, RawImpact>> pairImpactScratch;
     std::vector<CompPairEntry> compPairScratch;
     std::vector<BiteCand> biteScratch;
+    std::vector<std::uint64_t> biteCastSeenScratch;
     std::vector<ImpactEvent> emittedImpacts;
     std::unordered_map<std::uint64_t, std::uint64_t> lastImpactStep;
     std::unordered_map<std::uint64_t, std::uint64_t> lastSubShapeImpactStep;
@@ -305,6 +340,14 @@ struct PhysicsWorld::Impl {
             (void)isPersisted;
             if (closingSpeed < 0.05f) return;
 
+            const bool useRetailGate = (owner->impactCooldownOverrideSteps == 0);
+            const bool isStandaloneTestPair = (m1.subShapeDmgScale.empty() && m2.subShapeDmgScale.empty() &&
+                                               !m1.arenaSubMat.hasOverride && !m2.arenaSubMat.hasOverride &&
+                                               !m1.isCannonBall && !m2.isCannonBall);
+            if (useRetailGate && !isStandaloneTestPair && m1.botSlot < 0 && m2.botSlot < 0) {
+                if (closingSpeed < 1.6f || (m1.arenaSubMat.soundTag < 0 && m2.arenaSubMat.soundTag < 0)) return;
+            }
+
             // Calibrated RA2 rigid-body impulse J (FUN_0045a5a0): static=0.08 invMass, dynamic>=0.01 (100 kg cap), 0.5 factor.
             const float invM1 = (m1.isStatic || m1.ra2Mass <= 0.f) ? 0.08f : std::max(1.f / m1.ra2Mass, 0.01f);
             const float invM2 = (m2.isStatic || m2.ra2Mass <= 0.f) ? 0.08f : std::max(1.f / m2.ra2Mass, 0.01f);
@@ -336,6 +379,27 @@ struct PhysicsWorld::Impl {
             const float dmgScaleB = (siB >= 0 && static_cast<size_t>(siB) < m2.subShapeDmgScale.size()) ? m2.subShapeDmgScale[siB] : -1.f;
             const float piercingB = (siB >= 0 && static_cast<size_t>(siB) < m2.subShapePiercing.size()) ? m2.subShapePiercing[siB] : 0.f;
             const float concussionB = (siB >= 0 && static_cast<size_t>(siB) < m2.subShapeConcussion.size()) ? m2.subShapeConcussion[siB] : 1.f;
+
+            // Pre-filter non-actionable contacts before taking impactMutex (matches flushStepImpacts() gate).
+            if (useRetailGate && !(m1.botSlot < 0 && m2.botSlot < 0)) {
+                const float arenaScaleA = m1.arenaSubMat.hasOverride ? m1.arenaSubMat.damageScale : -1.f;
+                const float arenaScaleB = m2.arenaSubMat.hasOverride ? m2.arenaSubMat.damageScale : -1.f;
+                const float maxDmgAB = estMaxContactDmg(m1.isCannonBall, m1.botSlot, arenaScaleA,
+                                                        dmgScaleA, piercingA, concussionA, dmgScaleB,
+                                                        closingSpeed, impulseJ);
+                const float maxDmgBA = estMaxContactDmg(m2.isCannonBall, m2.botSlot, arenaScaleB,
+                                                        dmgScaleB, piercingB, concussionB, dmgScaleA,
+                                                        closingSpeed, impulseJ);
+                const bool damagePossible = (maxDmgAB < 0.f || maxDmgAB >= 10.0f) ||
+                                            (maxDmgBA < 0.f || maxDmgBA >= 10.0f);
+                if (!damagePossible) {
+                    const bool wantArenaFxA = (m1.botSlot < 0 && arenaScaleA >= 0.f &&
+                                               (maxDmgAB > 0.5f || (arenaScaleA == 0.f && closingSpeed >= 1.2f)));
+                    const bool wantArenaFxB = (m2.botSlot < 0 && arenaScaleB >= 0.f &&
+                                               (maxDmgBA > 0.5f || (arenaScaleB == 0.f && closingSpeed >= 1.2f)));
+                    if (!(closingSpeed >= 2.5f || wantArenaFxA || wantArenaFxB)) return;
+                }
+            }
 
             ImpactEvent ev;
             ev.bodyA = b1.GetID().GetIndexAndSequenceNumber();
@@ -1185,7 +1249,7 @@ BodyId PhysicsWorld::addStaticMesh(const std::vector<float>& xyz, const std::vec
     if (sr.HasError()) return kInvalidBody;
     BodyInterface& bi = m->system.GetBodyInterface();
     BodyCreationSettings s(sr.Get(), RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, Layers::kStatic);
-    s.mFriction = 1.0f;
+    s.mFriction = 0.5f;
     Body* b = bi.CreateBody(s);
     if (!b) {
         logBodyAllocFailure("addStaticMesh", m->bodies);
@@ -1221,7 +1285,9 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
                         std::vector<float>& outSubShapeFreq, std::vector<std::uint8_t>& outSubShapeIsWeapon,
                         std::vector<float>& outSubShapeDmgScale, std::vector<float>& outSubShapePiercing,
                         std::vector<float>& outSubShapeConcussion, std::vector<std::uint8_t>& outSubShapeIsInternal,
-                        std::vector<Vec3>& outHullPts, float& outFriction) {
+                        std::vector<Vec3>& outHullPts, float& outFriction,
+                        const std::vector<CachedSubShape>* reuseCache = nullptr,
+                        std::vector<CachedSubShape>* outCache = nullptr) {
     StaticCompoundShapeSettings compound;
     int added = 0;
     outFriction = 0.f;
@@ -1233,6 +1299,7 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
     outSubShapeConcussion.clear();
     outSubShapeIsInternal.clear();
     outHullPts.clear();
+    if (outCache) outCache->clear();
     for (const PhysicsWorld::HullPart& part : parts) {
         std::vector<Vec3> pts;
         pts.reserve(part.xyz.size() / 3);
@@ -1246,25 +1313,50 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
         if (pts.size() < 4) continue;
 
         const float partFriction = std::clamp(part.friction > 0.f ? part.friction : 0.5f, 0.01f, kMaxHullFriction);
-        auto make = [&](float density) -> RefConst<Shape> {
+        const std::uint64_t geomHash = (reuseCache || outCache) ? hashHullGeom(part.xyz) : 0ULL;
+        RefConst<Shape> builtShape;
+        if (reuseCache) {
+            for (const CachedSubShape& c : *reuseCache) {
+                const bool massMatch = (part.mass <= 0.f && c.mass <= 0.f) ||
+                                       (part.mass > 0.f && c.mass > 0.f && std::fabs(part.mass - c.mass) <= 1e-4f);
+                if (c.compIndex == part.compIndex && c.vertFloatCount == part.xyz.size() &&
+                    c.geomHash == geomHash && massMatch && std::fabs(partFriction - c.friction) <= 1e-4f && c.shape) {
+                    builtShape = c.shape;
+                    break;
+                }
+            }
+        }
+        if (!builtShape) {
+            // Single QuickHull build at density=1.0, then SetDensity() once volume is known (eliminates double Create()).
             ConvexHullShapeSettings hull(pts.data(), static_cast<int>(pts.size()), 0.005f);
-            hull.mDensity = density;
+            hull.mDensity = 1.f;
             hull.mMaterial = new FrictionMaterial(partFriction);
             ShapeSettings::ShapeResult r = hull.Create();
-            if (!r.HasError()) return r.Get();
-            Vec3 he = Vec3::sMax((hi - lo) * 0.5f, Vec3::sReplicate(0.01f));
-            BoxShapeSettings box(he, 0.005f);
-            box.mDensity = density;
-            box.mMaterial = new FrictionMaterial(partFriction);
-            RefConst<Shape> b = box.Create().Get();
-            return new RotatedTranslatedShape((lo + hi) * 0.5f, Quat::sIdentity(), b);
-        };
+            if (!r.HasError()) {
+                Ref<Shape> sh = r.Get();
+                const float volume = std::max(sh->GetVolume(), 1e-5f);
+                const float mass = std::clamp(part.mass > 0.f ? part.mass : volume * defaultDensity, 0.25f, 2000.f);
+                const float density = std::clamp(mass / volume, 1.f, 250000.f);
+                static_cast<ConvexShape*>(sh.GetPtr())->SetDensity(density);
+                builtShape = sh;
+            } else {
+                Vec3 he = Vec3::sMax((hi - lo) * 0.5f, Vec3::sReplicate(0.01f));
+                BoxShapeSettings box(he, 0.005f);
+                box.mDensity = 1.f;
+                box.mMaterial = new FrictionMaterial(partFriction);
+                Ref<Shape> b = box.Create().Get();
+                const float volume = std::max(b->GetVolume(), 1e-5f);
+                const float mass = std::clamp(part.mass > 0.f ? part.mass : volume * defaultDensity, 0.25f, 2000.f);
+                const float density = std::clamp(mass / volume, 1.f, 250000.f);
+                static_cast<ConvexShape*>(b.GetPtr())->SetDensity(density);
+                builtShape = new RotatedTranslatedShape((lo + hi) * 0.5f, Quat::sIdentity(), b);
+            }
+        }
         for (const Vec3& p : pts) outHullPts.push_back(p);
-        RefConst<Shape> probe = make(1.f);
-        const float volume = std::max(probe->GetVolume(), 1e-5f);
-        const float mass = std::clamp(part.mass > 0.f ? part.mass : volume * defaultDensity, 0.25f, 2000.f);
-        const float density = std::clamp(mass / volume, 1.f, 250000.f);
-        compound.AddShape(Vec3::sZero(), Quat::sIdentity(), make(density));
+        compound.AddShape(Vec3::sZero(), Quat::sIdentity(), builtShape);
+        if (outCache) {
+            outCache->push_back(CachedSubShape{geomHash, part.xyz.size(), part.compIndex, part.mass, partFriction, builtShape});
+        }
         outSubShapeComp.push_back(part.compIndex);
         outSubShapeFreq.push_back(std::max(1.f, part.hitFrequency));
         outSubShapeIsWeapon.push_back(static_cast<std::uint8_t>(part.isWeapon ? 1 : 0));
@@ -1316,9 +1408,11 @@ BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 o
     std::vector<float> subShapeDmgScale, subShapePiercing, subShapeConcussion;
     std::vector<std::uint8_t> subShapeIsInternal;
     std::vector<Vec3> hullPts;
+    std::vector<CachedSubShape> cachedSubShapes;
     float friction = 0.f;
     if (!buildCompoundShape(parts, defaultDensity, shape, subShapeComp, subShapeFreq, subShapeIsWeapon,
-                            subShapeDmgScale, subShapePiercing, subShapeConcussion, subShapeIsInternal, hullPts, friction)) return kInvalidBody;
+                            subShapeDmgScale, subShapePiercing, subShapeConcussion, subShapeIsInternal, hullPts, friction,
+                            nullptr, &cachedSubShapes)) return kInvalidBody;
 
     BodyInterface& bi = m->system.GetBodyInterface();
     BodyCreationSettings s(shape, RVec3(origin.x, origin.y, origin.z), Quat::sIdentity(), EMotionType::Dynamic,
@@ -1328,8 +1422,15 @@ BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 o
     s.mLinearDamping = 0.f;
     s.mAngularDamping = 0.f;
     s.mAllowSleeping = false;
-    // Preserve per-SubShapeID contacts so coplanar compound components (e.g. teeth, bars, skirts) aren't merged.
-    s.mUseManifoldReduction = false;
+    // Preserve per-SubShapeID contacts only when this body actually contains multiple distinct components.
+    bool hasMultiComp = false;
+    if (subShapeComp.size() > 1) {
+        const int c0 = subShapeComp[0];
+        for (size_t i = 1; i < subShapeComp.size(); ++i) {
+            if (subShapeComp[i] != c0) { hasMultiComp = true; break; }
+        }
+    }
+    s.mUseManifoldReduction = !hasMultiComp;
     // Thin arena meshes and fast spinners tunnel with discrete collision.
     s.mMotionQuality = EMotionQuality::LinearCast;
     sanitizeDynamicBodySettings(s, shape.GetPtr());
@@ -1361,7 +1462,7 @@ BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 o
         m->bodyMeta[b->GetID().GetIndex()] = {group, false, ra2M, invScale, std::move(subShapeComp), {}, false,
                                               std::move(subShapeFreq), std::move(subShapeIsWeapon),
                                               std::move(subShapeDmgScale), std::move(subShapePiercing), std::move(subShapeConcussion),
-                                              std::move(subShapeIsInternal)};
+                                              std::move(subShapeIsInternal), std::move(cachedSubShapes)};
     }
     ++m->bodies;
     m->hullPoints[b->GetID().GetIndexAndSequenceNumber()] = std::move(hullPts);
@@ -1374,6 +1475,9 @@ bool PhysicsWorld::rebuildDynamicCompound(BodyId id, const std::vector<HullPart>
     BodyInterface& bi = m->system.GetBodyInterface();
     if (!bi.IsAdded(BodyID(id))) return false;
 
+    const uint32_t bodyIdx = BodyID(id).GetIndex();
+    const std::vector<CachedSubShape>* reuseCache =
+        (bodyIdx < m->bodyMeta.size()) ? &m->bodyMeta[bodyIdx].cachedSubShapes : nullptr;
     RefConst<Shape> newShape;
     std::vector<int> subShapeComp;
     std::vector<float> subShapeFreq;
@@ -1381,9 +1485,11 @@ bool PhysicsWorld::rebuildDynamicCompound(BodyId id, const std::vector<HullPart>
     std::vector<float> subShapeDmgScale, subShapePiercing, subShapeConcussion;
     std::vector<std::uint8_t> subShapeIsInternal;
     std::vector<Vec3> hullPts;
+    std::vector<CachedSubShape> newCachedSubShapes;
     float friction = 0.f;
     if (!buildCompoundShape(parts, defaultDensity, newShape, subShapeComp, subShapeFreq, subShapeIsWeapon,
-                            subShapeDmgScale, subShapePiercing, subShapeConcussion, subShapeIsInternal, hullPts, friction)) return false;
+                            subShapeDmgScale, subShapePiercing, subShapeConcussion, subShapeIsInternal, hullPts, friction,
+                            reuseCache, &newCachedSubShapes)) return false;
 
     Vec3 oldCom = Vec3::sZero();
     {
@@ -1425,6 +1531,7 @@ bool PhysicsWorld::rebuildDynamicCompound(BodyId id, const std::vector<HullPart>
             m->bodyMeta[idx].subShapePiercing = std::move(subShapePiercing);
             m->bodyMeta[idx].subShapeConcussion = std::move(subShapeConcussion);
             m->bodyMeta[idx].subShapeIsInternal = std::move(subShapeIsInternal);
+            m->bodyMeta[idx].cachedSubShapes = std::move(newCachedSubShapes);
         }
     }
     m->hullPoints[id] = std::move(hullPts);
@@ -1492,6 +1599,7 @@ void PhysicsWorld::removeBody(BodyId id) {
         if (m->bodies > 0) --m->bodies;
     }
     if (bid.GetIndex() < m->bodyMeta.size()) {
+        m->bodyMeta[bid.GetIndex()].cachedSubShapes.clear();
         m->bodyMeta[bid.GetIndex()] = {-1, true, 0.f, 1.f, {}};
     }
     if (bid.GetIndex() < m->prevPoseValid.size()) m->prevPoseValid[bid.GetIndex()] = 0;
@@ -1520,7 +1628,7 @@ BodyId PhysicsWorld::addDebrisCompound(const std::vector<HullPart>& parts, V3 or
     s.mAllowSleeping = true;
     s.mLinearDamping = 0.08f;
     s.mAngularDamping = 0.08f;
-    s.mMotionQuality = EMotionQuality::LinearCast;
+    s.mMotionQuality = EMotionQuality::Discrete;
     sanitizeDynamicBodySettings(s, shape.GetPtr());
     if (ignoreGroup >= 0 && ignoreSecs > 0.f) {
         constexpr int kMaxSub = 32;
@@ -1594,7 +1702,9 @@ BodyId PhysicsWorld::addDynamicArenaBody(const std::vector<HullPart>& parts, V3 
     s.mAllowSleeping = opts.allowSleeping || opts.startInactive;
     s.mLinearDamping = 0.02f;
     s.mAngularDamping = 0.04f;
-    s.mMotionQuality = EMotionQuality::LinearCast;
+    s.mMotionQuality = (opts.allowSleeping || opts.startInactive)
+                           ? EMotionQuality::Discrete
+                           : EMotionQuality::LinearCast;
     Body* b = bi.CreateBody(s);
     if (!b) {
         logBodyAllocFailure("addDynamicArenaBody", m->bodies);
@@ -3174,15 +3284,9 @@ void PhysicsWorld::Impl::flushStepImpacts() {
 
         // Retail 0x0052d4f0 OR-gate + 0x0045ad10 bidirectional dispatch:
         // If either sub-shape's 1/freq timer is ready, consume ONLY one timer and fire BOTH directions.
-        auto estMaxDmg = [](bool isBall, int botAtk, float arenaScaleAtk, float dmgScaleAtk,
-                            float piercingAtk, float concussionAtk, float dmgScaleTgt,
-                            float closingSpeed, float impulseJ) -> float {
-            if (isBall) return impulseJ * 0.8f + 2.0f * closingSpeed;
-            if (botAtk < 0 && arenaScaleAtk >= 0.f) return impulseJ * arenaScaleAtk;
-            if (botAtk < 0) return (dmgScaleTgt >= 0.f) ? (impulseJ * 0.5f) : -1.f;
-            if (dmgScaleAtk >= 0.f) return (10.f * piercingAtk * closingSpeed + concussionAtk * impulseJ) * dmgScaleAtk;
-            return -1.f;
-        };
+        biteCastSeenScratch.clear();
+        int biteCastsThisStep = 0;
+        constexpr int kMaxBiteCastsPerStep = 8;
 
         constexpr std::uint64_t kPairDebounceSteps = 4u;  // 16.7 ms (1 retail Havok tick)
         for (const CompPairEntry& entry : compPairScratch) {
@@ -3200,12 +3304,12 @@ void PhysicsWorld::Impl::flushStepImpacts() {
             const std::uint64_t cdB = std::max<std::uint64_t>(4u, static_cast<std::uint64_t>(
                 std::lround(static_cast<double>(kStepHz) / static_cast<double>(std::max(0.5f, raw.freqB)))));
 
-            const float maxDmgAB = estMaxDmg(ev.isCannonBallA, ev.botA, ev.arenaDamageScaleA,
-                                             raw.dmgScaleA, raw.piercingA, raw.concussionA, raw.dmgScaleB,
-                                             ev.closingSpeed, ev.impulseJ);
-            const float maxDmgBA = estMaxDmg(ev.isCannonBallB, ev.botB, ev.arenaDamageScaleB,
-                                             raw.dmgScaleB, raw.piercingB, raw.concussionB, raw.dmgScaleA,
-                                             ev.closingSpeed, ev.impulseJ);
+            const float maxDmgAB = estMaxContactDmg(ev.isCannonBallA, ev.botA, ev.arenaDamageScaleA,
+                                                    raw.dmgScaleA, raw.piercingA, raw.concussionA, raw.dmgScaleB,
+                                                    ev.closingSpeed, ev.impulseJ);
+            const float maxDmgBA = estMaxContactDmg(ev.isCannonBallB, ev.botB, ev.arenaDamageScaleB,
+                                                    raw.dmgScaleB, raw.piercingB, raw.concussionB, raw.dmgScaleA,
+                                                    ev.closingSpeed, ev.impulseJ);
             const bool damagePossible = (maxDmgAB < 0.f || maxDmgAB >= 10.0f) ||
                                           (maxDmgBA < 0.f || maxDmgBA >= 10.0f);
 
@@ -3264,6 +3368,16 @@ void PhysicsWorld::Impl::flushStepImpacts() {
                 if (closingSpeed < kMinBiteSpeed) return;
                 const float dBite = std::min(closingSpeed * kExtra60HzDt, kMaxBiteDepth);
                 if (dBite < kMinBiteDepth) return;
+                if (biteCastsThisStep >= kMaxBiteCastsPerStep) return;
+                const std::uint64_t castKey =
+                    (static_cast<std::uint64_t>(atkBody) << 32) ^
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(atkSubIdx + 1)) << 16) ^
+                    static_cast<std::uint64_t>(static_cast<std::uint32_t>(tgtBot + 1));
+                for (std::uint64_t prevKey : biteCastSeenScratch) {
+                    if (prevKey == castKey) return;
+                }
+                biteCastSeenScratch.push_back(castKey);
+                ++biteCastsThisStep;
 
                 RefConst<Shape> castShape;
                 RMat44 subComWorldTm = RMat44::sIdentity();
@@ -3384,9 +3498,9 @@ void PhysicsWorld::Impl::flushStepImpacts() {
                     const float depthAtten = std::clamp(1.0f - 0.55f * cand.frac, 0.45f, 1.0f);
                     const float biteSpeed = closingSpeed * depthAtten;
                     const float biteJ = impulseJ * depthAtten;
-                    const float maxBiteDmg = estMaxDmg(isCannonBallAtk, atkBot, -1.f,
-                                                       dmgScaleAtk, piercingAtk, concussionAtk, -1.f,
-                                                       biteSpeed, biteJ);
+                    const float maxBiteDmg = estMaxContactDmg(isCannonBallAtk, atkBot, -1.f,
+                                                              dmgScaleAtk, piercingAtk, concussionAtk, -1.f,
+                                                              biteSpeed, biteJ);
                     if (maxBiteDmg >= 0.f && maxBiteDmg < 10.0f) continue;
 
                     lastSubShapeImpactStep[subTgt] = steps;

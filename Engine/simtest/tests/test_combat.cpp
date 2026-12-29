@@ -563,7 +563,8 @@ RA2_TEST(combat, damage_pipeline, Unit) {
     const auto rHit4 = applyDamageToBot(bot, 0, 41.f, {0, 0, 0}, posFn);
     const auto rPostChassis = applyDamageToBot(bot, 0, 60.f, {0, 0, 0}, posFn);
     bot.comps.push_back({false, 2, 50.f, 10.f, 20.f, true});
-    const auto rPostComp = applyDamageToBot(bot, 4, 100.f, {0, 0, 0}, posFn);
+    const auto rPostComp1 = applyDamageToBot(bot, 4, 100.f, {0, 0, 0}, posFn);
+    const auto rPostComp = applyDamageToBot(bot, 4, 25.f, {0, 0, 0}, posFn);
 
     RA2_CHECK_EQ(rLow.appliedDmg, 0.f);
     RA2_CHECK_EQ(rHit1.appliedDmg, 60.f);
@@ -585,7 +586,10 @@ RA2_TEST(combat, damage_pipeline, Unit) {
     RA2_CHECK(bot.destroyed);
     RA2_CHECK(!rPostChassis.critTriggered);
     RA2_CHECK(!rPostChassis.destroyedNow);
+    RA2_CHECK_EQ(rPostComp1.fracturedComp, -1);
+    RA2_CHECK_NEAR(rPostComp1.appliedDmg, 10.f, 1e-3f);
     RA2_CHECK_EQ(rPostComp.fracturedComp, 4);
+    RA2_CHECK_EQ(rPostComp.appliedDmg, 0.f);
 
     PhysicsWorld w;
     w.setGravity({0, 0, 0});
@@ -758,19 +762,23 @@ RA2_TEST(combat, fracture_detachment, Unit) {
     const auto r1 = applyDamageToBot(cb, 2, 70.f, {0, 0, 0}, nullptr);
     const float hpAfter1 = cb.comps[2].curHp;
     const bool smokeAfter1 = cb.comps[2].smoking;
-    const auto r2 = applyDamageToBot(cb, 2, 10.f, {0, 0, 0}, nullptr);
+    // Retail FUN_0045f2b0: massive hit from positive HP zeroes HP without one-shotting.
+    const auto r2 = applyDamageToBot(cb, 2, 100.f, {0, 0, 0}, nullptr);
     const float hpAfter2 = cb.comps[2].curHp;
-    const auto r3 = applyDamageToBot(cb, 2, 12.f, {0, 0, 0}, nullptr);
+    const auto r2b = applyDamageToBot(cb, 2, 15.f, {0, 0, 0}, nullptr);
+    const auto r3 = applyDamageToBot(cb, 2, 16.f, {0, 0, 0}, nullptr);
     RA2_CHECK_EQ(r1.fracturedComp, -1);
     RA2_CHECK_NEAR(hpAfter1, 30.f, 1e-3f);
     RA2_CHECK(smokeAfter1);
     RA2_CHECK_EQ(r1.appliedDmg, 70.f);
     RA2_CHECK_EQ(r2.fracturedComp, -1);
-    RA2_CHECK_NEAR(hpAfter2, 20.f, 1e-3f);
-    RA2_CHECK_EQ(r2.appliedDmg, 10.f);
+    RA2_CHECK_NEAR(hpAfter2, 0.f, 1e-3f);
+    RA2_CHECK_EQ(r2.appliedDmg, 30.f);
+    RA2_CHECK_EQ(r2b.fracturedComp, -1);
+    RA2_CHECK_EQ(r2b.appliedDmg, 0.f);
     RA2_CHECK_EQ(r3.fracturedComp, 2);
-    RA2_CHECK_NEAR(cb.comps[2].curHp, 8.f, 1e-3f);
-    RA2_CHECK_EQ(r3.appliedDmg, 12.f);
+    RA2_CHECK_NEAR(cb.comps[2].curHp, 0.f, 1e-3f);
+    RA2_CHECK_EQ(r3.appliedDmg, 0.f);
 
     const std::vector<int> detached = detachSubtree(bot, cb, 2);
     RA2_REQUIRE_EQ(detached.size(), size_t{3});

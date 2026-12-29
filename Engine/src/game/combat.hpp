@@ -15,10 +15,10 @@ constexpr int kChassisDestroyCritHits = 3;           // FUN_004df120 -> FUN_0041
 constexpr float kInternalSpillRadius = 1.0f;         // FUN_004e2540
 constexpr float kTrafficBlinkYellowPeriod = 0.4f;    // FUN_004b3640 (0x3ecccccd)
 constexpr float kTrafficBlinkRedPeriod = 0.2f;       // FUN_004b3640 (0x3e4ccccd)
-// External component fracture tuning: stock RA2 (FUN_0045f2b0) checks curHp <= 0.0f and dmg > fracture.
-// Tuned ~25% easier (<= 25% remaining HP post-hit and dmg > 0.75 * fracture) while keeping match points unchanged.
-constexpr float kFractureHpRatio = 0.25f;
-constexpr float kFractureDmgMult = 0.75f;
+// Retail RA2 (FUN_0045f2b0): checks curHp <= 0.0f BEFORE subtracting dmg, and dmg > fracture (1.0x).
+// Thus intact external components can never be one-shot from positive HP; they must reach 0 HP first.
+constexpr float kFractureHpRatio = 0.0f;
+constexpr float kFractureDmgMult = 1.0f;
 
 // Ghidra-verified FUN_0045fa90: degrades component performance linearly from 1.0 at full HP to 0.5 at <= 0 HP.
 inline float scaleByHp(float curHp, float maxHp) {

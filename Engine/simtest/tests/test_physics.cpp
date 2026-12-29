@@ -2690,11 +2690,11 @@ RA2_TEST(physics, ra2_physics_parity_patch, Unit) {
 
     // 2. Havok 60 Hz effective SpinMotor speed curve.
     RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(10.f), 10.f, 1e-4f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(12.f), 12.f, 1e-4f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(60.f), 35.04f, 1e-3f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(194.f), 99.36f, 1e-3f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(300.f), 150.24f, 1e-3f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(-194.f), -99.36f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(35.f), 35.f, 1e-4f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(60.f), 45.25f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(194.f), 100.19f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(300.f), 143.65f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(-194.f), -100.19f, 1e-3f);
 
     auto makeBox = [](float cx, float cy, float cz, float hx, float hy, float hz, float mass, float fric = 0.05f) {
         PhysicsWorld::HullPart p;

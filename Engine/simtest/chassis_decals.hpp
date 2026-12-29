@@ -57,11 +57,14 @@ struct ChassisDecalTri {
 struct ChassisDecals {
     static constexpr int kMaxStampsPerBot = 64;
     static constexpr float kMinStampCooldown = 0.08f;
+    static constexpr int kMaxIslandMaskDim = 256;
 
     std::vector<ChassisDecalTri> tris;
     int texW = 0, texH = 0;
+    int islandW = 0, islandH = 0;
     std::vector<std::uint8_t> curPixels;
     std::vector<std::int16_t> pixelIsland;
+    int dirtyX0 = 0, dirtyY0 = 0, dirtyX1 = -1, dirtyY1 = -1;
     int stampCount = 0;
     float lastStampTime = -1.f;
     bool dirty = false;
@@ -72,12 +75,49 @@ struct ChassisDecals {
         tris.clear();
         texW = 0;
         texH = 0;
+        islandW = 0;
+        islandH = 0;
         curPixels.clear();
         pixelIsland.clear();
+        dirtyX0 = dirtyY0 = 0;
+        dirtyX1 = dirtyY1 = -1;
         stampCount = 0;
         lastStampTime = -1.f;
         dirty = false;
         hasStamps = false;
+    }
+
+    void clearDirtyRect() {
+        dirtyX0 = dirtyY0 = 0;
+        dirtyX1 = dirtyY1 = -1;
+        dirty = false;
+    }
+
+    bool extractDirtyRect(int& outX, int& outY, int& outW, int& outH, std::vector<std::uint8_t>& outPixels) const {
+        if (texW <= 0 || texH <= 0 || curPixels.size() != static_cast<size_t>(texW) * texH * 4u) return false;
+        if (dirtyX1 < dirtyX0 || dirtyY1 < dirtyY0) {
+            outX = 0; outY = 0; outW = texW; outH = texH;
+            return false;  // caller should upload full curPixels
+        }
+        const int x0 = std::clamp(dirtyX0, 0, texW - 1);
+        const int y0 = std::clamp(dirtyY0, 0, texH - 1);
+        const int x1 = std::clamp(dirtyX1, x0, texW - 1);
+        const int y1 = std::clamp(dirtyY1, y0, texH - 1);
+        const int rw = x1 - x0 + 1;
+        const int rh = y1 - y0 + 1;
+        if (rw >= texW && rh >= texH) {
+            outX = 0; outY = 0; outW = texW; outH = texH;
+            return false;  // full-texture upload is direct
+        }
+        outX = x0; outY = y0; outW = rw; outH = rh;
+        outPixels.resize(static_cast<size_t>(rw) * rh * 4u);
+        const size_t rowBytes = static_cast<size_t>(rw) * 4u;
+        const size_t fullStride = static_cast<size_t>(texW) * 4u;
+        for (int r = 0; r < rh; ++r) {
+            const std::uint8_t* src = curPixels.data() + static_cast<size_t>(y0 + r) * fullStride + static_cast<size_t>(x0) * 4u;
+            std::copy_n(src, rowBytes, outPixels.data() + static_cast<size_t>(r) * rowBytes);
+        }
+        return true;
     }
 
     bool valid() const { return !tris.empty() && texW > 0 && texH > 0; }
@@ -178,6 +218,8 @@ struct ChassisDecals {
         DecalBitmap fresh;
         if (DecalBitmap::decodeTga(srcChassisTga, true, fresh) && fresh.w == texW && fresh.h == texH) {
             curPixels = std::move(fresh.rgba);
+            dirtyX0 = 0; dirtyY0 = 0;
+            dirtyX1 = texW - 1; dirtyY1 = texH - 1;
             dirty = true;
             return true;
         }
@@ -283,7 +325,9 @@ struct ChassisDecals {
             const float v = (static_cast<float>(py) + 0.5f) / static_cast<float>(texH);
             const float dv = v - hv;
             for (int px = px0; px <= px1; ++px) {
-                if (pixelIsland[static_cast<size_t>(py) * texW + px] != ht.island) continue;
+                const int ix = (px * islandW) / texW;
+                const int iy = (py * islandH) / texH;
+                if (pixelIsland[static_cast<size_t>(iy) * islandW + ix] != ht.island) continue;
                 const float u = (static_cast<float>(px) + 0.5f) / static_cast<float>(texW);
                 const float du = u - hu;
                 const float lx = ( dvdy * du - dudy * dv) * invDetJ;
@@ -323,6 +367,15 @@ struct ChassisDecals {
             ++stampCount;
             lastStampTime = matchTime;
             hasStamps = true;
+            if (dirtyX1 < dirtyX0 || dirtyY1 < dirtyY0) {
+                dirtyX0 = px0; dirtyY0 = py0;
+                dirtyX1 = px1; dirtyY1 = py1;
+            } else {
+                dirtyX0 = std::min(dirtyX0, px0);
+                dirtyY0 = std::min(dirtyY0, py0);
+                dirtyX1 = std::max(dirtyX1, px1);
+                dirtyY1 = std::max(dirtyY1, py1);
+            }
             dirty = true;
         }
         return anyBlended;
@@ -346,16 +399,18 @@ private:
             }
         }
         if (pixelIsland.empty() && texW > 0 && texH > 0) {
-            pixelIsland.assign(static_cast<size_t>(texW) * texH, -1);
+            islandW = std::min(texW, kMaxIslandMaskDim);
+            islandH = std::min(texH, kMaxIslandMaskDim);
+            pixelIsland.assign(static_cast<size_t>(islandW) * islandH, -1);
             for (const ChassisDecalTri& t : tris) {
                 const float minU = std::clamp(std::min({t.u0, t.u1, t.u2}), 0.f, 1.f);
                 const float maxU = std::clamp(std::max({t.u0, t.u1, t.u2}), 0.f, 1.f);
                 const float minV = std::clamp(std::min({t.v0, t.v1, t.v2}), 0.f, 1.f);
                 const float maxV = std::clamp(std::max({t.v0, t.v1, t.v2}), 0.f, 1.f);
-                const int x0 = std::clamp(static_cast<int>(std::floor(minU * texW)) - 1, 0, texW - 1);
-                const int x1 = std::clamp(static_cast<int>(std::ceil(maxU * texW)) + 1, 0, texW - 1);
-                const int y0 = std::clamp(static_cast<int>(std::floor(minV * texH)) - 1, 0, texH - 1);
-                const int y1 = std::clamp(static_cast<int>(std::ceil(maxV * texH)) + 1, 0, texH - 1);
+                const int x0 = std::clamp(static_cast<int>(std::floor(minU * islandW)) - 1, 0, islandW - 1);
+                const int x1 = std::clamp(static_cast<int>(std::ceil(maxU * islandW)) + 1, 0, islandW - 1);
+                const int y0 = std::clamp(static_cast<int>(std::floor(minV * islandH)) - 1, 0, islandH - 1);
+                const int y1 = std::clamp(static_cast<int>(std::ceil(maxV * islandH)) + 1, 0, islandH - 1);
 
                 const float dv0 = t.v1 - t.v0, du0 = t.u1 - t.u0;
                 const float dv1 = t.v2 - t.v0, du1 = t.u2 - t.u0;
@@ -363,31 +418,31 @@ private:
                 if (std::fabs(denom) <= 1e-8f) continue;
                 const float invD = 1.f / denom;
                 for (int py = y0; py <= y1; ++py) {
-                    const float pv = (static_cast<float>(py) + 0.5f) / static_cast<float>(texH);
+                    const float pv = (static_cast<float>(py) + 0.5f) / static_cast<float>(islandH);
                     for (int px = x0; px <= x1; ++px) {
-                        const float pu = (static_cast<float>(px) + 0.5f) / static_cast<float>(texW);
+                        const float pu = (static_cast<float>(px) + 0.5f) / static_cast<float>(islandW);
                         const float q0 = pu - t.u0, q1 = pv - t.v0;
                         const float b1 = (q0 * dv1 - du1 * q1) * invD;
                         const float b2 = (du0 * q1 - q0 * dv0) * invD;
                         const float b0 = 1.f - b1 - b2;
                         if (b0 >= -0.02f && b1 >= -0.02f && b2 >= -0.02f) {
-                            pixelIsland[static_cast<size_t>(py) * texW + px] = static_cast<std::int16_t>(t.island);
+                            pixelIsland[static_cast<size_t>(py) * islandW + px] = static_cast<std::int16_t>(t.island);
                         }
                     }
                 }
             }
             // One-pixel 4-neighbor seam margin dilation without overwriting already-assigned islands.
             std::vector<std::int16_t> dilated = pixelIsland;
-            for (int py = 0; py < texH; ++py) {
-                for (int px = 0; px < texW; ++px) {
-                    if (pixelIsland[static_cast<size_t>(py) * texW + px] >= 0) continue;
+            for (int py = 0; py < islandH; ++py) {
+                for (int px = 0; px < islandW; ++px) {
+                    if (pixelIsland[static_cast<size_t>(py) * islandW + px] >= 0) continue;
                     const int dx[4] = {-1, 1, 0, 0}, dy[4] = {0, 0, -1, 1};
                     for (int k = 0; k < 4; ++k) {
                         const int nx = px + dx[k], ny = py + dy[k];
-                        if (nx >= 0 && nx < texW && ny >= 0 && ny < texH) {
-                            const std::int16_t isl = pixelIsland[static_cast<size_t>(ny) * texW + nx];
+                        if (nx >= 0 && nx < islandW && ny >= 0 && ny < islandH) {
+                            const std::int16_t isl = pixelIsland[static_cast<size_t>(ny) * islandW + nx];
                             if (isl >= 0) {
-                                dilated[static_cast<size_t>(py) * texW + px] = isl;
+                                dilated[static_cast<size_t>(py) * islandW + px] = isl;
                                 break;
                             }
                         }

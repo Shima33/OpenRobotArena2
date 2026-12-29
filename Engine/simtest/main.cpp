@@ -2936,19 +2936,27 @@ int main(int argc, char** argv) {
                          mesh.normals, mesh.vertexCount * 3 * static_cast<int>(sizeof(float)), 0);
         s.chassisDeform.dirty = false;
     };
+    std::vector<std::uint8_t> decalPatchScratch;
     auto flushChassisDecalTex = [&](Slot& s) {
         if (headless || s.chassisGpuIdx < 0 || s.chassisGpuIdx >= static_cast<int>(s.gpu.size())) {
-            s.chassisDecals.dirty = false;
+            s.chassisDecals.clearDirtyRect();
             return;
         }
         Texture2D& tex = s.gpu[s.chassisGpuIdx].tex;
         if (tex.id == 0 || s.chassisDecals.curPixels.size() !=
                                static_cast<size_t>(s.chassisDecals.texW) * s.chassisDecals.texH * 4u) {
-            s.chassisDecals.dirty = false;
+            s.chassisDecals.clearDirtyRect();
             return;
         }
-        UpdateTexture(tex, s.chassisDecals.curPixels.data());
-        s.chassisDecals.dirty = false;
+        int rx = 0, ry = 0, rw = 0, rh = 0;
+        if (s.chassisDecals.extractDirtyRect(rx, ry, rw, rh, decalPatchScratch)) {
+            UpdateTextureRec(tex, Rectangle{static_cast<float>(rx), static_cast<float>(ry),
+                                            static_cast<float>(rw), static_cast<float>(rh)},
+                             decalPatchScratch.data());
+        } else {
+            UpdateTexture(tex, s.chassisDecals.curPixels.data());
+        }
+        s.chassisDecals.clearDirtyRect();
         if (!s.chassisDecals.hasStamps) s.chassisDecals.releaseCpuCache();
     };
     MotorAudioPool motorAudio;
@@ -4854,7 +4862,120 @@ int main(int argc, char** argv) {
         return {org.x + r.x, org.y + r.y, org.z + r.z};
     };
     const bool dbgDetach = std::getenv("RA2_DBGDETACH") != nullptr;
-    auto detachBotComponent = [&](int botIdx, int rootCompIdx) {
+    struct DetachBatch {
+        std::vector<std::uint8_t> dirtyBodies;
+        bool powerChanged = false;
+    };
+    auto flushDetachBatch = [&](int botIdx, DetachBatch& batch) {
+        if (!physics || botIdx < 0 || botIdx >= static_cast<int>(sim.size()) || botIdx >= static_cast<int>(slots.size())) return;
+        auto& st = sim[botIdx];
+        const auto& s = slots[botIdx];
+        const int nComps = static_cast<int>(s.bot.components.size());
+        const int nBodies = static_cast<int>(st.simBodies.size());
+        if (batch.dirtyBodies.size() < static_cast<size_t>(nBodies)) batch.dirtyBodies.resize(nBodies, 0);
+
+        bool anyDirty = false;
+        for (int bi = 0; bi < nBodies; ++bi) {
+            if (batch.dirtyBodies[bi]) { anyDirty = true; break; }
+        }
+        if (anyDirty) {
+            std::vector<std::vector<ra2::sim::PhysicsWorld::HullPart>> remByBody(nBodies);
+            std::vector<float> rawRemMass(nBodies, 0.f);
+            for (size_t hi = 0; hi < s.hulls.size() && hi < st.hullBodyIdx.size(); ++hi) {
+                const int hb = st.hullBodyIdx[hi];
+                if (hb < 0 || hb >= nBodies || !batch.dirtyBodies[hb]) continue;
+                remByBody[hb].push_back(s.hulls[hi]);
+                if (s.hulls[hi].mass > 0.f) rawRemMass[hb] += s.hulls[hi].mass;
+            }
+
+            // Disable any remaining drives whose child body just became empty.
+            for (Drive& d : st.drives) {
+                if (d.detached) continue;
+                if (d.bodyIdx > 0 && d.bodyIdx < nBodies && batch.dirtyBodies[d.bodyIdx] && remByBody[d.bodyIdx].empty()) {
+                    if (d.burst >= 0) physics->disableBurstMotor(d.burst);
+                    if (d.piston >= 0) physics->disableBurstPiston(d.piston);
+                    if (d.wheel >= 0) { physics->disableWheel(d.wheel, true); d.wheel = -1; }
+                    if (d.slider >= 0) physics->disableConstraint(d.slider);
+                    if (d.hinge >= 0) physics->disableConstraint(d.hinge);
+                    d.detached = true;
+                }
+            }
+
+            std::vector<std::uint8_t> dirtyBatchBody(nBodies, 0);
+            for (int bi = 0; bi < nBodies; ++bi) {
+                if (!batch.dirtyBodies[bi] || st.simBodies[bi] == ra2::sim::kInvalidBody) continue;
+                dirtyBatchBody[bi] = 1;
+                if (remByBody[bi].empty() && bi > 0) {
+                    // Defensively re-parent any still-attached visual parts (e.g. hull-less custom/DSL motor axles).
+                    for (size_t gi = 0; gi < s.gpu.size() && gi < st.partBodyIdx.size(); ++gi) {
+                        if (st.partBodyIdx[gi] != bi) continue;
+                        const GpuPart& g = s.gpu[gi];
+                        if (g.comp < 0 || g.comp >= nComps || st.combat.comps[g.comp].detachState != 0) continue;
+                        const int fallbackB = std::clamp(st.bodyOfComp[g.comp], 0, nBodies - 1);
+                        if (fallbackB != bi && st.simBodies[fallbackB] != ra2::sim::kInvalidBody) {
+                            st.partBodyIdx[gi] = fallbackB;
+                            auto& srcOb = st.opaqueByBody[bi];
+                            srcOb.erase(std::remove(srcOb.begin(), srcOb.end(), static_cast<int>(gi)), srcOb.end());
+                            if (g.kind == 0 && !g.translucent && !g.isInternalHidden) {
+                                st.opaqueByBody[fallbackB].push_back(static_cast<int>(gi));
+                            }
+                            dirtyBatchBody[fallbackB] = 1;
+                        }
+                    }
+                    physics->removeBody(st.simBodies[bi]);
+                    st.simBodies[bi] = ra2::sim::kInvalidBody;
+                    if (bi < static_cast<int>(st.bodyValid.size())) st.bodyValid[bi] = false;
+                } else if (!remByBody[bi].empty()) {
+                    if (bi > 0 && rawRemMass[bi] > 0.f && rawRemMass[bi] < st.minChildMass) {
+                        const float sc = st.minChildMass / rawRemMass[bi];
+                        for (auto& h : remByBody[bi]) if (h.mass > 0.f) h.mass *= sc;
+                    }
+                    physics->rebuildDynamicCompound(st.simBodies[bi], remByBody[bi], 0.5f, rawRemMass[bi]);
+                }
+            }
+            for (int bi = 0; bi < nBodies; ++bi) {
+                auto& ob = st.opaqueByBody[bi];
+                const size_t prevSz = ob.size();
+                ob.erase(std::remove_if(ob.begin(), ob.end(),
+                                        [&](int gi) { return gi >= 0 && gi < static_cast<int>(st.partBodyIdx.size()) && st.partBodyIdx[gi] < 0; }),
+                         ob.end());
+                if (ob.size() != prevSz) dirtyBatchBody[bi] = 1;
+            }
+            // Rebuild/clear opaque batches only after detached parts have been removed from partBodyIdx & opaqueByBody.
+            for (int bi = 0; bi < nBodies; ++bi) {
+                if (!dirtyBatchBody[bi]) continue;
+                if (st.simBodies[bi] == ra2::sim::kInvalidBody) {
+                    if (bi < static_cast<int>(st.opaqueBatches.size())) st.opaqueBatches[bi].clear();
+                    if (bi < static_cast<int>(st.opaqueUnmergedByBody.size())) st.opaqueUnmergedByBody[bi].clear();
+                } else {
+                    rebuildBodyOpaqueBatches(botIdx, bi);
+                }
+            }
+        }
+        if (batch.powerChanged) {
+            float elecMaxCharge = 0.f, elecMaxOut = 0.f, airMaxCharge = 0.f, airMaxOut = 0.f;
+            bool hasBattery = false, hasAirTank = false;
+            for (int ci = 0; ci < nComps && ci < static_cast<int>(st.combat.comps.size()); ++ci) {
+                if (st.combat.comps[ci].detachState != 0) continue;
+                const ComponentStats* cst = catalog.statsFor(s.bot.components[ci].file);
+                if (!cst) continue;
+                if (cst->base == "Battery") {
+                    elecMaxCharge += std::max(0.f, cst->elecTotal);
+                    elecMaxOut += std::max(0.f, cst->elecRate);
+                    hasBattery = true;
+                } else if (cst->base == "AirTank") {
+                    airMaxCharge += std::max(0.f, cst->airTotal);
+                    airMaxOut += std::max(0.f, cst->airRate);
+                    hasAirTank = true;
+                }
+            }
+            physics->updateBotPowerCapacity(botIdx, elecMaxCharge, elecMaxOut, airMaxCharge, airMaxOut, hasBattery, hasAirTank);
+        }
+        syncBotCombatDegradation(botIdx);
+        std::fill(batch.dirtyBodies.begin(), batch.dirtyBodies.end(), 0);
+        batch.powerChanged = false;
+    };
+    auto detachBotComponent = [&](int botIdx, int rootCompIdx, DetachBatch* batch = nullptr) {
         if (!physics || botIdx < 0 || botIdx >= static_cast<int>(sim.size()) || botIdx >= static_cast<int>(slots.size())) return;
         auto& st = sim[botIdx];
         const auto& s = slots[botIdx];
@@ -4926,25 +5047,11 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Gather remaining attached hulls per affected body so we know which child bodies became empty.
-        std::vector<std::vector<ra2::sim::PhysicsWorld::HullPart>> remByBody(nBodies);
-        std::vector<float> rawRemMass(nBodies, 0.f);
-        for (size_t hi = 0; hi < s.hulls.size() && hi < st.hullBodyIdx.size(); ++hi) {
-            const int hb = st.hullBodyIdx[hi];
-            if (hb < 0 || hb >= nBodies || !affectedBody[hb]) continue;
-            remByBody[hb].push_back(s.hulls[hi]);
-            if (s.hulls[hi].mass > 0.f) rawRemMass[hb] += s.hulls[hi].mass;
-        }
-
-        // Disable Drive constraints only when the motor/actuator itself detached or its body became empty.
-        // When only a wheel detaches from an intact motor/steering hub, disable Magic Mobility wheel propulsion
-        // but keep the hinge active so the axle stays attached to the motor.
+        // Disable Drive constraints when the motor/actuator itself detached.
+        // Empty-body drive checks and compound/VBO rebuilds run in flushDetachBatch().
         for (Drive& d : st.drives) {
             if (d.detached) continue;
-            bool motorGone = (d.comp >= 0 && d.comp < nComps && st.combat.comps[d.comp].detachState != 0);
-            if (!motorGone && d.bodyIdx > 0 && d.bodyIdx < nBodies && affectedBody[d.bodyIdx] && remByBody[d.bodyIdx].empty()) {
-                motorGone = true;
-            }
+            const bool motorGone = (d.comp >= 0 && d.comp < nComps && st.combat.comps[d.comp].detachState != 0);
             if (motorGone) {
                 if (d.burst >= 0) physics->disableBurstMotor(d.burst);
                 if (d.piston >= 0) physics->disableBurstPiston(d.piston);
@@ -5008,38 +5115,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Rebuild affected bodies with remaining hulls or remove emptied child bodies before next step.
-        std::vector<std::uint8_t> dirtyBatchBody(nBodies, 0);
+        DetachBatch localBatch;
+        DetachBatch& targetBatch = batch ? *batch : localBatch;
+        if (targetBatch.dirtyBodies.size() < static_cast<size_t>(nBodies)) {
+            targetBatch.dirtyBodies.resize(nBodies, 0);
+        }
         for (int bi = 0; bi < nBodies; ++bi) {
-            if (!affectedBody[bi] || st.simBodies[bi] == ra2::sim::kInvalidBody) continue;
-            dirtyBatchBody[bi] = 1;
-            if (remByBody[bi].empty() && bi > 0) {
-                // Defensively re-parent any still-attached visual parts (e.g. hull-less custom/DSL motor axles).
-                for (size_t gi = 0; gi < s.gpu.size() && gi < st.partBodyIdx.size(); ++gi) {
-                    if (st.partBodyIdx[gi] != bi) continue;
-                    const GpuPart& g = s.gpu[gi];
-                    if (g.comp < 0 || g.comp >= nComps || isDetached[g.comp]) continue;
-                    const int fallbackB = std::clamp(st.bodyOfComp[g.comp], 0, nBodies - 1);
-                    if (fallbackB != bi && st.simBodies[fallbackB] != ra2::sim::kInvalidBody) {
-                        st.partBodyIdx[gi] = fallbackB;
-                        auto& srcOb = st.opaqueByBody[bi];
-                        srcOb.erase(std::remove(srcOb.begin(), srcOb.end(), static_cast<int>(gi)), srcOb.end());
-                        if (g.kind == 0 && !g.translucent && !g.isInternalHidden) {
-                            st.opaqueByBody[fallbackB].push_back(static_cast<int>(gi));
-                        }
-                        dirtyBatchBody[fallbackB] = 1;
-                    }
-                }
-                physics->removeBody(st.simBodies[bi]);
-                st.simBodies[bi] = ra2::sim::kInvalidBody;
-                if (bi < static_cast<int>(st.bodyValid.size())) st.bodyValid[bi] = false;
-            } else if (!remByBody[bi].empty()) {
-                if (bi > 0 && rawRemMass[bi] > 0.f && rawRemMass[bi] < st.minChildMass) {
-                    const float sc = st.minChildMass / rawRemMass[bi];
-                    for (auto& h : remByBody[bi]) if (h.mass > 0.f) h.mass *= sc;
-                }
-                physics->rebuildDynamicCompound(st.simBodies[bi], remByBody[bi], 0.5f, rawRemMass[bi]);
-            }
+            if (affectedBody[bi]) targetBatch.dirtyBodies[bi] = 1;
         }
 
         // Spawn a single loose Arenium debris body preserving exact live world pose & momentum.
@@ -5163,17 +5245,7 @@ int main(int argc, char** argv) {
             ob.erase(std::remove_if(ob.begin(), ob.end(),
                                     [&](int gi) { return gi >= 0 && gi < static_cast<int>(st.partBodyIdx.size()) && st.partBodyIdx[gi] < 0; }),
                      ob.end());
-            if (ob.size() != prevSz) dirtyBatchBody[bi] = 1;
-        }
-        // Rebuild/clear opaque batches only after detached parts have been removed from partBodyIdx & opaqueByBody.
-        for (int bi = 0; bi < nBodies; ++bi) {
-            if (!dirtyBatchBody[bi]) continue;
-            if (st.simBodies[bi] == ra2::sim::kInvalidBody) {
-                if (bi < static_cast<int>(st.opaqueBatches.size())) st.opaqueBatches[bi].clear();
-                if (bi < static_cast<int>(st.opaqueUnmergedByBody.size())) st.opaqueUnmergedByBody[bi].clear();
-            } else {
-                rebuildBodyOpaqueBatches(botIdx, bi);
-            }
+            if (ob.size() != prevSz) targetBatch.dirtyBodies[bi] = 1;
         }
         if (debrisBodyId != ra2::sim::kInvalidBody && !db.parts.empty()) {
             if (!headless) particles.emitDetachBurst(debrisOrigin.x, debrisOrigin.y, debrisOrigin.z);
@@ -5209,26 +5281,8 @@ int main(int argc, char** argv) {
         } else if (debrisBodyId != ra2::sim::kInvalidBody) {
             physics->removeBody(debrisBodyId);
         }
-        if (powerChanged) {
-            float elecMaxCharge = 0.f, elecMaxOut = 0.f, airMaxCharge = 0.f, airMaxOut = 0.f;
-            bool hasBattery = false, hasAirTank = false;
-            for (int ci = 0; ci < nComps && ci < static_cast<int>(st.combat.comps.size()); ++ci) {
-                if (st.combat.comps[ci].detachState != 0) continue;
-                const ComponentStats* cst = catalog.statsFor(s.bot.components[ci].file);
-                if (!cst) continue;
-                if (cst->base == "Battery") {
-                    elecMaxCharge += std::max(0.f, cst->elecTotal);
-                    elecMaxOut += std::max(0.f, cst->elecRate);
-                    hasBattery = true;
-                } else if (cst->base == "AirTank") {
-                    airMaxCharge += std::max(0.f, cst->airTotal);
-                    airMaxOut += std::max(0.f, cst->airRate);
-                    hasAirTank = true;
-                }
-            }
-            physics->updateBotPowerCapacity(botIdx, elecMaxCharge, elecMaxOut, airMaxCharge, airMaxOut, hasBattery, hasAirTank);
-        }
-        syncBotCombatDegradation(botIdx);
+        if (powerChanged) targetBatch.powerChanged = true;
+        if (!batch) flushDetachBatch(botIdx, localBatch);
         if (dbgDmg || dbgDetach) {
             std::fprintf(stderr, "[DETACH] t=%.2f slot=%d(%s) root=c%d(%s) chain=%zu mass=%.1f debris=%zu\n",
                          matchElapsed, botIdx + 1, s.bot.name.c_str(), rootCompIdx,
@@ -5241,6 +5295,7 @@ int main(int argc, char** argv) {
         const auto impacts = physics->drainImpacts();
         if (matchOver || impacts.empty()) return;
         std::vector<std::pair<int, int>> pendingFractures;
+        std::vector<std::uint8_t> degradeDirtyBots(sim.size(), 0);
         struct PendingImpactSfx {
             std::string clip;
             Vec3 pos{};
@@ -5348,7 +5403,7 @@ int main(int argc, char** argv) {
                 tgtState.combat, tgtCompIdx, dmg, impactPt,
                 [&](int ci) { return compWorldPos(tgtBot, ci); });
             if (res.fracturedComp >= 0) pendingFractures.emplace_back(tgtBot, res.fracturedComp);
-            if (res.appliedDmg <= 0.f) return;
+            if (res.appliedDmg <= 0.f && res.fracturedComp < 0) return;
             if (!tgtEliminated) {
                 crowdAudio.onDamageHit(audio, playCombatAudio, res.appliedDmg, res.critTriggered, res.fracturedComp >= 0);
                 cinematicCam.onHit(matchElapsed, {impactPt.x, impactPt.y, impactPt.z},
@@ -5463,7 +5518,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            syncBotCombatDegradation(tgtBot);
+            degradeDirtyBots[tgtBot] = 1;
 
             if (!tgtEliminated && !atkStatic && atkBot >= 0 && atkBot < static_cast<int>(sim.size()) &&
                 atkBot != tgtBot && !sim[atkBot].eliminated &&
@@ -5511,17 +5566,31 @@ int main(int argc, char** argv) {
                             ev.botA, ev.compA, ev.closingSpeed, ev.impulseJ, pt, nBA, ev.isCannonBallB);
             }
         }
-        for (const auto& [bIdx, cIdx] : pendingFractures) {
-            detachBotComponent(bIdx, cIdx);
-            if (playCombatAudio) {
-                static constexpr const char* kFrcSfx[] = {
-                    "sounds\\frc_generic1.wav", "sounds\\frc_generic2.wav",
-                    "sounds\\frc_generic4.wav", "sounds\\frc_generic5.wav"
-                };
-                const int fi = static_cast<int>(nextAudioRand01() * 4.f) % 4;
-                audio.play3D(kFrcSfx[fi], compWorldPos(bIdx, cIdx), 0.88f,
-                             (0.98f + 0.04f * nextAudioRand01()) * slowPitch, 8.0f, 60.0f);
+        if (!pendingFractures.empty()) {
+            std::vector<DetachBatch> batches(sim.size());
+            std::vector<std::uint8_t> batchUsed(sim.size(), 0);
+            for (const auto& [bIdx, cIdx] : pendingFractures) {
+                if (bIdx >= 0 && bIdx < static_cast<int>(sim.size())) {
+                    detachBotComponent(bIdx, cIdx, &batches[bIdx]);
+                    batchUsed[bIdx] = 1;
+                    degradeDirtyBots[bIdx] = 0;  // flushDetachBatch syncs combat degradation once
+                }
+                if (playCombatAudio) {
+                    static constexpr const char* kFrcSfx[] = {
+                        "sounds\\frc_generic1.wav", "sounds\\frc_generic2.wav",
+                        "sounds\\frc_generic4.wav", "sounds\\frc_generic5.wav"
+                    };
+                    const int fi = static_cast<int>(nextAudioRand01() * 4.f) % 4;
+                    audio.play3D(kFrcSfx[fi], compWorldPos(bIdx, cIdx), 0.88f,
+                                 (0.98f + 0.04f * nextAudioRand01()) * slowPitch, 8.0f, 60.0f);
+                }
             }
+            for (size_t b = 0; b < batches.size(); ++b) {
+                if (batchUsed[b]) flushDetachBatch(static_cast<int>(b), batches[b]);
+            }
+        }
+        for (size_t b = 0; b < degradeDirtyBots.size(); ++b) {
+            if (degradeDirtyBots[b]) syncBotCombatDegradation(static_cast<int>(b));
         }
         if (!pendingImpactSfx.empty()) {
             constexpr size_t kMaxImpactSfxPerTick = 8;
@@ -6646,7 +6715,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 const auto tPhys0 = benchProf.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                const int maxPhysSteps = (!headless && slots.size() > 32) ? 8 : 16;
+                const int maxPhysSteps = (!headless) ? 6 : 16;
                 const int physStepsRan = physics->advance(simDt, maxPhysSteps);
                 const auto tCfx0 = benchProf.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (benchProf.enabled) {

@@ -106,15 +106,16 @@ DamageResult applyDamageToBot(BotCombatState& targetBot, int targetCompIdx, floa
     if (comp.mountZone <= 1 && !comp.damageable) {
         return res;
     }
-    const float applied = std::min(dmg, std::max(0.f, comp.curHp));
-    comp.curHp -= applied;
-    if (comp.detachState == 0 && comp.maxHp > 0.f && (comp.curHp / comp.maxHp) <= 0.5f) {
-        comp.smoking = true;
-    }
+    // Retail FUN_0045f2b0 checks pre-subtraction curHp <= 0.0f and dmg > fracture before subtracting damage.
     if (allowFracture && comp.mountZone > 1 && comp.fracture > 0.f &&
         comp.curHp <= comp.maxHp * kFractureHpRatio &&
         dmg > comp.fracture * kFractureDmgMult) {
         res.fracturedComp = targetCompIdx;
+    }
+    const float applied = std::min(dmg, std::max(0.f, comp.curHp));
+    comp.curHp -= applied;
+    if (comp.detachState == 0 && comp.maxHp > 0.f && (comp.curHp / comp.maxHp) <= 0.5f) {
+        comp.smoking = true;
     }
     res.appliedDmg = applied;
     return res;
