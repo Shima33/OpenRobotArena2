@@ -88,11 +88,12 @@ struct GpuPart {
     int kind = 0;  // 0 visual, 1 smartzone, 2 wheel grip zone, 3 collision mesh; non-visual kinds only draw in "show meshes" mode
 };
 
-static int debugKind(const GmfModel& model, const GmfObject& o, const std::string& lname) {
+static int debugKind(const GmfModel& model, const GmfObject& o, const std::string& lname, bool arena = false) {
     if (lname.find("collision") != std::string::npos ||
         std::find(model.collisionProxies.begin(), model.collisionProxies.end(), o.name) != model.collisionProxies.end()) return 3;
     if (lname.find("traction") != std::string::npos) return 2;
     if (lname.find("zone") != std::string::npos || lname.find("_sim") != std::string::npos) return 1;
+    if (!arena && model.isHiddenBodyCollisionMesh(o)) return 3;
     return 0;
 }
 
@@ -397,7 +398,7 @@ static void uploadGmfModel(const GmfModel& model, const std::string& modelDir, c
         if (o.type != 2 || o.mesh.faces.empty()) continue;
         std::string lname = o.name;
         std::transform(lname.begin(), lname.end(), lname.begin(), [](unsigned char c) { return std::tolower(c); });
-        const int kind = debugKind(model, o, lname);
+        const int kind = debugKind(model, o, lname, !part);
 
         std::vector<Mat4> worlds;
         if (kind == 3 && !part) {
@@ -1054,7 +1055,7 @@ int main(int argc, char** argv) {
 
     ComponentCatalog catalog;
     catalog.loadTsv(data + "/component_models.tsv");
-    catalog.loadCfz(assets + "/Components.cfz");
+    catalog.loadAllCfz(assets);
     catalog.loadStatsDir(assets + "/Components");
     try {
         if (!gAi.loadTeamsTxt(assets + "/AI/Teams.txt"))

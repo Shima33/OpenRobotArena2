@@ -30,7 +30,10 @@ public:
     PhysicsWorld& operator=(const PhysicsWorld&) = delete;
 
     // Feed real elapsed time; runs as many fixed steps as fit (capped to avoid a spiral of death). Returns steps taken.
-    int advance(float dt);
+    int advance(float dt, int maxSteps = 16);
+    bool willStep(float dt) const;
+    float interpAlpha() const;
+    void interpolatedPose(BodyId id, float alpha, V3& outOrigin, Quat4& outOrient) const;
     std::uint64_t stepCount() const;
 
     void setGravity(V3 g);
@@ -44,7 +47,13 @@ public:
         std::vector<float> xyz;  // 3 floats per point
         float mass = 0;          // <= 0: derive from hull volume * defaultDensity
         float friction = 0;      // <= 0: default; a body uses the highest friction among its hulls
-        int compIndex = -1;      // bot component index for per-sub-shape contact attribution
+        int compIndex = -1;            // bot component index for per-sub-shape contact attribution
+        float hitFrequency = 1.0f;     // RA2 Weapon .txt `frequency =` (Hz, default 1.0)
+        bool isWeapon = false;         // true for base == "Weapon" sub-shapes (tie-breaker in override body-pair dedupe)
+        float combatDamageScale = -1.f; // >= 0 enables pre-timer < 10.0 graze filter; < 0 bypasses (standalone tests)
+        float combatPiercing = 0.f;
+        float combatConcussion = 1.f;
+        bool isInternal = false;       // true for mountZone==1 internal components (skipped by Virtual 60 Hz Bite)
     };
     // Dynamic arena rigid body (e.g. FlexTop's tilting floor, Hamster Ball, Battlebox saws) built from convex HullParts
     // in body-local draw space. Total body mass is normalized to `totalMassKg` (if > 0) with inertia scaled.
@@ -84,12 +93,16 @@ public:
     void addAngularDashpot(BodyId body, float stiffness, float dampingRatio = 0.45f,
                            float yawStiffness = 0.f, float maxTiltRad = 0.66f);
     // Hinge between two bodies; point/axis in world space. Returns -1 on failure.
-    ConstraintId addHinge(BodyId a, BodyId b, V3 point, V3 axis, int botSlot = -1, float elecRate = 0.f);
+    ConstraintId addHinge(BodyId a, BodyId b, V3 point, V3 axis, int botSlot = -1, float elecRate = 0.f,
+                          bool isLimited = false, float minLimitRad = -3.1415927f, float maxLimitRad = 3.1415927f,
+                          float friction = 0.f);
     // Drives the hinge to `angularVelocity` (rad/s) with at most `maxTorque`.
     // `throttleFrac` >= 0 scales power demand in [0,1]; < 0 treats (|w| > 1e-3 && maxTorque > 0) as full demand.
     void setHingeMotor(ConstraintId c, float angularVelocity, float maxTorque, float throttleFrac = -1.f);
     // Drives hinge as a velocity-controlled servo when |targetVel| > 1e-3, and locks/holds the latched angle stiffly when 0.
-    void setHingeServo(ConstraintId c, float targetVel, float activeTorque, float holdTorque, float throttleFrac = -1.f);
+    // When `oneWayAssist` is true, torque is applied only along the sign of `targetVel` so external thrusters can overdrive it freely.
+    void setHingeServo(ConstraintId c, float targetVel, float activeTorque, float holdTorque,
+                       float throttleFrac = -1.f, bool oneWayAssist = false);
 
     using BurstId = int;
     enum class BurstState : int { Idle = 0, Firing = 1, Holding = 2, Retracting = 3 };
@@ -116,7 +129,8 @@ public:
     // Attaches a BurstPiston state machine to an existing slider with limits [0, stroke] along the slider axis.
     PistonId addBurstPiston(ConstraintId slider, BodyId bodyA, BodyId bodyB, float stroke,
                             float fireSpeed, float fireForce, float retractSpeed, float retractForce,
-                            float holdSecs = 0.2f, float cooldownSecs = 1.0f, int botSlot = -1, float airRate = 0.f);
+                            float holdSecs = 0.2f, float cooldownSecs = 1.0f, int botSlot = -1, float airRate = 0.f,
+                            bool invertedThruster = false, V3 thrusterWorldPoint = {0, 0, 0}, V3 thrusterWorldAxis = {0, 0, 0});
     void triggerBurstPiston(PistonId id, bool fire);
     BurstState burstPistonState(PistonId id) const;
     bool burstPistonReady(PistonId id) const;
@@ -129,12 +143,20 @@ public:
     using WheelId = int;
     WheelId addMagicWheel(BodyId chassis, BodyId wheel, V3 point, V3 axis, ConstraintId hinge = -1, float grip = 1.f,
                           bool driven = true, float shaftSpeed = 36.f, ConstraintId steerHinge = -1,
-                          float maxSteerRad = 0.61f, float resistance = 0.2f, int botSlot = -1, float elecRate = 0.f);
+                          float maxSteerRad = 0.61f, float resistance = 0.2f, int botSlot = -1, float elecRate = 0.f,
+                          bool noSpin = false);
+    // Sets an optional non-solid grip sensor shape (e.g. a wheel's `contact = wheel_traction` mesh)
+    // in the wheel body's origin-local frame (Jolt coords) used solely for Magic Mobility ground contact.
+    void setWheelGripShape(WheelId w, const std::vector<std::vector<float>>& hullVerts);
     // `spin` in [-1,1] is the signed throttle; it only turns the wheel visually/inertially (weak hinge motor at maxSpeed/radius).
     void setWheelDrive(WheelId w, float drive, float spin = 0.f);
     void setWheelSteer(WheelId w, float angleRad);
     float wheelRollAngle(WheelId w) const;
+    bool wheelGrounded(WheelId w) const;
     void setMagicMaxSpeed(float v);
+    // Scales Magic Mobility lateral grip, freewheel braking, linear/rolling drag, and yaw damping
+    // (1.0 = standard Stock RA2 arenas; low values e.g. 0.12 = Ice Arena drift/glide).
+    void setArenaSurfaceGripScale(float s);
 
     struct BotPowerStatus {
         float elecCharge = 0.f, elecMaxCharge = 0.f, elecMaxOut = 0.f, elecDemand = 0.f, elecScale = 1.f;
@@ -261,9 +283,10 @@ public:
         float closingSpeed = 0.f;  // m/s at contact point (RA2 FUN_0045a510)
         float impulseJ = 0.f;      // calibrated RA2 impulse (FUN_0045a5a0)
         std::uint64_t step = 0;
+        bool unidirectional = false;  // true: retail 0x0052d4f0 A->B only; false: legacy bidirectional A<->B
     };
     std::vector<ImpactEvent> drainImpacts();
-    void setImpactCooldownSteps(int steps);  // default 4 substeps (= 60 Hz at 240 Hz physics)
+    void setImpactCooldownSteps(int steps);  // explicit fixed-step cooldown override (<= 0 restores retail frequency-based cooldown)
 
     struct BotRayHit {
         int botSlot = -1;

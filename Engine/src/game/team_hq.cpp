@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -66,6 +68,29 @@ bool isImageExt(const std::string& ext) {
 }
 
 }  // namespace
+
+fs::path TeamHqStore::installStoreDir(const fs::path& exeDir, const fs::path& assetsRoot) {
+    if (assetsRoot.empty()) return exeDir / "OpenRA2_Teams";
+    std::error_code ec;
+    fs::path norm = fs::weakly_canonical(assetsRoot, ec);
+    if (ec) norm = assetsRoot;
+    std::string normStr = norm.generic_string();
+    while (normStr.size() > 1 && normStr.back() == '/') normStr.pop_back();
+    const std::string key = lowerStr(normStr);
+    std::uint32_t h = 2166136261u;
+    for (unsigned char c : key) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    std::string label = sanitizeFilename(fs::path(normStr).filename().string());
+    if (label.empty()) label = "install";
+    for (char& c : label) {
+        if (c == ' ') c = '_';
+    }
+    char hex[9];
+    std::snprintf(hex, sizeof(hex), "%08x", h);
+    return exeDir / "OpenRA2_Teams" / (label + "_" + hex);
+}
 
 bool TeamHqStore::init(const fs::path& bespokeRoot, const fs::path& assetsRoot) {
     root_ = bespokeRoot;
@@ -175,6 +200,14 @@ void TeamHqStore::seedFromStock(const fs::path& assetsRoot) {
                 fs::copy_file(srcBot, dstDir / ("Bot" + std::to_string(s) + ".bot"),
                               fs::copy_options::overwrite_existing, ec);
                 t.hasSlot[s] = true;
+            }
+        }
+        if (!t.logoFile.empty()) {
+            const fs::path srcLogo = stockTeamsDir / t.logoFile;
+            const fs::path dstLogo = root_ / t.logoFile;
+            if (fs::is_regular_file(srcLogo, ec) && !fs::exists(dstLogo, ec)) {
+                fs::copy_file(srcLogo, dstLogo, fs::copy_options::none, ec);
+                ec.clear();
             }
         }
         teams_.push_back(std::move(t));

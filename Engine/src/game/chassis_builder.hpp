@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "formats/bot.hpp"
@@ -109,6 +110,21 @@ bool buildChassisGeometry(const std::vector<BotPoint2>& bottomBp,
                           float heightM,
                           BuiltChassis& out,
                           std::string* outError = nullptr);
+
+struct ArmorDefinition {
+    std::string name;
+    std::string description;
+    std::string iconRel;      // normalized forward slashes, relative to UI/ (e.g. "botlab/armor_plastic10.tga")
+    int id = 1;               // 0=Plastic, 1=Aluminum, 2=Steel, 3=Titanium
+    float weight = 12.f;      // kg/m^2
+    float extra0 = 0.f;
+    float extra1 = 0.f;
+    float strength = 100.f;   // HP/m^2 written to .bot tuple[3]
+};
+
+std::vector<ArmorDefinition> defaultArmorDefinitions();
+std::vector<ArmorDefinition> parseArmorDefinitions(std::string_view text);
+std::vector<ArmorDefinition> loadArmorDefinitions(const std::string& assetsRoot);
 
 std::vector<uint8_t> makeDefaultWhiteChassisSkinTga();
 std::vector<uint8_t> loadBmpToChassisSkinTga(const std::string& bmpPath);

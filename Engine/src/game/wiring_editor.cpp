@@ -102,31 +102,25 @@ std::vector<int> normalizeKeys(int ctrlType, const std::vector<int>& keys) {
 bool isChildAttachedToMovingBody(const Bot& bot, const PlacedPart* pPart,
                                  const ComponentStats* pst, const BotComponent& child) {
     if (!pPart || !pPart->model) return false;
-    const GmfObject* parentAp = pPart->model->attachPoint(child.parentMount);
-    if (!parentAp) return false;
-    const bool hasHinge = !pPart->model->hinges.empty();
-    const std::string movingBody = hasHinge
-        ? pPart->model->hinges[0].b2
-        : (pst ? pst->prismaticBody : std::string{});
-    if (!movingBody.empty() && ieqStr(parentAp->attachHost, movingBody)) return true;
-    if (hasHinge && toLowerStr(parentAp->attachKind).find("axle_m") != std::string::npos) return true;
-    (void)bot;
-    return false;
+    if (!pPart->model->hinges.empty()) {
+        const int parentMountSelf =
+            (pPart->componentIndex >= 0 && pPart->componentIndex < static_cast<int>(bot.components.size()))
+                ? bot.components[pPart->componentIndex].mount
+                : 1;
+        return isAttachPointOnFreeHingeBody(*pPart->model, parentMountSelf, child.parentMount, pPart->model->hinges[0]);
+    }
+    const std::string movingBody = pst ? pst->prismaticBody : std::string{};
+    return isAttachPointOnMovingBody(*pPart->model, child.parentMount, movingBody);
 }
 
 float estimateCompMass(const GmfModel* model, const ComponentStats* st) {
-    if (st && st->massOverride > 0.f) return st->massOverride;
     if (model) {
-        float sum = 0.f;
-        for (const GmfBodyTm& b : model->allBodies) {
-            if (!b.noCollision && b.mass > 0.f) sum += b.mass;
-        }
-        if (sum > 0.f) return sum;
-        for (const GmfBody& b : model->bodies) {
-            if (b.mass > 0.f) sum += b.mass;
-        }
-        if (sum > 0.f) return sum;
+        const float m = computeComponentMassKg(*model,
+                                               st ? st->masterBody : std::string{},
+                                               st ? st->massOverride : 0.f);
+        if (m > 0.f) return m;
     }
+    if (st && st->massOverride > 0.f && std::isfinite(st->massOverride)) return st->massOverride;
     return 2.f;
 }
 
@@ -378,6 +372,10 @@ void WiringPreviewPose::reset(size_t numComps) {
     inertia.assign(numComps, 0.25f);
     movingMass.assign(numComps, 1.f);
     isWheelDrive.assign(numComps, false);
+    hingeLimited.assign(numComps, false);
+    hingeLocked.assign(numComps, false);
+    hingeMinLimit.assign(numComps, -3.1415927f);
+    hingeMaxLimit.assign(numComps, 3.1415927f);
     prepared = false;
 }
 
@@ -432,10 +430,27 @@ void WiringPreviewPose::prepare(const Bot& bot, const AssembledBot& assembled,
         if (pPart && pPart->model && !pPart->model->hinges.empty()) {
             const GmfHinge& hg = pPart->model->hinges[0];
             hasHinge = true;
-            movingBody = hg.b2;
+            const bool flipMoving = isHingedComponentMountedOnB2(*pPart->model, c.mount, hg);
+            movingBody = flipMoving ? hg.b1 : hg.b2;
             axisPt = transformPtLocal(pPart->world, hg.point);
-            const Vec3 localAx = (c.type == "BurstMotor") ? hg.axis : pPart->model->canonicalMotorAxis(hg);
+            Vec3 localAx = (c.type == "BurstMotor") ? hg.axis : pPart->model->canonicalMotorAxis(hg);
+            if (flipMoving) localAx = {-localAx.x, -localAx.y, -localAx.z};
             axisDir = normalizeLocal(transformDirLocal(pPart->world, localAx));
+            if (c.type == "SpinMotor" || c.type == "ServoMotor") {
+                const bool locked = hg.isLimited && std::fabs(hg.maxLimit - hg.minLimit) < 0.02f;
+                hingeLimited[i] = hg.isLimited;
+                hingeLocked[i] = locked;
+                if (locked) {
+                    hingeMinLimit[i] = 0.f;
+                    hingeMaxLimit[i] = 0.f;
+                } else if (hg.isLimited) {
+                    const bool axisFlipped = dot3(localAx, hg.axis) < 0.f;
+                    const float loRaw = axisFlipped ? -hg.maxLimit : hg.minLimit;
+                    const float hiRaw = axisFlipped ? -hg.minLimit : hg.maxLimit;
+                    hingeMinLimit[i] = std::min(std::min(loRaw, hiRaw), 0.f);
+                    hingeMaxLimit[i] = std::max(std::max(loRaw, hiRaw), 0.f);
+                }
+            }
         } else if (isSteer && pPart && pPart->model && !pPart->model->carWheels.empty()) {
             const GmfCarWheel& cw = pPart->model->carWheels[0];
             axisPt = transformPtLocal(pPart->world, cw.point);
@@ -524,9 +539,15 @@ void WiringPreviewPose::step(const Bot& bot, const AssembledBot& assembled,
             const float invM = 1.f / std::max(1.0f, movingMass[i]);
 
             if (c.type == "SpinMotor") {
+                if (hingeLocked[i]) {
+                    angle[i] = 0.f;
+                    angVel[i] = 0.f;
+                    commandedThrottle[i] = 0.f;
+                    continue;
+                }
                 const float t = evaluateAxisDrive(bot, ci, signals, "Clockwise", "Counter-clockwise");
                 commandedThrottle[i] = std::fabs(t);
-                const float ratedSpeed = (st && st->speed > 0.f) ? st->speed : 24.f;
+                float ratedSpeed = (st && st->speed > 0.f) ? st->speed : 24.f;
                 const float gain = (st && st->gain > 0.f) ? st->gain : 14.f;
                 if (isWheelDrive[i]) {
                     // Match PhysicsWorld::setWheelDrive for an unloaded/airborne wheel (15 N*m drive, free coast).
@@ -535,12 +556,29 @@ void WiringPreviewPose::step(const Bot& bot, const AssembledBot& assembled,
                     } else {
                         angVel[i] *= std::exp(-1.5f * h);
                     }
+                } else if (hingeLimited[i]) {
+                    ratedSpeed = std::min(ratedSpeed, 24.f);
+                    const float power = std::min(gain * kTorqueScale * kMotorPowerFrac, 4000.f);
+                    if (std::fabs(t) > 0.01f) {
+                        angVel[i] = slewToward(angVel[i], t * ratedSpeed, (power * invI) * h);
+                    } else {
+                        angVel[i] *= std::exp(-3.0f * h);
+                    }
                 } else {
-                    const float power = gain * kTorqueScale * kMotorPowerFrac;
+                    const float power = std::min(gain * kTorqueScale * kMotorPowerFrac, 25000.f);
                     const float tau = (std::fabs(t) > 0.01f) ? power : (power * 0.5f);
                     angVel[i] = slewToward(angVel[i], t * ratedSpeed, (tau * invI) * h);
                 }
                 angle[i] += angVel[i] * h;
+                if (hingeLimited[i]) {
+                    if (angle[i] > hingeMaxLimit[i]) {
+                        angle[i] = hingeMaxLimit[i];
+                        if (angVel[i] > 0.f) angVel[i] = 0.f;
+                    } else if (angle[i] < hingeMinLimit[i]) {
+                        angle[i] = hingeMinLimit[i];
+                        if (angVel[i] < 0.f) angVel[i] = 0.f;
+                    }
+                }
             } else if (c.type == "ServoMotor") {
                 const float t = evaluateAxisDrive(bot, ci, signals, "Clockwise", "Counter-clockwise");
                 commandedThrottle[i] = std::fabs(t);
@@ -724,7 +762,10 @@ void WiringPreviewPose::computePartDeltas(const Bot& bot, const AssembledBot& as
             if (std::fabs(a) > 1e-6f) {
                 const GmfHinge& hg = part->model->hinges[0];
                 const Vec3 pt = transformPtLocal(part->world, hg.point);
-                const Vec3 localAx = part->model->canonicalMotorAxis(hg);
+                Vec3 localAx = part->model->canonicalMotorAxis(hg);
+                if (isHingedComponentMountedOnB2(*part->model, c.mount, hg)) {
+                    localAx = {-localAx.x, -localAx.y, -localAx.z};
+                }
                 const Vec3 ax = normalizeLocal(transformDirLocal(part->world, localAx));
                 localMove[i] = translation({-pt.x, -pt.y, -pt.z}) *
                                rotationAxisAngle(ax, a) *
@@ -735,7 +776,11 @@ void WiringPreviewPose::computePartDeltas(const Bot& bot, const AssembledBot& as
             if (std::fabs(a) > 1e-6f) {
                 const GmfHinge& hg = part->model->hinges[0];
                 const Vec3 pt = transformPtLocal(part->world, hg.point);
-                const Vec3 ax = normalizeLocal(transformDirLocal(part->world, hg.axis));
+                Vec3 localAx = hg.axis;
+                if (isHingedComponentMountedOnB2(*part->model, c.mount, hg)) {
+                    localAx = {-localAx.x, -localAx.y, -localAx.z};
+                }
+                const Vec3 ax = normalizeLocal(transformDirLocal(part->world, localAx));
                 localMove[i] = translation({-pt.x, -pt.y, -pt.z}) *
                                rotationAxisAngle(ax, a) *
                                translation(pt);

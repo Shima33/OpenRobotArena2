@@ -31,6 +31,7 @@ struct ComponentStats {
     float elecTotal = 0, elecRate = 0;
     float airTotal = 0, airRate = 0;
     float massOverride = 0;
+    std::string masterBody;
 
     // Ghidra-verified combat metadata (FUN_0045cf40 / FUN_004622f0 / FUN_00489470 / Weapon::vt[6])
     int category = 3;                 // type=: 1=power, 2=extenders, 3=mechanics, 4=mobility, 5=weapons, 6=extras
@@ -42,6 +43,7 @@ struct ComponentStats {
     std::vector<Vec3> edgeNormals;    // unit local-space edge normals from `normal =`
     float hitpoints = 400.f;          // Component::+0x98 (default from category, overridden by `hitpoints =`)
     float fracture = 20.f;            // Component::+0xb4 (default from category, overridden by `fracture =`)
+    float hitFrequency = 1.0f;        // Weapon .txt `frequency =` (Hz, retail default 1.0)
     bool damageable = true;           // Component::damageable (default true; false for controlboard.txt etc.)
     bool hidden = false;              // Component .txt `hidden = true/1/2` (internal/hidden parts)
     std::string decalFile;            // Weapon .txt `decal = file.tga x y z sx sy type`
@@ -77,6 +79,8 @@ public:
     void loadStatsTsv(const std::string& path);
     // Load components directly from a CFL3 Components.cfz archive. Returns false if file is absent or unreadable.
     bool loadCfz(const std::string& cfzPath);
+    // Load Components.cfz plus any other top-level *.cfz component archives (excluding RA2.cfz) in deterministic order.
+    size_t loadAllCfz(const std::string& assetsRoot);
     // Optional live override from loose Components/*.txt (layering on top of Components.cfz).
     void loadStatsDir(const std::string& componentsDir);
     // Ingest an in-memory .txt definition (for tests or programmatic overrides) and rebuild resolved stats.
@@ -123,8 +127,19 @@ struct PlacedPart {
     }
 
     Mat4 objectWorld(const GmfObject& o) const {
-        const bool onHinge = !hingeHost.empty() && (ieq(o.name, hingeHost) || ieq(o.parent, hingeHost));
-        return (onHinge ? o.tm * hingeDelta : o.tm) * world;
+        const Mat4 objTm = model ? model->resolveObjectTm(o) : o.tm;
+        bool onHinge = !hingeHost.empty() && (ieq(o.name, hingeHost) || ieq(o.parent, hingeHost));
+        if (!onHinge && !hingeHost.empty() && model) {
+            for (const GmfBodyTm& b : model->allBodies) {
+                if (ieq(b.name, hingeHost) &&
+                    ((!b.geoproxy.empty() && ieq(b.geoproxy, o.name)) ||
+                     (!b.dispproxy.empty() && ieq(b.dispproxy, o.name)))) {
+                    onHinge = true;
+                    break;
+                }
+            }
+        }
+        return (onHinge ? objTm * hingeDelta : objTm) * world;
     }
 };
 
@@ -135,5 +150,61 @@ struct AssembledBot {
 
 // Places every component that has a model. `componentsDir` is ".../Components".
 AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const std::string& componentsDir);
+
+// Returns the orthonormalized rigid transform (preserving translation) of the component's master
+// rigid body (or its single root body when masterName is empty/unmatched). Optionally writes the resolved body name.
+Mat4 masterBodyTmFor(const GmfModel& model, const std::string& masterName, std::string* outBodyName = nullptr);
+
+// Computes the model-space mount frame for `own`, matching retail Robot Arena 2 FUN_0045d940 / FUN_0045e510 / FUN_004a8a10.
+Mat4 computeOwnMountFrame(const GmfModel& model, const std::string& masterName, const GmfObject* own);
+
+// Computes the model-space hingeDelta for a BurstMotor's initial axle pose at `burstStart`,
+// matching retail Robot Arena 2 FUN_00525830 + FUN_004808a0.
+Mat4 computeBurstHingeDelta(const GmfModel& model, const GmfHinge& h, const Mat4& motorWorld, float burstStart);
+
+// Computes the deterministic gravity-equilibrium hingeDelta for a limited non-locked SpinMotor
+// whose unloaded axle body has an off-center COM perpendicular to a non-vertical hinge axis,
+// matching retail Bot::Load (FUN_004ded60 + FUN_00480330 HingeController::ReplaceBody).
+// Returns true and writes `outDelta` only when a non-trivial gravity rotation applies.
+bool computeLimitedMotorGravityDelta(const GmfModel& model, const GmfHinge& h,
+                                     const Mat4& motorWorld, Mat4& outDelta);
+
+// Retail-accurate component mass (FUN_0045cf40 + FUN_004b0c30 + FUN_004a6df0):
+// groups GMF allBodies into root rigid bodies (summing compound sub-bodies into their root),
+// replaces ONLY the master root body's mass with `massOverride` when > 0, and sums all roots.
+float computeComponentMassKg(const GmfModel& model, const std::string& masterName, float massOverride);
+
+// Returns true iff attach point `mountId` on `model` rides on `movingBody`
+// (e.g. a hinge's b2 axle or a piston's prismaticBody) rather than the stationary housing.
+bool isAttachPointOnMovingBody(const GmfModel& model, int mountId, const std::string& movingBody);
+
+// Returns true when a 2-body hinged component is mounted to its parent via hg.b2
+// (e.g. DSL flatmotor/dreadmotor/bustermotor whose Point01 is `Host = axle`), making
+// hg.b2 the parent-welded body and hg.b1 the free/spinning body.
+bool isHingedComponentMountedOnB2(const GmfModel& model, int selfMountId, const GmfHinge& hg);
+
+// Returns true iff attach point `childParentMountId` on a 2-body hinged component rides on
+// the free/moving side of `hg` (hg.b2 normally, or hg.b1 when mounted on hg.b2).
+bool isAttachPointOnFreeHingeBody(const GmfModel& model, int selfMountId,
+                                  int childParentMountId, const GmfHinge& hg);
+
+// Computes the parent-local attach frame for `pp`, applying `parentHingeDelta` on hinged hosts
+// or `masterBodyTmFor` on unhosted attach points (leaving explicit non-hinged hosts raw).
+Mat4 computeParentAttachTm(const GmfModel& parentModel,
+                           const std::string& parentMasterName,
+                           const GmfObject* pp,
+                           const std::string& parentHingeHost,
+                           const Mat4& parentHingeDelta);
+
+// Computes the bot-space target transform for a non-chassis child component mounted on `pp`,
+// applying retail FUN_004de450 / FUN_0045e510 additive bot-space `childPos` and `childQuat` offsets.
+Mat4 computeChildTargetTm(const GmfModel& parentModel,
+                          const std::string& parentMasterName,
+                          const GmfObject* pp,
+                          const std::string& parentHingeHost,
+                          const Mat4& parentHingeDelta,
+                          const Mat4& parentWorld,
+                          const Vec3& childPos,
+                          const float childQuat[4]);
 
 }  // namespace ra2

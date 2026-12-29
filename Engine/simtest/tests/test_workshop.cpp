@@ -17,6 +17,7 @@
 #include "game/component_placer.hpp"
 #include "game/paint_shop.hpp"
 #include "game/team_hq.hpp"
+#include "game/weight_class.hpp"
 #include "game/wiring_editor.hpp"
 #include "scene/bot_assembly.hpp"
 #include "sim/arena_hulls.hpp"
@@ -1016,7 +1017,7 @@ RA2_TEST(workshop, wiring_live_preview, StockAssets) {
     // 2. Analog -1 (Counter-clockwise) -> SpinMotor reverses direction.
     const float angAfterCw = pose.angle[spinIdx];
     sig = {{controlSignalKey(1, 0), -1.f}};
-    for (int i = 0; i < 150; ++i) pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
+    for (int i = 0; i < 240; ++i) pose.step(bot, asmBot, cat, sig, 1.f / 60.f);
     RA2_CHECK_LT(pose.angVel[spinIdx], 0.f);
     RA2_CHECK_LT(pose.angle[spinIdx], angAfterCw);
 
@@ -2391,4 +2392,500 @@ RA2_TEST(workshop, mass_cap_800kg_and_drop_shadow, StockAssets) {
     RA2_CHECK(!shouldDrawPlacementDropShadow(bot, externalAttached, -0.4f));
 
     ctx.setNote(fmtNote("heavy=%s mass=%.1fkg", heavyFile.c_str(), heavyMass));
+}
+
+RA2_TEST(workshop, armor_definitions_loader, Unit) {
+    namespace fs = std::filesystem;
+    using namespace ra2::chassis;
+
+    // 1. Built-in Stock v1.4 defaults.
+    const auto defs = defaultArmorDefinitions();
+    RA2_REQUIRE_EQ(defs.size(), size_t{4});
+    RA2_CHECK_EQ(defs[0].id, 0);
+    RA2_CHECK_NEAR(defs[0].weight, 8.f, 1e-3f);
+    RA2_CHECK_NEAR(defs[0].strength, 80.f, 1e-3f);
+    RA2_CHECK_EQ(defs[1].id, 1);
+    RA2_CHECK_NEAR(defs[1].strength, 100.f, 1e-3f);
+    RA2_CHECK_EQ(defs[2].id, 3);
+    RA2_CHECK_NEAR(defs[2].strength, 150.f, 1e-3f);
+    RA2_CHECK_EQ(defs[3].id, 2);
+    RA2_CHECK_NEAR(defs[3].strength, 175.f, 1e-3f);
+
+    // 2. Unit parse test: UTF-8 BOM, CRLF, blank lines, backslash normalization, 5-field tuples.
+    const std::string sample =
+        "\xEF\xBB\xBF"
+        "Plastic 10\r\n"
+        "\r\n"
+        "Strong plastic.\r\n"
+        "botlab\\armor_plastic10.tga\r\n"
+        "0 25 0 0 2292\r\n"
+        "\r\n"
+        "Steel 10\r\n"
+        "Nearly invincible.\r\n"
+        "botlab\\armor_steel10.tga\r\n"
+        "2 60 0 0 7600\r\n";
+    const auto parsed = parseArmorDefinitions(sample);
+    RA2_REQUIRE_EQ(parsed.size(), size_t{2});
+    RA2_CHECK_EQ(parsed[0].name, std::string("Plastic 10"));
+    RA2_CHECK_EQ(parsed[0].iconRel, std::string("botlab/armor_plastic10.tga"));
+    RA2_CHECK_EQ(parsed[0].id, 0);
+    RA2_CHECK_NEAR(parsed[0].weight, 25.f, 1e-3f);
+    RA2_CHECK_NEAR(parsed[0].strength, 2292.f, 1e-3f);
+    RA2_CHECK_EQ(parsed[1].name, std::string("Steel 10"));
+    RA2_CHECK_EQ(parsed[1].id, 2);
+    RA2_CHECK_NEAR(parsed[1].weight, 60.f, 1e-3f);
+    RA2_CHECK_NEAR(parsed[1].strength, 7600.f, 1e-3f);
+
+    // 3. Live pack checks across whichever packs exist under repoRoot.
+    int packsChecked = 0;
+    auto findByName = [](const std::vector<ArmorDefinition>& list, const std::string& name) -> const ArmorDefinition* {
+        for (const auto& a : list) {
+            if (a.name == name) return &a;
+        }
+        return nullptr;
+    };
+
+    const fs::path stockDir = ctx.env.repoRoot / "Robot Arena 2 v1.4 2022 - Stock";
+    if (fs::is_directory(stockDir)) {
+        const auto stock = loadArmorDefinitions(stockDir.string());
+        RA2_REQUIRE_EQ(stock.size(), size_t{4});
+        const auto* pl = findByName(stock, "Plastic");
+        const auto* al = findByName(stock, "Aluminum");
+        const auto* ti = findByName(stock, "Titanium");
+        const auto* st = findByName(stock, "Steel");
+        RA2_REQUIRE(pl && al && ti && st);
+        RA2_CHECK_NEAR(pl->strength, 80.f, 1e-3f);
+        RA2_CHECK_NEAR(al->strength, 100.f, 1e-3f);
+        RA2_CHECK_NEAR(ti->strength, 150.f, 1e-3f);
+        RA2_CHECK_NEAR(st->strength, 175.f, 1e-3f);
+        ++packsChecked;
+    }
+
+    const fs::path starcoreDir = ctx.env.repoRoot / "Robot Arena 2 v1.4 - Starcore";
+    if (fs::is_directory(starcoreDir)) {
+        const auto sc = loadArmorDefinitions(starcoreDir.string());
+        RA2_REQUIRE_EQ(sc.size(), size_t{5});
+        const auto* al2 = findByName(sc, "Aluminum 2");
+        RA2_REQUIRE(al2 != nullptr);
+        RA2_CHECK_EQ(al2->id, 1);
+        RA2_CHECK_NEAR(al2->weight, 12.f, 1e-3f);
+        RA2_CHECK_NEAR(al2->strength, 200.f, 1e-3f);
+        ++packsChecked;
+    }
+
+    const fs::path dsl21Dir = ctx.env.repoRoot / "DSL 2.1";
+    if (fs::is_directory(dsl21Dir)) {
+        const auto d21 = loadArmorDefinitions(dsl21Dir.string());
+        RA2_REQUIRE_EQ(d21.size(), size_t{16});
+        const auto* p10 = findByName(d21, "Plastic 10");
+        const auto* s1 = findByName(d21, "Steel 1");
+        RA2_REQUIRE(p10 && s1);
+        RA2_CHECK_NEAR(p10->weight, 27.f, 1e-3f);
+        RA2_CHECK_NEAR(p10->strength, 1600.f, 1e-3f);
+        RA2_CHECK_NEAR(s1->weight, 7.f, 1e-3f);
+        RA2_CHECK_NEAR(s1->strength, 350.f, 1e-3f);
+        ++packsChecked;
+    }
+
+    const fs::path dsl22Dir = ctx.env.repoRoot / "DSL 2.2 Reference";
+    if (fs::is_directory(dsl22Dir)) {
+        const auto d22 = loadArmorDefinitions(dsl22Dir.string());
+        RA2_REQUIRE_EQ(d22.size(), size_t{16});
+        const auto* p10 = findByName(d22, "Plastic 10");
+        const auto* s10 = findByName(d22, "Steel 10");
+        const auto* s1 = findByName(d22, "Steel 1");
+        RA2_REQUIRE(p10 && s10 && s1);
+        RA2_CHECK_NEAR(p10->weight, 25.f, 1e-3f);
+        RA2_CHECK_NEAR(p10->strength, 2292.f, 1e-3f);
+        RA2_CHECK_NEAR(s10->weight, 60.f, 1e-3f);
+        RA2_CHECK_NEAR(s10->strength, 7600.f, 1e-3f);
+        RA2_CHECK_NEAR(s1->weight, 6.f, 1e-3f);
+        RA2_CHECK_NEAR(s1->strength, 400.f, 1e-3f);
+        ++packsChecked;
+    }
+
+    const fs::path dsl26Dir = ctx.env.repoRoot / "DSL-IRL 2.6";
+    if (fs::is_directory(dsl26Dir)) {
+        const auto d26 = loadArmorDefinitions(dsl26Dir.string());
+        RA2_REQUIRE_EQ(d26.size(), size_t{16});
+        const auto* p10 = findByName(d26, "Plastic 10");
+        const auto* s10 = findByName(d26, "Steel 10");
+        RA2_REQUIRE(p10 && s10);
+        RA2_CHECK_NEAR(p10->weight, 25.f, 1e-3f);
+        RA2_CHECK_NEAR(p10->strength, 3000.f, 1e-3f);
+        RA2_CHECK_NEAR(s10->weight, 60.f, 1e-3f);
+        RA2_CHECK_NEAR(s10->strength, 7200.f, 1e-3f);
+        ++packsChecked;
+    }
+
+    ctx.setNote(fmtNote("unit ok; live packs checked=%d", packsChecked));
+}
+
+RA2_TEST(workshop, moving_body_attach_mount_resolution, Unit) {
+    namespace fs = std::filesystem;
+
+    // 1. Synthetic GMF checks for hinge + sub-body/geoproxy + piston host matching.
+    {
+        ra2::GmfModel m;
+        ra2::GmfBodyTm ram; ram.name = "ramplate"; ram.isSubBody = false;
+        ra2::GmfBodyTm ax; ax.name = "axle"; ax.geoproxy = "axle_col"; ax.isSubBody = false;
+        ra2::GmfBodyTm axSub; axSub.name = "axle_collision"; axSub.isSubBody = true;
+        m.allBodies = {ram, ax, axSub};
+
+        ra2::GmfObject p1; p1.type = 21; p1.attachId = 1; p1.name = "Point01"; p1.attachKind = "Base_F";
+        ra2::GmfObject p2; p2.type = 21; p2.attachId = 2; p2.name = "Point02"; p2.attachKind = "Axle_M"; p2.attachHost = "axle";
+        ra2::GmfObject p3; p3.type = 21; p3.attachId = 3; p3.name = "Point03"; p3.attachKind = "Generic_M, Generic_F, Axle_F, Axle_M";
+        ra2::GmfObject p4; p4.type = 21; p4.attachId = 4; p4.name = "Point04"; p4.attachKind = "Generic_M"; p4.attachHost = "ramplate";
+        ra2::GmfObject p5; p5.type = 21; p5.attachId = 5; p5.name = "Point05"; p5.attachKind = "Axle_M"; p5.attachHost = "axle_collision";
+        ra2::GmfObject p6; p6.type = 21; p6.attachId = 6; p6.name = "Point06"; p6.attachKind = "Axle_M"; p6.attachHost = "axle_col";
+        m.objects = {p1, p2, p3, p4, p5, p6};
+
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(m, 1, "axle"));
+        RA2_CHECK(ra2::isAttachPointOnMovingBody(m, 2, "axle"));
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(m, 3, "axle"));
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(m, 4, "axle"));
+        RA2_CHECK(ra2::isAttachPointOnMovingBody(m, 5, "axle"));
+        RA2_CHECK(ra2::isAttachPointOnMovingBody(m, 6, "axle"));
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(m, 99, "axle"));
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(m, 2, ""));
+    }
+    {
+        ra2::GmfModel pm;
+        ra2::GmfBodyTm body; body.name = "housing"; body.isSubBody = false;
+        ra2::GmfBodyTm shaft; shaft.name = "shaft"; shaft.isSubBody = false;
+        pm.allBodies = {body, shaft};
+        ra2::GmfObject s1; s1.type = 21; s1.attachId = 1; s1.name = "Point01"; s1.attachKind = "Base_F, Generic_F";
+        ra2::GmfObject s2; s2.type = 21; s2.attachId = 2; s2.name = "Point02"; s2.attachKind = "Generic_M";
+        ra2::GmfObject s3; s3.type = 21; s3.attachId = 3; s3.name = "Point03"; s3.attachKind = "Generic_M"; s3.attachHost = "shaft";
+        pm.objects = {s1, s2, s3};
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(pm, 1, "shaft"));
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(pm, 2, "shaft"));
+        RA2_CHECK(ra2::isAttachPointOnMovingBody(pm, 3, "shaft"));
+    }
+
+    // 2. Real DSL 2.2 assets (betamotor.gmf, vgo_wm.gmf, BB_Beta.bot).
+    const fs::path dsl22Dir = ctx.env.repoRoot / "DSL 2.2 Reference";
+    const fs::path betaMotorPath = dsl22Dir / "Components" / "betaburst" / "betamotor.gmf";
+    const fs::path vgoPath = dsl22Dir / "Components" / "vertigo" / "vgo_wm.gmf";
+    const fs::path betaBotPath = dsl22Dir / "Robot Designs" / "BB_Beta.bot";
+    int realChecks = 0;
+
+    if (fs::is_regular_file(betaMotorPath)) {
+        const ra2::GmfModel bm = ra2::loadGmfFile(betaMotorPath.string());
+        RA2_REQUIRE(!bm.hinges.empty());
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(bm, 1, bm.hinges[0].b2));
+        RA2_CHECK(ra2::isAttachPointOnMovingBody(bm, 2, bm.hinges[0].b2));
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(bm, 3, bm.hinges[0].b2));
+        ++realChecks;
+    }
+    if (fs::is_regular_file(vgoPath)) {
+        const ra2::GmfModel vm = ra2::loadGmfFile(vgoPath.string());
+        RA2_REQUIRE(!vm.hinges.empty());
+        RA2_CHECK(!ra2::isAttachPointOnMovingBody(vm, 1, vm.hinges[0].b2));
+        RA2_CHECK(ra2::isAttachPointOnMovingBody(vm, 2, vm.hinges[0].b2));
+        ++realChecks;
+    }
+    if (fs::is_regular_file(betaBotPath)) {
+        const std::string compDir = (dsl22Dir / "Components").string();
+        ra2::ComponentCatalog cat;
+        cat.loadStatsDir(compDir);
+        const ra2::Bot beta = ra2::loadBotFile(betaBotPath.string());
+        const ra2::AssembledBot asmBeta = ra2::assembleBot(beta, cat, compDir);
+
+        ra2::wiring::WiringPreviewPose pose;
+        pose.angle.assign(beta.components.size(), 0.f);
+        auto isIdentity = [](const ra2::Mat4& mat) {
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    const float exp = (r == c) ? 1.f : 0.f;
+                    if (std::fabs(mat.m[r][c] - exp) > 1e-4f) return false;
+                }
+            }
+            return true;
+        };
+
+        for (size_t i = 0; i < beta.components.size(); ++i) {
+            std::string low = beta.components[i].file;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (low.find("betamotor.txt") != std::string::npos) {
+                pose.angle[i] = 1.25f;
+            }
+        }
+        std::vector<ra2::Mat4> bodyDelta, movingDelta;
+        std::vector<std::vector<ra2::Mat4>> hubDelta;
+        pose.computePartDeltas(beta, asmBeta, cat, bodyDelta, movingDelta, hubDelta);
+
+        int wheelsChecked = 0, topsChecked = 0;
+        for (size_t i = 0; i < beta.components.size(); ++i) {
+            std::string low = beta.components[i].file;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (low.find("betawheel.txt") != std::string::npos) {
+                RA2_CHECK_MSG(!isIdentity(bodyDelta[i]), "betawheel comp " << i << " should rotate with betamotor axle");
+                ++wheelsChecked;
+            } else if (low.find("betatop.txt") != std::string::npos) {
+                RA2_CHECK_MSG(isIdentity(bodyDelta[i]), "betatop comp " << i << " must stay stationary on housing");
+                ++topsChecked;
+            }
+        }
+        RA2_CHECK_EQ(wheelsChecked, 2);
+        RA2_CHECK_EQ(topsChecked, 2);
+        ++realChecks;
+    }
+
+    // 3. Synthetic & real DSL 2.1 inverted-mount hinged motors (flatmotor.gmf / Hypno-Disc).
+    {
+        ra2::GmfModel fm;
+        ra2::GmfHinge hg;
+        hg.b1 = "base";
+        hg.b2 = "axle";
+        fm.hinges.push_back(hg);
+        auto addAp = [&](int id, const char* host, const char* kind) {
+            ra2::GmfObject o;
+            o.type = 21;
+            o.attachId = id;
+            o.attachHost = host;
+            o.attachKind = kind;
+            fm.objects.push_back(std::move(o));
+        };
+        addAp(1, "axle", "Base_F, Base_M, Generic_F, Generic_M");
+        addAp(2, "", "Base_F, Base_M, Generic_F, Generic_M");
+        // Mounted via ID=1 (on hg.b2): hg.b1 (ID=2) is the free/spinning body.
+        RA2_CHECK(ra2::isHingedComponentMountedOnB2(fm, 1, fm.hinges[0]));
+        RA2_CHECK(!ra2::isAttachPointOnFreeHingeBody(fm, 1, 1, fm.hinges[0]));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, 1, 2, fm.hinges[0]));
+        // Mounted via ID=2 (on hg.b1): hg.b2 (ID=1) is the free/spinning body.
+        RA2_CHECK(!ra2::isHingedComponentMountedOnB2(fm, 2, fm.hinges[0]));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, 2, 1, fm.hinges[0]));
+        RA2_CHECK(!ra2::isAttachPointOnFreeHingeBody(fm, 2, 2, fm.hinges[0]));
+    }
+    const fs::path dsl21Dir = ctx.env.repoRoot / "DSL 2.1";
+    const fs::path flatMotorPath = dsl21Dir / "Components" / "flatmotor" / "flatmotor.gmf";
+    const fs::path hypnoBotPath = dsl21Dir / "AI" / "Team6" / "Bot4.bot";
+    if (fs::is_regular_file(flatMotorPath)) {
+        const ra2::GmfModel fm = ra2::loadGmfFile(flatMotorPath.string());
+        RA2_REQUIRE(!fm.hinges.empty());
+        RA2_CHECK(ra2::isHingedComponentMountedOnB2(fm, 1, fm.hinges[0]));
+        RA2_CHECK(!ra2::isAttachPointOnFreeHingeBody(fm, 1, 1, fm.hinges[0]));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, 1, 2, fm.hinges[0]));
+        ++realChecks;
+    }
+    if (fs::is_regular_file(hypnoBotPath)) {
+        const std::string compDir = (dsl21Dir / "Components").string();
+        ra2::ComponentCatalog cat;
+        const fs::path cfz21 = dsl21Dir / "Components.cfz";
+        if (fs::is_regular_file(cfz21)) cat.loadCfz(cfz21.string());
+        cat.loadStatsDir(compDir);
+        const ra2::Bot hypno = ra2::loadBotFile(hypnoBotPath.string());
+        const ra2::AssembledBot asmHypno = ra2::assembleBot(hypno, cat, compDir);
+        RA2_REQUIRE_GT(static_cast<int>(hypno.components.size()), 7);
+        const ra2::PlacedPart* motorPart = nullptr;
+        for (const auto& p : asmHypno.parts) {
+            if (p.componentIndex == 6) { motorPart = &p; break; }
+        }
+        RA2_REQUIRE(motorPart != nullptr && motorPart->model && !motorPart->model->hinges.empty());
+        RA2_CHECK(ra2::isHingedComponentMountedOnB2(*motorPart->model, hypno.components[6].mount, motorPart->model->hinges[0]));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(*motorPart->model, hypno.components[6].mount,
+                                                    hypno.components[7].parentMount, motorPart->model->hinges[0]));
+
+        ra2::wiring::WiringPreviewPose pose;
+        pose.angle.assign(hypno.components.size(), 0.f);
+        pose.angle[6] = 1.25f;
+        std::vector<ra2::Mat4> bodyDelta, movingDelta;
+        std::vector<std::vector<ra2::Mat4>> hubDelta;
+        pose.computePartDeltas(hypno, asmHypno, cat, bodyDelta, movingDelta, hubDelta);
+        auto isIdentity = [](const ra2::Mat4& mat) {
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
+                    if (std::fabs(mat.m[r][c] - ((r == c) ? 1.f : 0.f)) > 1e-4f) return false;
+            return true;
+        };
+        RA2_CHECK_MSG(!isIdentity(bodyDelta[7]), "Hypno-Disc comp 7 (hypodisc.TXT) must spin with inverted flatmotor");
+        ++realChecks;
+    }
+
+    ctx.setNote(fmtNote("synthetic ok; real DSL2.2 checks=%d", realChecks));
+}
+
+RA2_TEST(workshop, base_class_canonicalization_and_dsl22_audit, Unit) {
+    namespace fs = std::filesystem;
+
+    // 1. Unit check: lowercase/mixed-case base= values canonicalize to PascalCase with retail combat defaults.
+    {
+        ra2::ComponentCatalog cat;
+        cat.loadTxtMemory("Components\\lc_weapon.txt", "name = TestWep\nbase = weapon\n");
+        cat.loadTxtMemory("Components\\lc_spin.txt", "name = TestSpin\nbase = spinmotor\n");
+        cat.loadTxtMemory("Components\\lc_bat.txt", "name = TestBat\nbase = battery\n");
+        cat.loadTxtMemory("Components\\lc_sz.txt", "name = TestSz\nbase = smartzone\n");
+        cat.loadTxtMemory("Components\\lc_whl.txt", "name = TestWhl\nbase = wheel\n");
+        cat.loadTxtMemory("Components\\custom_base.txt", "name = Custom\nbase = MyCustomBase\n");
+
+        const auto* w = cat.statsFor("Components\\lc_weapon.txt");
+        const auto* sm = cat.statsFor("Components\\lc_spin.txt");
+        const auto* bt = cat.statsFor("Components\\lc_bat.txt");
+        const auto* sz = cat.statsFor("Components\\lc_sz.txt");
+        const auto* wh = cat.statsFor("Components\\lc_whl.txt");
+        const auto* cu = cat.statsFor("Components\\custom_base.txt");
+        RA2_REQUIRE(w && sm && bt && sz && wh && cu);
+        RA2_CHECK_EQ(w->base, std::string("Weapon"));
+        RA2_CHECK_NEAR(w->damageScale, 0.8f, 1e-4f);
+        RA2_CHECK_EQ(sm->base, std::string("SpinMotor"));
+        RA2_CHECK_EQ(bt->base, std::string("Battery"));
+        RA2_CHECK_EQ(sz->base, std::string("SmartZone"));
+        RA2_CHECK_EQ(wh->base, std::string("Wheel"));
+        RA2_CHECK_EQ(cu->base, std::string("MyCustomBase"));
+    }
+
+    // 2. Live DSL 2.2 checks: 4 lowercase `base = weapon` files + battery3.txt fallback assembly.
+    const fs::path dsl22Dir = ctx.env.repoRoot / "DSL 2.2 Reference";
+    int realChecks = 0;
+    if (fs::is_directory(dsl22Dir / "Components")) {
+        const std::string compDir = (dsl22Dir / "Components").string();
+        ra2::ComponentCatalog cat;
+        cat.loadStatsDir(compDir);
+
+        for (const char* rel : {
+                 "Components\\sirclaw.TXT",
+                 "Components\\sirdrill.TXT",
+                 "Components\\tornadospike.TXT",
+                 "Components\\styles\\s3disc.TXT",
+             }) {
+            const auto* st = cat.statsFor(rel);
+            RA2_REQUIRE_MSG(st != nullptr, rel);
+            RA2_CHECK_EQ(st->base, std::string("Weapon"));
+            RA2_CHECK_NEAR(st->damageScale, 0.8f, 1e-4f);
+        }
+        ++realChecks;
+
+        const fs::path botPath = dsl22Dir / "AI" / "Team12" / "Bot3.bot";
+        if (fs::is_regular_file(botPath)) {
+            const ra2::Bot b = ra2::loadBotFile(botPath.string());
+            const ra2::AssembledBot ab = ra2::assembleBot(b, cat, compDir);
+            RA2_CHECK_MSG(ab.warnings.empty(), "Team12/Bot3 warnings=" << ab.warnings.size()
+                          << (ab.warnings.empty() ? "" : (": " + ab.warnings[0])));
+            ++realChecks;
+        }
+    }
+
+    ctx.setNote(fmtNote("unit ok; live DSL2.2 checks=%d", realChecks));
+}
+
+RA2_TEST(workshop, weight_tiers_cruiserweight, Unit) {
+    RA2_CHECK_EQ(static_cast<int>(ra2::WeightTier7::Count), 9);
+    RA2_CHECK_EQ(ra2::classifyMass7(125.f), static_cast<int>(ra2::WeightTier7::Ant));
+    RA2_CHECK_EQ(ra2::classifyMass7(175.f), static_cast<int>(ra2::WeightTier7::Beetle));
+    RA2_CHECK_EQ(ra2::classifyMass7(249.f), static_cast<int>(ra2::WeightTier7::Light));
+    RA2_CHECK_EQ(ra2::classifyMass7(399.f), static_cast<int>(ra2::WeightTier7::Middle));
+    RA2_CHECK_EQ(ra2::classifyMass7(400.f), static_cast<int>(ra2::WeightTier7::Cruiser));
+    RA2_CHECK_EQ(ra2::classifyMass7(600.f), static_cast<int>(ra2::WeightTier7::Cruiser));
+    RA2_CHECK_EQ(ra2::classifyMass7(601.f), static_cast<int>(ra2::WeightTier7::Heavy));
+    RA2_CHECK_EQ(ra2::classifyMass7(800.f), static_cast<int>(ra2::WeightTier7::Heavy));
+    RA2_CHECK_EQ(ra2::classifyMass7(801.f), static_cast<int>(ra2::WeightTier7::Super));
+    RA2_CHECK_EQ(ra2::classifyMass7(1200.f), static_cast<int>(ra2::WeightTier7::Super));
+    RA2_CHECK_EQ(ra2::classifyMass7(1201.f), static_cast<int>(ra2::WeightTier7::Giga));
+    RA2_CHECK_EQ(ra2::classifyMass7(5000.f), static_cast<int>(ra2::WeightTier7::Giga));
+    RA2_CHECK_EQ(ra2::classifyMass7(5001.f), static_cast<int>(ra2::WeightTier7::Open));
+
+    RA2_CHECK_EQ(std::string(ra2::weightTier7Name(4)), std::string("Cruiserweight"));
+    RA2_CHECK_EQ(std::string(ra2::weightTier7Short(4)), std::string("Cruiser"));
+    RA2_CHECK_EQ(std::string(ra2::weightTier7Name(5)), std::string("Heavyweight"));
+    RA2_CHECK_EQ(std::string(ra2::weightTier7Name(6)), std::string("Superheavyweight"));
+    RA2_CHECK_EQ(std::string(ra2::weightTier7Name(7)), std::string("Gigaheavyweight"));
+    RA2_CHECK_EQ(std::string(ra2::weightTier7Name(8)), std::string("Unlimited"));
+
+    RA2_CHECK_EQ(ra2::fallbackTierFromStockClass(0), 2);
+    RA2_CHECK_EQ(ra2::fallbackTierFromStockClass(1), 3);
+    RA2_CHECK_EQ(ra2::fallbackTierFromStockClass(2), 5);
+    RA2_CHECK_EQ(ra2::fallbackTierFromStockClass(-1), -1);
+
+    ScopedTempDir tmp("weight_cache_v8");
+    const auto cachePath = tmp / "openra2_botcache.tsv";
+    {
+        std::ofstream stale(cachePath);
+        stale << "ORA2_BOTCACHE_V7\nfoo.bot\t10\t20\t2\t700\t5\tOldHeavy\n";
+    }
+    RA2_CHECK(ra2::loadBotMetaCache(cachePath).empty());
+
+    std::unordered_map<std::string, ra2::BotMetaCacheEntry> cache;
+    cache["cruiser.bot"] = {42u, 100, "CruiserBot", 2, 550.f, ra2::classifyMass7(550.f), false};
+    cache["replica.bot"] = {99u, 200, "ReplicaBot", 2, 800.f, ra2::classifyMass7(800.f), true};
+    ra2::saveBotMetaCache(cachePath, cache);
+    const auto reloaded = ra2::loadBotMetaCache(cachePath);
+    RA2_REQUIRE(reloaded.count("cruiser.bot") == 1);
+    RA2_REQUIRE(reloaded.count("replica.bot") == 1);
+    RA2_CHECK_EQ(reloaded.at("cruiser.bot").tier7, static_cast<int>(ra2::WeightTier7::Cruiser));
+    RA2_CHECK(!reloaded.at("cruiser.bot").usesCheatbot2);
+    RA2_CHECK(reloaded.at("replica.bot").usesCheatbot2);
+
+    // Verify hidden=2 and Cheatbot2 base class detection in ComponentCatalog.
+    ra2::ComponentCatalog cat;
+    cat.loadTxtMemory("Components\\replica_part.txt", "name = Replica\nbase = Component\nhidden = 2\n");
+    cat.loadTxtMemory("Components\\hover_part.txt", "name = Hover\nbase = Hovercraft\nhidden = 0\n");
+    const auto* rp = cat.statsFor("Components\\replica_part.txt");
+    const auto* hp = cat.statsFor("Components\\hover_part.txt");
+    RA2_REQUIRE(rp != nullptr);
+    RA2_REQUIRE(hp != nullptr);
+    RA2_CHECK_EQ(rp->hiddenLevel, 2);
+    RA2_CHECK_EQ(hp->base, std::string("Hovercraft"));
+}
+
+RA2_TEST(workshop, team_hq_per_install_isolation, Unit) {
+    namespace fs = std::filesystem;
+    ScopedTempDir tmp("teamhq_iso");
+    std::error_code ec;
+    const fs::path exeDir = tmp / "exe";
+
+    // Distinct installs produce distinct store folders; slash/trailing-slash/case variants collapse.
+    const fs::path dirStock = ra2::TeamHqStore::installStoreDir(exeDir, tmp / "Stock");
+    const fs::path dirStockSlash = ra2::TeamHqStore::installStoreDir(exeDir, (tmp / "Stock").string() + "/");
+    const fs::path dirDsl = ra2::TeamHqStore::installStoreDir(exeDir, tmp / "DSL 2.1");
+    const fs::path dirSameName = ra2::TeamHqStore::installStoreDir(exeDir, tmp / "sub" / "DSL 2.1");
+    RA2_CHECK_EQ(dirStock, dirStockSlash);
+    RA2_CHECK_NE(dirStock, dirDsl);
+    RA2_CHECK_NE(dirDsl, dirSameName);
+
+    // Seed synthetic install A, mutate its ORA2 copy, and verify source install is untouched.
+    const fs::path srcA = tmp / "InstallA";
+    fs::create_directories(srcA / "Teams" / "Team0", ec);
+    {
+        std::ofstream ttxt(srcA / "Teams" / "Teams.txt");
+        ttxt << "0 \nAlpha Squad\nFirst Motto\nTeams\\alpha_logo.bmp\nRobots: 0\n0\n0\n0\n";
+    }
+    const fs::path srcBotA = srcA / "Teams" / "Team0" / "Bot0.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(srcBotA.string(), "AlphaBot"));
+    const auto origSize = fs::file_size(srcBotA, ec);
+    {
+        std::ofstream logo(srcA / "Teams" / "alpha_logo.bmp", std::ios::binary);
+        logo << "BM00";
+    }
+
+    const fs::path storeA = ra2::TeamHqStore::installStoreDir(exeDir, srcA);
+    ra2::TeamHqStore stA;
+    RA2_REQUIRE(stA.init(storeA, srcA));
+    RA2_REQUIRE_EQ(stA.teams().size(), size_t{1});
+    RA2_CHECK_EQ(stA.teams()[0].name, std::string("Alpha Squad"));
+    RA2_CHECK(fs::is_regular_file(storeA / "alpha_logo.bmp", ec));
+    RA2_CHECK(stA.teams()[0].hasSlot[0]);
+    RA2_CHECK(stA.editTeam(0, "Mutated Squad", "Changed", "alpha_logo.bmp"));
+    RA2_CHECK(stA.scrapBotSlot(0, 0));
+
+    // Base install must remain completely untouched.
+    RA2_CHECK(fs::is_regular_file(srcBotA, ec));
+    RA2_CHECK_EQ(fs::file_size(srcBotA, ec), origSize);
+    RA2_CHECK_EQ(ra2::loadBotFile(srcBotA.string()).name, std::string("AlphaBot"));
+
+    // Live check against Stock & DSL 2.1 (copied into temp exeDir, never touching source installs).
+    if (ctx.env.hasStock() && ctx.env.hasDsl()) {
+        ra2::TeamHqStore liveStock, liveDsl;
+        const fs::path sStock = ra2::TeamHqStore::installStoreDir(exeDir, ctx.env.stockRoot);
+        const fs::path sDsl = ra2::TeamHqStore::installStoreDir(exeDir, ctx.env.dslRoot);
+        RA2_CHECK_NE(sStock, sDsl);
+        RA2_REQUIRE(liveStock.init(sStock, ctx.env.stockRoot));
+        RA2_REQUIRE(liveDsl.init(sDsl, ctx.env.dslRoot));
+        RA2_CHECK_EQ(liveStock.teams().size(), size_t{4});
+        RA2_CHECK_EQ(liveDsl.teams().size(), size_t{7});
+        RA2_CHECK_EQ(liveStock.teams()[0].name, std::string("The Rookies"));
+        RA2_CHECK_EQ(liveDsl.teams()[0].name, std::string("sa"));
+        RA2_CHECK_EQ(liveDsl.teams()[2].name, std::string("BATMAN"));
+        ctx.setNote(fmtNote("stock=%zu dsl21=%zu", liveStock.teams().size(), liveDsl.teams().size()));
+    }
 }

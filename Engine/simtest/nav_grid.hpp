@@ -17,6 +17,29 @@ struct NavPoint {
     float x = 0.f, y = 0.f, z = 0.f;
 };
 
+struct RumbleSpawnPass {
+    float minSpacing = 2.50f;
+    float flatRadius = 1.50f;
+};
+
+// Multi-pass rumble spawn spacing & wall-clearance parameters from the user's Clearance Radius.
+// <= 1.5m keeps the classic 3-pass dense packing; > 1.5m enforces full wall clearance and scales
+// inter-bot spacing so oversized bots (e.g. NAR AI) neither clip walls nor spawn inside each other.
+inline std::vector<RumbleSpawnPass> buildRumbleSpawnPasses(float clearanceRadius) {
+    const float r = std::clamp(clearanceRadius, 0.5f, 10.0f);
+    if (r <= 1.50f + 1e-4f) {
+        return {
+            {2.50f, r},
+            {2.15f, std::max(1.15f, r * 0.85f)},
+            {1.85f, std::max(1.00f, r * 0.72f)},
+        };
+    }
+    return {
+        {std::max(2.50f, r * 2.00f), r},
+        {std::max(2.15f, r * 1.65f), r},
+    };
+}
+
 struct HazardBox3D {
     float minX = 0.f, minY = 0.f, minZ = 0.f;
     float maxX = 0.f, maxY = 0.f, maxZ = 0.f;
@@ -392,6 +415,36 @@ public:
 
     int findNearestNode(float x, float y, float z) const { return findNearestNodeRaw(x, y, z, true); }
 
+    // Computes a unit XZ direction pointing away from nearby walls/hazards toward higher clearance.
+    bool wallEscapeDir(int idx, float& outDx, float& outDz) const {
+        if (idx < 0 || idx >= static_cast<int>(nodes.size())) return false;
+        const NavNode& cur = nodes[idx];
+        int bestClr = cur.clearance;
+        float sx = 0.f, sz = 0.f;
+        int hits = 0;
+        for (int d = 0; d < 8; ++d) {
+            const int nb = cur.nbr[d];
+            if (nb < 0 || !nodes[nb].reachable || nodes[nb].hazard) continue;
+            const int nc = nodes[nb].clearance;
+            if (nc > bestClr) {
+                bestClr = nc;
+                sx = nodes[nb].x - cur.x;
+                sz = nodes[nb].z - cur.z;
+                hits = 1;
+            } else if (nc == bestClr && nc > cur.clearance) {
+                sx += nodes[nb].x - cur.x;
+                sz += nodes[nb].z - cur.z;
+                ++hits;
+            }
+        }
+        if (hits == 0) return false;
+        const float len = std::hypot(sx, sz);
+        if (len < 1e-4f) return false;
+        outDx = sx / len;
+        outDz = sz / len;
+        return true;
+    }
+
     bool findEscapeTarget(int startIdx, NavPoint& outTarget) const {
         if (startIdx < 0 || startIdx >= static_cast<int>(nodes.size())) return false;
         const int n = static_cast<int>(nodes.size());
@@ -587,7 +640,8 @@ public:
         std::vector<QItem> heap;
     };
 
-    std::vector<NavPoint> findPath(float sx, float sy, float sz, float gx, float gy, float gz, AStarScratch& sc) const {
+    std::vector<NavPoint> findPath(float sx, float sy, float sz, float gx, float gy, float gz, AStarScratch& sc,
+                                   int preferredClearance = 1) const {
         std::vector<NavPoint> out;
         const int startIdx = findNearestNode(sx, sy, sz);
         const int goalIdx = findNearestNode(gx, gy, gz);
@@ -640,6 +694,9 @@ public:
                 if (bn.clearance == 0) penalty += bn.sloped ? 18.0f : 6.0f;
                 else if (bn.clearance == 1) penalty += bn.sloped ? 4.5f : 1.25f;
                 else if (bn.clearance == 2 && bn.sloped) penalty += 0.6f;
+                if (preferredClearance > 1 && bn.clearance < preferredClearance) {
+                    penalty += static_cast<float>(preferredClearance - bn.clearance) * 2.75f;
+                }
                 if (dy > 0.05f) penalty += dy * 0.1f;
                 const float ng = sc.gScore[cur] + stepDist + penalty;
                 if (sc.seenGen[nb] != gen || ng < sc.gScore[nb]) {
@@ -664,7 +721,7 @@ public:
             const int ci = nodes[sc.rawPath[i]].clearance;
             for (size_t j = i + 2; j < sc.rawPath.size(); ++j) {
                 if (nodes[sc.rawPath[i]].sloped != nodes[sc.rawPath[j]].sloped) break;
-                const int reqClr = std::min({ci, nodes[sc.rawPath[j]].clearance, 2});
+                const int reqClr = std::min({ci, nodes[sc.rawPath[j]].clearance, std::max(2, preferredClearance)});
                 if (isStraightClear(sc.rawPath[i], sc.rawPath[j], reqClr)) furthest = j;
                 else break;
             }
@@ -675,9 +732,10 @@ public:
         return out;
     }
 
-    std::vector<NavPoint> findPath(float sx, float sy, float sz, float gx, float gy, float gz) const {
+    std::vector<NavPoint> findPath(float sx, float sy, float sz, float gx, float gy, float gz,
+                                   int preferredClearance = 1) const {
         thread_local AStarScratch sc;
-        return findPath(sx, sy, sz, gx, gy, gz, sc);
+        return findPath(sx, sy, sz, gx, gy, gz, sc, preferredClearance);
     }
 
 private:

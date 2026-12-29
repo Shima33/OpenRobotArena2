@@ -36,6 +36,7 @@ struct Self {
 
 struct Params {
     float topSpeed = 20.f, maxThrottle = 100.f, maxTurnSpeed = 2.5f, maxTurn = 60.f, radius = 1.f;
+    float bodyRadius = 1.0f;  // physical XZ extent (half-width / arm reach) for NavGrid wall clearance
     float spinRange = 12.f;    // Spinner / DirectionalSpinner: spin up when an enemy is closer than this
     bool invertible = false;   // from Bindings.py / bot_bindings.tsv: if true, bot can drive upside-down
     bool whipAround = false;   // Whipper: continuous spin ("around") vs back-and-forth
@@ -50,6 +51,10 @@ struct Params {
     bool profWhipper = false;
     bool profFlipper = false;
     bool profWhipAnalog = false;  // Frenzy-style oscillating analog weapon channel instead of Turn(+-100)
+    bool profFbs = false;
+    float fbsRange = 12.f;
+    bool fbsClockwise = false;
+    float fbsChaseTime = 60.f;
 };
 
 struct KothInfo {
@@ -74,6 +79,7 @@ public:
             spinner_ = p.profSpinner;
             whipper_ = p.profWhipper;
             flipper_ = p.profFlipper || p.hasFlipper;
+            fbs_ = p.profFbs;
             if (p.profNoBrain) return;
             if (p.profEngage) tactics_.push_back({kEngage});
             if (p.profReorient) tactics_.push_back({kReorient});
@@ -111,15 +117,28 @@ public:
             Output o = out_;
             o.throttle = (static_cast<int>(self.immobileFor / 2.f) % 2 == 0) ? -p_.maxThrottle : p_.maxThrottle;
             o.turn = -std::clamp(self.yawRate * 20.f, -p_.maxTurn, p_.maxTurn);
-            if (!enemies.empty()) {
-                s_ = self;
-                enemies_ = &enemies;
+            s_ = self;
+            enemies_ = &enemies;
+            bool escapedWall = false;
+            if (nav_ && !nav_->empty()) {
+                const int sIdx = nav_->findNearestNode(self.pos.x, self.y, self.pos.z);
+                float ex = 0.f, ez = 0.f;
+                if (sIdx >= 0 && nav_->nodes[sIdx].clearance < desiredClearanceCells() &&
+                    nav_->wallEscapeDir(sIdx, ex, ez)) {
+                    const float h = headingTo({self.pos.x + ex * 3.f, self.pos.z + ez * 3.f}, o.throttle < 0.f);
+                    o.turn = std::clamp((h < 0.f ? -1.f : 1.f) * p_.maxTurn, -100.f, 100.f);
+                    escapedWall = true;
+                }
+            }
+            if (!escapedWall && !enemies.empty()) {
                 float d = 0.f;
                 if (const Enemy* e = nearestEnemy(d)) {
                     const float h = headingTo(e->pos, false);
                     o.turn = std::clamp((h < 0.f ? -1.f : 1.f) * p_.maxTurn, -100.f, 100.f);
                 }
             }
+            wallSnagT_ = 0.f;
+            wallUnhookT_ = 0.f;
             countdown_ = 0;
             lastKind_ = -1;
             timeOfLastGoodHit_ = self.time;
@@ -134,6 +153,65 @@ public:
             o.whipping = false;
             if (p_.carSteering && o.throttle < -1.f) o.turn = -o.turn;
             return o;
+        }
+        // Early wall-unhook before the 3s immobility timer when a wide bot/arm snags against a wall.
+        if (wallUnhookT_ > 0.f) {
+            bool clearNow = self.inSmartZone;
+            if (!clearNow && nav_ && !nav_->empty()) {
+                const int sIdx = nav_->findNearestNode(self.pos.x, self.y, self.pos.z);
+                if (sIdx >= 0 && nav_->nodes[sIdx].clearance >= desiredClearanceCells()) clearNow = true;
+            }
+            if (clearNow) {
+                wallUnhookT_ = 0.f;
+            } else {
+                wallUnhookT_ = std::max(0.f, wallUnhookT_ - dt);
+                s_ = self;
+                const float fwdDot = self.fwd.x * wallEscapeVec_.x + self.fwd.z * wallEscapeVec_.z;
+                const bool rev = (fwdDot <= 0.65f);
+                const float h = headingTo(self.pos + wallEscapeVec_ * 3.f, rev);
+                Output o = out_;
+                o.throttle = rev ? -p_.maxThrottle : (p_.maxThrottle * 0.7f);
+                o.turn = std::clamp((h < 0.f ? -1.f : 1.f) * p_.maxTurn, -100.f, 100.f);
+                if (p_.carSteering && rev) o.turn = -o.turn;
+                o.selfRight = wantSelfRight;
+                o.fire = self.inSmartZone || wantSelfRight;
+                o.whipping = false;
+                return o;
+            }
+        } else if (nav_ && !nav_->empty() && !self.inSmartZone && !self.inverted &&
+                   self.time >= wallUnhookCooldownUntil_ &&
+                   (std::fabs(out_.throttle) > 25.f || std::fabs(out_.turn) > 25.f) &&
+                   std::fabs(self.speed) < 0.35f && std::fabs(self.yawRate) < 0.25f) {
+            const int sIdx = nav_->findNearestNode(self.pos.x, self.y, self.pos.z);
+            float ex = 0.f, ez = 0.f;
+            if (sIdx >= 0 && nav_->nodes[sIdx].clearance < desiredClearanceCells() &&
+                nav_->wallEscapeDir(sIdx, ex, ez)) {
+                wallSnagT_ += dt;
+                if (wallSnagT_ >= 0.80f) {
+                    wallUnhookT_ = 0.70f;
+                    wallUnhookCooldownUntil_ = self.time + 2.5f;
+                    wallSnagT_ = 0.f;
+                    wallEscapeVec_ = {ex, ez};
+                    path_.clear();
+                    pathIdx_ = 0;
+                    s_ = self;
+                    const float fwdDot = self.fwd.x * ex + self.fwd.z * ez;
+                    const bool rev = (fwdDot <= 0.65f);
+                    const float h = headingTo(self.pos + wallEscapeVec_ * 3.f, rev);
+                    Output o = out_;
+                    o.throttle = rev ? -p_.maxThrottle : (p_.maxThrottle * 0.7f);
+                    o.turn = std::clamp((h < 0.f ? -1.f : 1.f) * p_.maxTurn, -100.f, 100.f);
+                    if (p_.carSteering && rev) o.turn = -o.turn;
+                    o.selfRight = wantSelfRight;
+                    o.fire = self.inSmartZone || wantSelfRight;
+                    o.whipping = false;
+                    return o;
+                }
+            } else {
+                wallSnagT_ = 0.f;
+            }
+        } else {
+            wallSnagT_ = 0.f;
         }
         acc_ += dt;
         while (acc_ >= kTickInterval) {
@@ -192,6 +270,20 @@ public:
                     }
                 }
             }
+            if (fbs_) {
+                float d = 0.f;
+                const bool near = nearestEnemy(d) != nullptr;
+                if (near && d < p_.fbsRange && self.time >= fbsChaseUntil_) {
+                    turn(p_.fbsClockwise ? 100.f : -100.f);
+                    fbsSpinElapsed_ += kTickInterval;
+                    if (fbsSpinElapsed_ > p_.fbsChaseTime) {
+                        fbsChaseUntil_ = self.time + 3.0f;
+                        fbsSpinElapsed_ = 0.f;
+                    }
+                } else if (self.time >= fbsChaseUntil_) {
+                    fbsSpinElapsed_ = 0.f;
+                }
+            }
             if (spinner_) {
                 float d = 0.f;
                 const bool near = nearestEnemy(d) != nullptr;
@@ -210,6 +302,9 @@ private:
     bool spinner_ = false;
     bool whipper_ = false;
     bool flipper_ = false;
+    bool fbs_ = false;
+    float fbsSpinElapsed_ = 0.f;
+    float fbsChaseUntil_ = -1.f;
     int whipTimer_ = 0;
     int whipDir_ = 1;
     int whipDirCount_ = 2;
@@ -256,6 +351,16 @@ private:
     float lastRepathT_ = -1.f;
     Vec pathGoal_{};
     float pathGoalY_ = 0.f;
+
+    float wallSnagT_ = 0.f;
+    float wallUnhookT_ = 0.f;
+    float wallUnhookCooldownUntil_ = -1.f;
+    Vec wallEscapeVec_{0.f, 0.f};
+
+    int desiredClearanceCells() const {
+        if (!nav_ || nav_->empty() || p_.bodyRadius <= 1.25f) return 1;
+        return std::clamp(static_cast<int>(std::ceil(p_.bodyRadius / std::max(0.25f, nav_->cellSize))), 1, 3);
+    }
 
     static float wrap(float a) {
         const float pi = 3.14159265f;
@@ -451,7 +556,10 @@ private:
             const int sIdx = nav_->findNearestNode(s_.pos.x, s_.y, s_.pos.z);
             const int gIdx = nav_->findNearestNode(dest.x, destY, dest.z);
             if (sIdx >= 0 && gIdx >= 0) {
-                if (!nav_->isStraightClear(sIdx, gIdx, 1)) {
+                const int wantClr = desiredClearanceCells();
+                const int straightClr =
+                    (nav_->nodes[sIdx].clearance >= wantClr && nav_->nodes[gIdx].clearance >= wantClr) ? wantClr : 1;
+                if (!nav_->isStraightClear(sIdx, gIdx, straightClr)) {
                     bool pathBlocked = false;
                     if (nav_->hasDynObstacles && pathIdx_ + 1 < path_.size() && (s_.time - lastRepathT_) >= 0.25f) {
                         const size_t checkEnd = std::min(path_.size() - 1, pathIdx_ + 4);
@@ -470,7 +578,7 @@ private:
                         const bool canRepath = !repathBudget_ ||
                                                (repathBudget_->fetch_sub(1, std::memory_order_relaxed) > 0);
                         if (canRepath) {
-                            path_ = nav_->findPath(s_.pos.x, s_.y, s_.pos.z, dest.x, destY, dest.z);
+                            path_ = nav_->findPath(s_.pos.x, s_.y, s_.pos.z, dest.x, destY, dest.z, wantClr);
                             pathIdx_ = 0;
                             lastRepathT_ = s_.time;
                             nextRepathT_ = s_.time + ((enemies_ && enemies_->size() > 24) ? 0.85f : 0.5f);
@@ -623,7 +731,11 @@ private:
             } else {
                 const int sIdx = nav_->findNearestNode(s_.pos.x, s_.y, s_.pos.z);
                 const int gIdx = nav_->findNearestNode(e->pos.x, e->y, e->pos.z);
-                if (sIdx >= 0 && gIdx >= 0 && !nav_->isStraightClear(sIdx, gIdx, 1)) navBlocked = true;
+                const int wantClr = desiredClearanceCells();
+                const int straightClr =
+                    (sIdx >= 0 && gIdx >= 0 && nav_->nodes[sIdx].clearance >= wantClr &&
+                     nav_->nodes[gIdx].clearance >= wantClr) ? wantClr : 1;
+                if (sIdx >= 0 && gIdx >= 0 && !nav_->isStraightClear(sIdx, gIdx, straightClr)) navBlocked = true;
             }
         }
         if (t.hasRegroup) {

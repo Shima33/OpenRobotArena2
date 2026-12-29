@@ -13,6 +13,7 @@ namespace ra2 {
 
 struct RA2Config {
     bool borderless = false;             // [Begin Graphics Config] FullScreen=0|1
+    bool vsync = true;                   // [Begin Graphics Config] VSync=0|1
     bool graphicEffects = true;          // [Begin RA2 Config] GraphicEffects=0|1
     bool statusMessages = true;          // [Begin RA2 Config] GraphicMessages=0|1
     bool arenaIntros = false;            // [Begin RA2 Config] ArenaIntros=0|1
@@ -44,7 +45,7 @@ struct RA2Config {
         while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
         while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (s == "static" || s == "watch" || s == "driver" || s == "cinematic") return s;
+        if (s == "static" || s == "watch" || s == "driver" || s == "cinematic" || s == "helicopter") return s;
         return "orbit";
     }
 };
@@ -101,6 +102,7 @@ inline RA2Config parseRA2Config(std::string_view text) {
 
         if (sec == Sec::Graphics) {
             if (k == "fullscreen") cfg.borderless = (detail::cfgParseInt(v, 0) != 0);
+            else if (k == "vsync") cfg.vsync = (detail::cfgParseInt(v, 1) != 0);
         } else if (sec == Sec::Ra2) {
             if (k == "graphiceffects")       cfg.graphicEffects = (detail::cfgParseInt(v, 1) != 0);
             else if (k == "graphicmessages") cfg.statusMessages = (detail::cfgParseInt(v, 1) != 0);
@@ -122,6 +124,7 @@ inline RA2Config parseRA2Config(std::string_view text) {
 inline std::string updateRA2ConfigText(std::string_view existingText, const RA2Config& cfg) {
     const std::string camStr = RA2Config::normalizeCameraName(cfg.defaultCamera);
     const std::string sFs = cfg.borderless ? "1" : "0";
+    const std::string sVs = cfg.vsync ? "1" : "0";
     const std::string sGe = cfg.graphicEffects ? "1" : "0";
     const std::string sGm = cfg.statusMessages ? "1" : "0";
     const std::string sAi = cfg.arenaIntros ? "1" : "0";
@@ -138,6 +141,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
         std::ostringstream oss;
         oss << "[Begin Graphics Config]\n"
             << "FullScreen=" << sFs << "\n"
+            << "VSync=" << sVs << "\n"
             << "[End Graphics Config]\n"
             << "[Begin RA2 Config]\n"
             << "GraphicEffects=" << sGe << "\n"
@@ -162,7 +166,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
     Sec sec = Sec::None;
 
     bool seenGraphicsSec = false, seenRa2Sec = false;
-    bool wroteFs = false;
+    bool wroteFs = false, wroteVs = false;
     bool wroteGe = false, wroteGm = false, wroteAi = false;
     bool wroteSv = false, wroteMv = false, wroteCv = false, wroteAv = false;
     bool wroteSm = false, wroteMm = false, wroteCm = false, wroteAm = false, wroteCam = false;
@@ -186,6 +190,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
         }
         if (low == "[end graphics config]") {
             if (!wroteFs) { outLines.push_back("FullScreen=" + sFs); wroteFs = true; }
+            if (!wroteVs) { outLines.push_back("VSync=" + sVs); wroteVs = true; }
             sec = Sec::None;
             outLines.push_back(rawLine);
             continue;
@@ -232,6 +237,11 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
                 wroteFs = true;
                 continue;
             }
+            if (sec == Sec::Graphics && k == "vsync") {
+                outLines.push_back("VSync=" + sVs);
+                wroteVs = true;
+                continue;
+            }
             if (sec == Sec::Ra2) {
                 if (k == "graphiceffects")       { outLines.push_back("GraphicEffects=" + sGe); wroteGe = true; continue; }
                 if (k == "graphicmessages")      { outLines.push_back("GraphicMessages=" + sGm); wroteGm = true; continue; }
@@ -253,6 +263,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
     if (!seenGraphicsSec) {
         outLines.push_back("[Begin Graphics Config]");
         outLines.push_back("FullScreen=" + sFs);
+        outLines.push_back("VSync=" + sVs);
         outLines.push_back("[End Graphics Config]");
     }
     if (!seenRa2Sec) {

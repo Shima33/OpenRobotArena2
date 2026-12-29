@@ -13,6 +13,7 @@ add_library(ra2core STATIC
     src/formats/bot.cpp
     src/formats/cfz.cpp
     src/formats/cfz_sinfl.c
+    src/formats/gib.cpp
     src/game/ai_data.cpp
     src/game/chassis_builder.cpp
     src/game/combat.cpp
@@ -28,16 +29,20 @@ target_include_directories(ra2py PUBLIC third_party/pocketpy)
 target_compile_definitions(ra2py PUBLIC PK_ENABLE_OS=0)
 set_target_properties(ra2py PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 if(MSVC)
-    target_compile_options(ra2py PRIVATE /W0 /utf-8 /Zi /experimental:c11atomics)
+    target_compile_options(ra2py PRIVATE /W0 /utf-8 /Zi /experimental:c11atomics $<$<NOT:$<CONFIG:Debug>>:/Gy /Gw>)
 endif()
 target_include_directories(ra2core PUBLIC src)
 if(MSVC)
-    target_compile_options(ra2core PRIVATE /W3 /utf-8 /Zi)
+    target_compile_options(ra2core PRIVATE /W3 /utf-8 /Zi $<$<NOT:$<CONFIG:Debug>>:/Gy /Gw>)
 endif()
 
 # Headless loader check: ra2_inspect <bot> [assets-root]
 add_executable(ra2_inspect apps/inspect/main.cpp)
 target_link_libraries(ra2_inspect PRIVATE ra2core)
+if(MSVC)
+    target_compile_options(ra2_inspect PRIVATE $<$<NOT:$<CONFIG:Debug>>:/Gy /Gw>)
+    target_link_options(ra2_inspect PRIVATE $<$<NOT:$<CONFIG:Debug>>:/OPT:REF /OPT:ICF>)
+endif()
 
 # Viewer (raylib): orbits a camera around an assembled .bot.
 include(FetchContent)
@@ -56,6 +61,7 @@ set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
 set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
 set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)  # Jolt's /Wall /WX trips on newer Windows SDK headers
 set(USE_STATIC_MSVC_RUNTIME_LIBRARY ON CACHE BOOL "" FORCE)
+set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
 # Keep x86/x64 ISA at baseline SSE2 so builds run on Windows 7 SP1+ and Core 2 / Nehalem / Sandy Bridge / Ivy Bridge CPUs.
 set(USE_SSE4_1 OFF CACHE BOOL "" FORCE)
 set(USE_SSE4_2 OFF CACHE BOOL "" FORCE)
@@ -75,7 +81,7 @@ add_library(ra2sim STATIC src/sim/physics_world.cpp)
 target_include_directories(ra2sim PUBLIC src)
 target_link_libraries(ra2sim PUBLIC Jolt)
 if(MSVC)
-    target_compile_options(ra2sim PRIVATE /utf-8 /Zi)
+    target_compile_options(ra2sim PRIVATE /utf-8 /Zi $<$<NOT:$<CONFIG:Debug>>:/Gy /Gw>)
 endif()
 
 add_executable(ra2_jolt_smoke
@@ -90,19 +96,33 @@ add_executable(ra2_jolt_smoke
 target_include_directories(ra2_jolt_smoke PRIVATE src simtest)
 target_link_libraries(ra2_jolt_smoke PRIVATE ra2core ra2sim ra2py)
 if(MSVC)
-    target_compile_options(ra2_jolt_smoke PRIVATE /utf-8 /Zi)
+    target_compile_options(ra2_jolt_smoke PRIVATE /utf-8 /Zi $<$<NOT:$<CONFIG:Debug>>:/Gy /Gw>)
+    target_link_options(ra2_jolt_smoke PRIVATE $<$<NOT:$<CONFIG:Debug>>:/OPT:REF /OPT:ICF>)
 endif()
 
 add_executable(ra2_viewer apps/viewer/main.cpp)
 target_link_libraries(ra2_viewer PRIVATE ra2core raylib)
+if(MSVC)
+    target_compile_options(ra2_viewer PRIVATE $<$<NOT:$<CONFIG:Debug>>:/Gy /Gw>)
+    target_link_options(ra2_viewer PRIVATE $<$<NOT:$<CONFIG:Debug>>:/OPT:REF /OPT:ICF>)
+endif()
 
 # Standalone physics sandbox: its own copy of the viewer front end (simtest/main.cpp) and its own data (simtest/data).
-add_executable(ra2_simtest simtest/main.cpp simtest/crash_dump.cpp src/audio/audio_engine.cpp src/game/arena_script.cpp)
+add_executable(ra2_simtest
+    simtest/main.cpp
+    simtest/scene_loader.cpp
+    simtest/ui_widgets.cpp
+    simtest/match_audio.cpp
+    simtest/opaque_batcher.cpp
+    simtest/sim_script_host.cpp
+    simtest/crash_dump.cpp
+    src/audio/audio_engine.cpp
+    src/game/arena_script.cpp)
 target_include_directories(ra2_simtest PRIVATE src)
 target_link_libraries(ra2_simtest PRIVATE ra2core ra2sim ra2py raylib)
 if(MSVC)
-    target_compile_options(ra2_simtest PRIVATE /Zi)
-    target_link_options(ra2_simtest PRIVATE /DEBUG /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+    target_compile_options(ra2_simtest PRIVATE /Zi $<$<NOT:$<CONFIG:Debug>>:/Gy /Gw>)
+    target_link_options(ra2_simtest PRIVATE /DEBUG /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup $<$<NOT:$<CONFIG:Debug>>:/OPT:REF /OPT:ICF>)
 endif()
 if(WIN32)
     target_link_libraries(ra2_simtest PRIVATE dbghelp)

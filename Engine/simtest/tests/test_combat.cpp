@@ -13,6 +13,7 @@
 #include "particles.hpp"
 #include "formats/bot.hpp"
 #include "formats/cfz.hpp"
+#include "formats/gib.hpp"
 #include "formats/gmf.hpp"
 #include "game/combat.hpp"
 #include "sim/physics_world.hpp"
@@ -123,6 +124,245 @@ RA2_TEST(combat, contact_spam_filter, Unit) {
     RA2_CHECK_GE(minStepDelta, static_cast<std::uint64_t>(4));
     ctx.setNote(fmtNote("drop=%d/%d grind=%d minDelta=%llu",
                         dropInitial, dropSettled, grindCount, static_cast<unsigned long long>(minStepDelta)));
+}
+
+RA2_TEST(combat, weapon_frequency_and_body_pair_cooldown, Unit) {
+    // 1. ComponentCatalog parses Weapon .txt `frequency =` (Hz, default 1.0).
+    ra2::ComponentCatalog cat;
+    cat.loadTxtMemory("Components\\test_saw.txt", "base = Weapon\nfrequency = 5\n");
+    cat.loadTxtMemory("Components\\test_razer.txt", "base = Weapon\nfrequency = 4\n");
+    cat.loadTxtMemory("Components\\test_tdd.txt", "base = Weapon\nfrequency = 20\n");
+    cat.loadTxtMemory("Components\\test_axe.txt", "base = Weapon\n");
+    const auto* saw = cat.statsFor("Components\\test_saw.txt");
+    const auto* raz = cat.statsFor("Components\\test_razer.txt");
+    const auto* tdd = cat.statsFor("Components\\test_tdd.txt");
+    const auto* axe = cat.statsFor("Components\\test_axe.txt");
+    RA2_REQUIRE(saw && raz && tdd && axe);
+    RA2_CHECK_NEAR(saw->hitFrequency, 5.f, 0.01f);
+    RA2_CHECK_NEAR(raz->hitFrequency, 4.f, 0.01f);
+    RA2_CHECK_NEAR(tdd->hitFrequency, 20.f, 0.01f);
+    RA2_CHECK_NEAR(axe->hitFrequency, 1.f, 0.01f);
+
+    if (std::filesystem::is_regular_file(ctx.env.repoRoot / "Robot Arena 2 v1.4 2022 - Stock" / "Components.cfz")) {
+        ra2::ComponentCatalog stockCat;
+        if (stockCat.loadCfz((ctx.env.repoRoot / "Robot Arena 2 v1.4 2022 - Stock" / "Components.cfz").string())) {
+            const auto* ssaw = stockCat.statsFor("Components\\sawblade1.txt");
+            const auto* saxe = stockCat.statsFor("Components\\battleaxe1.txt");
+            if (ssaw) RA2_CHECK_NEAR(ssaw->hitFrequency, 5.f, 0.01f);
+            if (saxe) RA2_CHECK_NEAR(saxe->hitFrequency, 1.f, 0.01f);
+        }
+    }
+
+    auto makeBox = [](float hx, float hy, float hz, float ox, float oy, float mass, int compIdx,
+                      float freq, bool isWep, float dmgScale = -1.f, float piercing = 0.f, float concussion = 1.f) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = 0.2f;
+        p.compIndex = compIdx;
+        p.hitFrequency = freq;
+        p.isWeapon = isWep;
+        p.combatDamageScale = dmgScale;
+        p.combatPiercing = piercing;
+        p.combatConcussion = concussion;
+        p.xyz = {
+            ox - hx, oy - hy, -hz,   ox + hx, oy - hy, -hz,   ox + hx, oy + hy, -hz,  ox - hx, oy + hy, -hz,
+            ox - hx, oy - hy,  hz,   ox + hx, oy - hy,  hz,   ox + hx, oy + hy,  hz,  ox - hx, oy + hy,  hz,
+        };
+        return p;
+    };
+
+    auto runPress = [&](const std::vector<PhysicsWorld::HullPart>& partsA, float freqB, bool wepB, int steps,
+                        int& outTotalHits, std::uint64_t& outMinDelta) {
+        PhysicsWorld w;
+        w.setGravity({0.f, 0.f, 0.f});
+        const BodyId a = w.addDynamicCompound(partsA, {0.f, 0.5f, 0.f}, 1.f, 0, 0);
+        const BodyId b = w.addDynamicCompound({makeBox(0.5f, 1.5f, 1.5f, 0.f, 0.f, 20.f, 0, freqB, wepB)},
+                                              {0.98f, 0.5f, 0.f}, 1.f, 1, 0);
+        for (int i = 0; i < steps; ++i) {
+            w.setLinearVelocity(a, {1.0f, 0.f, 0.f});
+            w.setLinearVelocity(b, {-1.0f, 0.f, 0.f});
+            w.advance(1.f / 240.f);
+        }
+        const auto imps = w.drainImpacts();
+        outTotalHits = 0;
+        outMinDelta = 9999;
+        std::uint64_t lastStep = 0;
+        bool hasAny = false;
+        for (const auto& ev : imps) {
+            RA2_CHECK(!ev.unidirectional);
+            if ((ev.botA == 0 && ev.botB == 1) || (ev.botA == 1 && ev.botB == 0)) {
+                ++outTotalHits;
+                if (hasAny && ev.step >= lastStep) outMinDelta = std::min(outMinDelta, ev.step - lastStep);
+                lastStep = ev.step;
+                hasAny = true;
+            }
+        }
+    };
+
+    // 2. Multi-hull single component (3 overlapping hulls, same compIdx=0, 1 Hz) vs 1 Hz target over 1 s:
+    //    Retail 0x0052d4f0 OR-gate + 0x0045ad10 bidir: A timer + B timer = 2 Hz (NOT 3x multiplied!).
+    int h11 = 0, hMulti = 0, h51 = 0, h55 = 0;
+    std::uint64_t d11 = 0, dMulti = 0, d51 = 0, d55 = 0;
+    {
+        std::vector<PhysicsWorld::HullPart> sameComp;
+        for (int k = 0; k < 3; ++k) sameComp.push_back(makeBox(0.5f, 0.4f, 0.5f, 0.f, (k - 1) * 0.6f, 20.f / 3.f, 0, 1.f, false));
+        runPress(sameComp, 1.f, false, 240, h11, d11);
+    }
+    // 3. Multi-component body (3 distinct components compIdx=0,1,2, 1 Hz) vs 1 Hz target over 1 s:
+    //    3 distinct A timers + 1 B timer >= 4 hits.
+    {
+        std::vector<PhysicsWorld::HullPart> distinctComps;
+        for (int k = 0; k < 3; ++k) distinctComps.push_back(makeBox(0.5f, 0.35f, 0.5f, 0.f, (k - 1) * 0.85f, 20.f / 3.f, k, 1.f, false));
+        runPress(distinctComps, 1.f, false, 240, hMulti, dMulti);
+    }
+    // 4. Asymmetric 5 Hz weapon vs 1 Hz chassis over 1 s: 5 + 1 = 6 Hz (6..8 hits).
+    runPress({makeBox(0.5f, 0.5f, 0.5f, 0.f, 0.f, 20.f, 0, 5.f, true)}, 1.f, false, 240, h51, d51);
+    // 5. Symmetric 5 Hz vs 5 Hz over 1 s: 5 + 5 = 10 Hz (10..12 hits).
+    runPress({makeBox(0.5f, 0.5f, 0.5f, 0.f, 0.f, 20.f, 0, 5.f, true)}, 5.f, true, 240, h55, d55);
+
+    RA2_CHECK_GE(h11, 2);
+    RA2_CHECK_LE(h11, 3);
+    RA2_CHECK_GE(hMulti, 4);
+    RA2_CHECK_GE(h51, 6);
+    RA2_CHECK_LE(h51, 8);
+    RA2_CHECK_GE(h55, 10);
+    RA2_CHECK_LE(h55, 12);
+
+    // 6. Sub-10 graze non-lockout: a 1 Hz weapon grazing lightly (< 10 dmg) must NOT consume its 1.0 s timer.
+    bool grazeSuppressed = true;
+    bool heavyLanded = false;
+    float heavySpeed = 0.f;
+    {
+        PhysicsWorld w;
+        w.setGravity({0.f, 0.f, 0.f});
+        const BodyId a = w.addDynamicCompound({makeBox(0.5f, 0.5f, 0.5f, 0.f, 0.f, 50.f, 0, 1.f, true, 0.8f, 0.f, 3.f)},
+                                              {0.f, 0.5f, 0.f}, 1.f, 0, 0, 50.f);
+        const BodyId b = w.addDynamicCompound({makeBox(0.5f, 0.5f, 0.5f, 0.f, 0.f, 50.f, 0, 1.f, false, 0.1f, 0.f, 1.f)},
+                                              {0.99f, 0.5f, 0.f}, 1.f, 1, 0, 50.f);
+        // Light graze (0.08 m/s -> J ~= 1.0, maxDmg ~= 2.4 < 10.0)
+        w.setLinearVelocity(a, {0.08f, 0.f, 0.f});
+        w.setLinearVelocity(b, {0.f, 0.f, 0.f});
+        for (int i = 0; i < 4; ++i) w.advance(1.f / 240.f);
+        grazeSuppressed = true;
+        for (const auto& ev : w.drainImpacts()) {
+            if ((ev.botA == 0 && ev.botB == 1) || (ev.botA == 1 && ev.botB == 0)) grazeSuppressed = false;
+        }
+        // Heavy strike 10 steps later (15 m/s) must still land immediately.
+        w.setLinearVelocity(a, {15.f, 0.f, 0.f});
+        for (int i = 0; i < 12; ++i) w.advance(1.f / 240.f);
+        for (const auto& ev : w.drainImpacts()) {
+            if (((ev.botA == 0 && ev.botB == 1) || (ev.botA == 1 && ev.botB == 0)) && ev.closingSpeed >= 10.f) {
+                heavyLanded = true;
+                heavySpeed = ev.closingSpeed;
+            }
+        }
+    }
+    RA2_CHECK(grazeSuppressed);
+    RA2_CHECK(heavyLanded);
+
+    // 7. Judge single-target throttle: single 1 Hz weapon pressing into single 1 Hz chassis for 0.5 s (120 steps) -> <= 2 hits (>= 4 steps apart).
+    int judgeHits = 0;
+    std::uint64_t jd = 0;
+    runPress({makeBox(0.5f, 0.5f, 0.5f, 0.f, 0.f, 20.f, 0, 1.f, true, 0.8f, 0.f, 3.f)},
+             1.f, false, 120, judgeHits, jd);
+    RA2_CHECK_GE(judgeHits, 1);
+    RA2_CHECK_LE(judgeHits, 2);
+    if (judgeHits > 1) RA2_CHECK_GE(jd, static_cast<std::uint64_t>(4));
+
+    ctx.setNote(fmtNote("1v1=%d multi=%d 5v1=%d 5v5=%d graze=%d->%.1f judge=%d(d=%llu)",
+                        h11, hMulti, h51, h55,
+                        grazeSuppressed ? 1 : 0, heavySpeed,
+                        judgeHits, static_cast<unsigned long long>(jd)));
+}
+
+RA2_TEST(combat, virtual_60hz_bite_punch_through, Unit) {
+    auto mkHull = [](float x0, float x1, float hy, float hz, float mass, int compIdx,
+                     float freq, bool isWep, float dmgScale, float piercing, float concussion, bool isInternal = false) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = 0.2f;
+        p.compIndex = compIdx;
+        p.hitFrequency = freq;
+        p.isWeapon = isWep;
+        p.combatDamageScale = dmgScale;
+        p.combatPiercing = piercing;
+        p.combatConcussion = concussion;
+        p.isInternal = isInternal;
+        p.xyz = {
+            x0, -hy, -hz,   x1, -hy, -hz,   x1,  hy, -hz,   x0,  hy, -hz,
+            x0, -hy,  hz,   x1, -hy,  hz,   x1,  hy,  hz,   x0,  hy,  hz,
+        };
+        return p;
+    };
+
+    auto runStrike = [&](float speed, int steps, bool& hitSkirt, bool& hitTooth, bool& hitInternal, bool& hitChassis,
+                         float& skirtSpd, float& toothSpd, float& chSpd, int& totalToothHits) {
+        PhysicsWorld w;
+        w.setGravity({0.f, 0.f, 0.f});
+        // Bot 0: hammerhead weapon (dmgScale=0.8, P=0, C=3) moving +X toward Bot 1.
+        const BodyId atk = w.addDynamicCompound(
+            {mkHull(-0.20f, 0.20f, 0.25f, 0.25f, 70.f, 1, 1.f, true, 0.8f, 0.f, 3.f, false)},
+            {-0.22f, 0.5f, 0.f}, 1.f, 0, 0, 70.f);
+        // Bot 1: thin 2 cm outer skirt (c10) at [0.00, 0.02], external tooth (c11) at [0.06, 0.10],
+        // internal motor (c2, isInternal=true) at [0.10, 0.14], chassis (c0) at [0.14, 0.40].
+        const BodyId tgt = w.addDynamicCompound(
+            {
+                mkHull(0.00f, 0.02f, 0.40f, 0.40f, 10.f, 10, 1.f, false, 0.1f, 0.f, 1.f, false),
+                mkHull(0.06f, 0.10f, 0.35f, 0.35f,  5.f, 11, 1.f, false, 0.1f, 0.f, 1.f, false),
+                mkHull(0.10f, 0.14f, 0.30f, 0.30f, 15.f,  2, 1.f, false, 0.1f, 0.f, 1.f, true),
+                mkHull(0.14f, 0.40f, 0.45f, 0.45f, 50.f,  0, 1.f, false, 0.1f, 0.f, 1.f, false),
+            },
+            {0.0f, 0.5f, 0.f}, 1.f, 1, 0, 80.f);
+        (void)tgt;
+        hitSkirt = hitTooth = hitInternal = hitChassis = false;
+        skirtSpd = toothSpd = chSpd = 0.f;
+        totalToothHits = 0;
+        for (int i = 0; i < steps; ++i) {
+            w.setLinearVelocity(atk, {speed, 0.f, 0.f});
+            w.advance(PhysicsWorld::kStep);
+        }
+        for (const auto& ev : w.drainImpacts()) {
+            const bool aIsAtk = (ev.botA == 0 && ev.botB == 1);
+            const bool bIsAtk = (!ev.unidirectional && ev.botB == 0 && ev.botA == 1);
+            if (!aIsAtk && !bIsAtk) continue;
+            const int tc = aIsAtk ? ev.compB : ev.compA;
+            if (tc == 10) { hitSkirt = true; skirtSpd = std::max(skirtSpd, ev.closingSpeed); }
+            if (tc == 11) { hitTooth = true; ++totalToothHits; toothSpd = std::max(toothSpd, ev.closingSpeed); }
+            if (tc == 2)  { hitInternal = true; }
+            if (tc == 0)  { hitChassis = true; chSpd = std::max(chSpd, ev.closingSpeed); }
+        }
+    };
+
+    // 1. Fast strike (15 m/s -> dBite = 18.75 cm) punches past 2 cm skirt into tooth, skipping internal c2 & chassis c0.
+    bool fSkirt = false, fTooth = false, fInt = false, fCh = false;
+    float fSkSpd = 0.f, fToSpd = 0.f, fChSpd = 0.f;
+    int fToothHits = 0;
+    runStrike(15.f, 12, fSkirt, fTooth, fInt, fCh, fSkSpd, fToSpd, fChSpd, fToothHits);
+    RA2_CHECK(fSkirt);
+    RA2_CHECK(fTooth);
+    RA2_CHECK(!fCh);
+    RA2_CHECK(!fInt);
+    RA2_CHECK_LT(fToSpd, fSkSpd);
+
+    // 2. Repeated high-speed contact over 0.5 s (120 steps): recessed tooth respects its 1.0 s cooldown (<= 1 bite hit).
+    bool rSkirt = false, rTooth = false, rInt = false, rCh = false;
+    float rSkSpd = 0.f, rToSpd = 0.f, rChSpd = 0.f;
+    int rToothHits = 0;
+    runStrike(15.f, 120, rSkirt, rTooth, rInt, rCh, rSkSpd, rToSpd, rChSpd, rToothHits);
+    RA2_CHECK_EQ(rToothHits, 1);
+
+    // 3. Slow bump (1.5 m/s < 3.0 m/s): no virtual bite into recessed tooth, internal, or chassis.
+    bool sSkirt = false, sTooth = false, sInt = false, sCh = false;
+    float sSkSpd = 0.f, sToSpd = 0.f, sChSpd = 0.f;
+    int sToothHits = 0;
+    runStrike(1.5f, 8, sSkirt, sTooth, sInt, sCh, sSkSpd, sToSpd, sChSpd, sToothHits);
+    RA2_CHECK(sSkirt);
+    RA2_CHECK(!sTooth);
+    RA2_CHECK(!sInt);
+    RA2_CHECK(!sCh);
+
+    ctx.setNote(fmtNote("fast(sk=%.1f to=%.1f ch=%d int=%d) repTooth=%d slow(to=%d ch=%d)",
+                        fSkSpd, fToSpd, fCh ? 1 : 0, fInt ? 1 : 0, rToothHits, sTooth ? 1 : 0, sCh ? 1 : 0));
 }
 
 RA2_TEST(combat, chassis_armor_area, Unit) {
@@ -1039,4 +1279,181 @@ RA2_TEST(integration, motor_axis_canonicalization, StockAssets) {
         RA2_CHECK_GT(mWm.canonicalMotorAxis(mWm.hinges[0]).y, 0.9f);
     }
     ctx.setNote(fmtNote("dsl=%s", dslChecked ? "ok" : "skip"));
+}
+
+RA2_TEST(combat, gib_hud_layouts_and_alert_blink, Unit) {
+    namespace fs = std::filesystem;
+
+    // 1. Synthetic .gib parse check: Position/Size override stale _Position/_Size, backslashes normalized,
+    //    and trailing wrapper block after NumChildren does not clobber green dot.
+    const std::string synth =
+        "T 1.09\n"
+        "[Background]\n"
+        "Widget true\n"
+        "[Group]\n"
+        "Name status group\n"
+        "Position 0 0 0 0\n"
+        "Size 180 0 48 0\n"
+        "NumChildren 2\n"
+        "[Image]\n"
+        "_Filename common\\greenbar.bmp\n"
+        "_Size 99 0 99 0\n"
+        "_ForeColor 1 1 1 0.85\n"
+        "_Position 1 0 1 0\n"
+        "Name battery bar\n"
+        "Position 16 0 8 0\n"
+        "Size 52 0 8 0\n"
+        "NumChildren 0\n"
+        "[Image]\n"
+        "_Filename common\\greendot.tga\n"
+        "_Position 69 0 0 0\n"
+        "Name green dot\n"
+        "Position 75 0 0 0\n"
+        "Size 21 0 48 0\n"
+        "NumChildren 0\n"
+        "Name \n"
+        "Position 0 0 0 0\n"
+        "Size 180 0 48 0\n"
+        "NumChildren 1\n"
+        "[Image]\n"
+        "_Filename common\\status_meters.tga\n"
+        "_Size 160 0 48 0\n"
+        "Name main background\n"
+        "Position 0 0 0 0\n"
+        "Size 1 1 1 1\n"
+        "NumChildren 0\n";
+    const auto sDoc = ra2::gib::parseGibText(synth);
+    const auto sLay = ra2::gib::parseStatusMeterLayout(sDoc);
+    RA2_CHECK_NEAR(sLay.width, 180.f, 1e-3f);
+    RA2_CHECK_NEAR(sLay.height, 48.f, 1e-3f);
+    RA2_CHECK_EQ(sLay.bgFilename, std::string("common/status_meters.tga"));
+    RA2_CHECK_NEAR(sLay.batteryBar.x, 16.f, 1e-3f);
+    RA2_CHECK_NEAR(sLay.batteryBar.y, 8.f, 1e-3f);
+    RA2_CHECK_NEAR(sLay.batteryBar.h, 8.f, 1e-3f);
+    RA2_CHECK_NEAR(sLay.batteryBar.alpha, 0.85f, 1e-3f);
+    RA2_CHECK_EQ(sLay.batteryBar.filename, std::string("common/greenbar.bmp"));
+    RA2_CHECK_NEAR(sLay.greenDot.x, 75.f, 1e-3f);
+    RA2_CHECK_NEAR(sLay.greenDot.w, 21.f, 1e-3f);
+    RA2_CHECK_NEAR(sLay.greenDot.h, 48.f, 1e-3f);
+    RA2_CHECK_EQ(sLay.greenDot.filename, std::string("common/greendot.tga"));
+
+    // 2. Real Stock RA2 .gib files
+    std::error_code ec;
+    int checked = 0;
+    const fs::path stockCommon = ctx.env.stockRoot / "UI" / "common";
+    if (fs::exists(stockCommon / "statusmeters.gib", ec)) {
+        const auto lay = ra2::gib::loadStatusMeterLayout((stockCommon / "statusmeters.gib").string());
+        RA2_CHECK_NEAR(lay.width, 84.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.height, 64.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.batteryBar.x, 23.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.batteryBar.y, 19.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.batteryBar.h, 4.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.airBar.x, 23.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.airBar.y, 29.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.armorBar.x, 49.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.armorBar.y, 39.f, 1e-3f);
+        RA2_CHECK_EQ(lay.greenDot.filename, std::string("common/greendot.bmp"));
+        RA2_CHECK_NEAR(lay.greenDot.x, 29.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.yellowDot.x, 24.f, 1e-3f);
+        RA2_CHECK_NEAR(lay.redDot.x, 19.f, 1e-3f);
+        ++checked;
+    }
+    if (fs::exists(stockCommon / "immobility_countdown.gib", ec)) {
+        const auto il = ra2::gib::loadImmobilityCountdownLayout((stockCommon / "immobility_countdown.gib").string());
+        RA2_CHECK_NEAR(il.width, 80.f, 1e-3f);
+        RA2_CHECK_NEAR(il.height, 32.f, 1e-3f);
+        RA2_CHECK_NEAR(il.textX, 54.f, 1e-3f);
+        RA2_CHECK_NEAR(il.textY, 15.f, 1e-3f);
+        RA2_CHECK_NEAR(il.textW, 18.f, 1e-3f);
+        RA2_CHECK_NEAR(il.textH, 12.f, 1e-3f);
+        RA2_CHECK_EQ(il.textAlign, 18);
+        ++checked;
+    }
+
+    // 3. Real DSL 2.1 / 2.2 / 2.6 .gib files
+    for (const char* dirName : {"DSL 2.1", "DSL 2.2 Reference", "DSL-IRL 2.6"}) {
+        const fs::path dslCommon = ctx.env.stockRoot.parent_path() / dirName / "UI" / "common";
+        if (fs::exists(dslCommon / "statusmeters.gib", ec)) {
+            const auto lay = ra2::gib::loadStatusMeterLayout((dslCommon / "statusmeters.gib").string());
+            RA2_CHECK_NEAR(lay.width, 180.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.height, 48.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.name.x, 95.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.name.y, 7.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.points.x, 109.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.points.y, 25.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.batteryBar.x, 16.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.batteryBar.y, 8.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.batteryBar.h, 8.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.airBar.x, 16.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.airBar.y, 20.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.airBar.h, 8.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.armorBar.x, 16.5f, 1e-3f);
+            RA2_CHECK_NEAR(lay.armorBar.y, 32.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.armorBar.h, 8.f, 1e-3f);
+            RA2_CHECK_EQ(lay.greenDot.filename, std::string("common/greendot.tga"));
+            RA2_CHECK_EQ(lay.yellowDot.filename, std::string("common/yellowdot.tga"));
+            RA2_CHECK_EQ(lay.redDot.filename, std::string("common/reddot.tga"));
+            RA2_CHECK_NEAR(lay.greenDot.x, 75.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.greenDot.w, 21.f, 1e-3f);
+            RA2_CHECK_NEAR(lay.greenDot.h, 48.f, 1e-3f);
+            ++checked;
+        }
+        if (fs::exists(dslCommon / "immobility_countdown.gib", ec)) {
+            const auto il = ra2::gib::loadImmobilityCountdownLayout((dslCommon / "immobility_countdown.gib").string());
+            RA2_CHECK_NEAR(il.width, 57.f, 1e-3f);
+            RA2_CHECK_NEAR(il.height, 48.f, 1e-3f);
+            RA2_CHECK_NEAR(il.textX, 18.f, 1e-3f);
+            RA2_CHECK_NEAR(il.textY, 28.f, 1e-3f);
+            RA2_CHECK_NEAR(il.textW, 18.f, 1e-3f);
+            RA2_CHECK_NEAR(il.textH, 12.f, 1e-3f);
+            RA2_CHECK_EQ(il.textAlign, 18);
+            ++checked;
+        }
+    }
+
+    // 4. Retail ALERT blink timing (0x004B3A6F–0x004B3B1D)
+    ra2::combat::BotCombatState cs;
+    cs.comps.resize(1);
+    cs.comps[0].isChassis = true;
+    cs.comps[0].maxHp = 100.f;
+
+    cs.comps[0].curHp = 100.f;
+    cs.stepHudBlinks(1.0f, false);
+    RA2_CHECK(!cs.showArmorAlert(false));
+
+    cs.comps[0].curHp = 50.f;
+    cs.stepHudBlinks(1.0f, false);
+    RA2_CHECK(!cs.showArmorAlert(false));
+
+    // At 40% armor: ON = 0.2 s, OFF = 0.8 s
+    cs.comps[0].curHp = 40.f;
+    cs.stepHudBlinks(0.15f, false);
+    RA2_CHECK(cs.showArmorAlert(false));
+    cs.stepHudBlinks(0.10f, false);  // crosses 0.2 s -> OFF
+    RA2_CHECK(!cs.showArmorAlert(false));
+    cs.stepHudBlinks(0.70f, false);  // 0.75 s into OFF (needs 0.8 s) -> still OFF
+    RA2_CHECK(!cs.showArmorAlert(false));
+    cs.stepHudBlinks(0.10f, false);  // crosses 0.8 s -> ON
+    RA2_CHECK(cs.showArmorAlert(false));
+
+    // At 0% armor: ON = 0.1 s, OFF = 0.1 s (clamped floor)
+    cs.comps[0].curHp = 0.f;
+    cs.alertVisible = true;
+    cs.alertBlinkT = 0.f;
+    cs.stepHudBlinks(0.05f, false);
+    RA2_CHECK(cs.showArmorAlert(false));
+    cs.stepHudBlinks(0.06f, false);  // crosses 0.1 s -> OFF
+    RA2_CHECK(!cs.showArmorAlert(false));
+    cs.stepHudBlinks(0.11f, false);  // crosses 0.1 s -> ON
+    RA2_CHECK(cs.showArmorAlert(false));
+
+    // Eliminated stops alert blinking immediately
+    const float prevBlinkT = cs.alertBlinkT;
+    const bool prevVis = cs.alertVisible;
+    cs.stepHudBlinks(0.5f, true);
+    RA2_CHECK(!cs.showArmorAlert(true));
+    RA2_CHECK_NEAR(cs.alertBlinkT, prevBlinkT, 1e-6f);
+    RA2_CHECK_EQ(cs.alertVisible, prevVis);
+
+    ctx.setNote(fmtNote("gibFiles=%d", checked));
 }

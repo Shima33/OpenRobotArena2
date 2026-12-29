@@ -57,6 +57,7 @@ struct GmfObject {
     int type = 0;  // 2 = geometry, 24 = collision mesh, 21 = attachment point, ...
     std::string name;
     std::string parent;  // named parent object; tm below is already resolved to model space
+    Mat4 localTm;  // raw nodeTm from file before resolveParents
     Mat4 tm;       // object -> model space
     GmfMesh mesh;
     int attachId = -1;  // from "ID = n" in attachment-point user data
@@ -101,6 +102,7 @@ struct GmfBodyTm {
     bool noCollision = false;
     bool inactive = false;
     bool isInfinitePlane = false;
+    bool isSubBody = false;  // true when nested inside another rigid body (depth > 0)
     int shapeType = 0;  // u2: 2=box/plane, 3=convex, 5=mesh
     float mass = 0, elasticity = 0, friction = 0;
 };
@@ -138,7 +140,22 @@ struct GmfModel {
     // Returns hg.axis aligned with the component's outward Axle_M attachment-point normal (tm row 2),
     // normalizing motors whose 3ds Max Hinge01 helper was exported flipped (e.g. ztek1/ztek2, DSL etek/npc-t64).
     Vec3 canonicalMotorAxis(const GmfHinge& hg) const;
+    // Retail FUN_004afd30 / FUN_004b0650 / FUN_004031c0 rigid-body object transform:
+    // overrides display/collision mesh OBJ2.tm with orthonormalized BODY.tm (root) or OBJ2[body.name].tm (sub-body).
+    Mat4 resolveObjectTm(const GmfObject& o) const;
+    // Returns true when o is a rigid body's underlying mesh overridden by useDisp=true with a different dispproxy.
+    bool isHiddenBodyCollisionMesh(const GmfObject& o) const;
 };
+
+struct GmfVisualInstance {
+    int objectIndex = -1;  // index into GmfModel::objects
+    int bodyIndex = -1;    // index into GmfModel::allBodies (-1 for loose fallback OBJ2)
+    Mat4 worldTm;          // resolved object -> model transform
+};
+
+// Resolves arena display instances using retail FUN_004afd30 / FUN_005b5fd0 RIGIDBODY-driven rules,
+// supporting multi-instanced meshes (e.g. bbeans, electric2, DSLObsArena) and useDisp child hierarchies.
+std::vector<GmfVisualInstance> resolveArenaVisualInstances(const GmfModel& model);
 
 // Throws std::runtime_error on malformed input.
 GmfModel loadGmf(const std::vector<uint8_t>& data);

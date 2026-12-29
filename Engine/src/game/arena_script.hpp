@@ -75,6 +75,13 @@ struct ArenaScriptHost {
     virtual void registerZoneCallback(const std::string& zoneName, int callbackId) = 0;
     virtual std::vector<int> getRobotsInZone(const std::string& zoneName) const = 0;
 
+    // Extra dynamic/visual sub-models added by arena scripts (`AddXtra` / `AddXtraSound` / `RemoveXtra`).
+    virtual void addArenaXtra(const std::string& tag, const std::string& gmfRelPath,
+                              const std::string& materialName, const std::string& soundRelPath) {
+        (void)tag; (void)gmfRelPath; (void)materialName; (void)soundRelPath;
+    }
+    virtual void removeArenaXtra(const std::string& tag) { (void)tag; }
+
     // Bot queries & hazard effects (0-based botIdx).
     virtual std::vector<int> getActivePlayers() const = 0;
     virtual bool isMatchOver() const = 0;

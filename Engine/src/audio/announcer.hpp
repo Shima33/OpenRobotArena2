@@ -283,4 +283,8 @@ inline const std::vector<std::string>& introMusicTracks() {
     return kTracks;
 }
 
+inline const char* matchEndMusicTrack() {
+    return "sounds\\intro_music\\hopp_club.wav";
+}
+
 }  // namespace ra2::audio

@@ -324,29 +324,7 @@ Mat4 computeCandidateWorld(const Bot& bot,
                            const GmfModel& candModel,
                            const ComponentCatalog& catalog) {
     const GmfObject* own = candModel.attachPoint(candidate.mount);
-    Mat4 ownFrame = own ? own->tm : Mat4{};
-    if (own) {
-        const Mat4* masterTm = nullptr;
-        const std::string masterName = catalog.masterFor(candidate.file);
-        if (!masterName.empty()) {
-            for (const GmfBodyTm& b : candModel.allBodies) {
-                if (ieqStr(b.name, masterName)) { masterTm = &b.tm; break; }
-            }
-        }
-        if (!masterTm && !candModel.hasConstraints && candModel.allBodies.size() == 1) {
-            masterTm = &candModel.allBodies[0].tm;
-        }
-        if (masterTm) {
-            Mat4 bodyRot = *masterTm;
-            bodyRot.m[3][0] = bodyRot.m[3][1] = bodyRot.m[3][2] = 0.f;
-            const Vec3 pos{ownFrame.m[3][0], ownFrame.m[3][1], ownFrame.m[3][2]};
-            ownFrame.m[3][0] = ownFrame.m[3][1] = ownFrame.m[3][2] = 0.f;
-            ownFrame = ownFrame * bodyRot;
-            ownFrame.m[3][0] = pos.x;
-            ownFrame.m[3][1] = pos.y;
-            ownFrame.m[3][2] = pos.z;
-        }
-    }
+    const Mat4 ownFrame = computeOwnMountFrame(candModel, catalog.masterFor(candidate.file), own);
 
     const PlacedPart* parentPart = (candidate.parent > 0 && candidate.parent < static_cast<int>(bot.components.size()))
         ? findPlacedPart(assembled, candidate.parent)
@@ -358,18 +336,15 @@ Mat4 computeCandidateWorld(const Bot& bot,
                  translation({candidate.pos.x, candidate.pos.y + candidate.height, candidate.pos.z});
     } else {
         const GmfObject* pp = parentPart->model->attachPoint(candidate.parentMount);
-        Mat4 flip;
-        flip.m[0][0] = -1.f;
-        flip.m[2][2] = -1.f;
-        Mat4 parentTm = pp ? pp->tm : Mat4{};
-        if (pp && !parentPart->hingeHost.empty() && ieqStr(pp->attachHost, parentPart->hingeHost) &&
-            !parentPart->model->hinges.empty()) {
-            const Vec3 ha = norm3(parentPart->model->hinges[0].axis);
-            const float axDot = pp->tm.m[0][0] * ha.x + pp->tm.m[0][1] * ha.y + pp->tm.m[0][2] * ha.z;
-            const float axleRoll = axDot >= 0.f ? kPi : 0.f;
-            parentTm = rotationZ(axleRoll) * parentTm * parentPart->hingeDelta;
-        }
-        target = flip * parentTm * parentPart->world;
+        target = computeChildTargetTm(
+            *parentPart->model,
+            catalog.masterFor(bot.components[candidate.parent].file),
+            pp,
+            parentPart->hingeHost,
+            parentPart->hingeDelta,
+            parentPart->world,
+            candidate.pos,
+            candidate.quat);
     }
     float ang = -candidate.angle;
     if (onChassis) ang += kPi;
@@ -399,7 +374,10 @@ std::vector<HostAttachSlot> findCompatibleHostSlots(const Bot& bot,
             if (isAttachPointOccupied(bot, p.componentIndex, o.attachId)) continue;
             const std::uint32_t pFlags = parseAttachFlags(o.attachKind);
             if (!attachPointsCompatible(pFlags, childMountFlags)) continue;
-            const Mat4 ow = p.objectWorld(o);
+            Mat4 ow = p.objectWorld(o);
+            if (o.attachHost.empty()) {
+                ow = (o.tm * masterBodyTmFor(*p.model, "")) * p.world;
+            }
             HostAttachSlot slot;
             slot.parentComp = p.componentIndex;
             slot.parentMount = o.attachId;
@@ -428,6 +406,7 @@ std::vector<Obb> extractComponentObbs(const GmfModel& model,
         for (const std::string& p : model.collisionProxies) {
             if (ieqStr(p, o.name)) return true;
         }
+        if (model.isHiddenBodyCollisionMesh(o)) return true;
         return false;
     };
 
@@ -507,7 +486,7 @@ std::vector<Obb> extractComponentObbs(const GmfModel& model,
         const Vec3 localH{(mx.x - mn.x) * 0.5f, (mx.y - mn.y) * 0.5f, (mx.z - mn.z) * 0.5f};
         if (localH.x < 1e-4f && localH.y < 1e-4f && localH.z < 1e-4f) continue;
 
-        const Mat4 ow = placedPart ? placedPart->objectWorld(*o) : (o->tm * world);
+        const Mat4 ow = placedPart ? placedPart->objectWorld(*o) : (model.resolveObjectTm(*o) * world);
         const std::string low = toLower(o->name);
         Obb obb;
         obb.center = transformPt(ow, localC);
@@ -778,7 +757,8 @@ std::vector<int> collectComponentSubtree(const Bot& bot, int rootCompIdx) {
 
 ComponentGizmoFrame computeComponentGizmoFrame(const Bot& bot,
                                                const AssembledBot& assembled,
-                                               int compIdx) {
+                                               int compIdx,
+                                               const ComponentCatalog* catalog) {
     ComponentGizmoFrame frame;
     if (compIdx <= 0 || compIdx >= static_cast<int>(bot.components.size())) return frame;
     const BotComponent& comp = bot.components[static_cast<size_t>(compIdx)];
@@ -794,18 +774,18 @@ ComponentGizmoFrame computeComponentGizmoFrame(const Bot& bot,
     } else {
         frame.canTranslate = false;
         const GmfObject* pp = parentPart->model->attachPoint(comp.parentMount);
-        Mat4 flip;
-        flip.m[0][0] = -1.f;
-        flip.m[2][2] = -1.f;
-        Mat4 parentTm = pp ? pp->tm : Mat4{};
-        if (pp && !parentPart->hingeHost.empty() && ieqStr(pp->attachHost, parentPart->hingeHost) &&
-            !parentPart->model->hinges.empty()) {
-            const Vec3 ha = norm3(parentPart->model->hinges[0].axis);
-            const float axDot = pp->tm.m[0][0] * ha.x + pp->tm.m[0][1] * ha.y + pp->tm.m[0][2] * ha.z;
-            const float axleRoll = axDot >= 0.f ? kPi : 0.f;
-            parentTm = rotationZ(axleRoll) * parentTm * parentPart->hingeDelta;
-        }
-        target = flip * parentTm * parentPart->world;
+        const std::string parentMaster = catalog
+            ? catalog->masterFor(bot.components[comp.parent].file)
+            : std::string{};
+        target = computeChildTargetTm(
+            *parentPart->model,
+            parentMaster,
+            pp,
+            parentPart->hingeHost,
+            parentPart->hingeDelta,
+            parentPart->world,
+            comp.pos,
+            comp.quat);
         frame.origin = {target.m[3][0], target.m[3][1], target.m[3][2]};
     }
     frame.rotAxis = norm3({-target.m[2][0], -target.m[2][1], -target.m[2][2]});
@@ -906,30 +886,21 @@ SubtreeTransformPreview computeSubtreeTransformPreview(
         pp->world = computeCandidateWorld(trialBot, trialAsm, tc, *pp->model, catalog);
         if (tc.hasBurstLimits && !pp->model->hinges.empty()) {
             const GmfHinge& h = pp->model->hinges[0];
-            const Vec3 ax = norm3(h.axis);
-            const auto& W = pp->world.m;
-            const Vec3 axW = norm3({
-                ax.x * W[0][0] + ax.y * W[1][0] + ax.z * W[2][0],
-                ax.x * W[0][1] + ax.y * W[1][1] + ax.z * W[2][1],
-                ax.x * W[0][2] + ax.y * W[1][2] + ax.z * W[2][2],
-            });
-            const bool xDom = std::fabs(axW.x) > std::fabs(axW.y) && std::fabs(axW.x) > std::fabs(axW.z);
-            const Vec3 perpW = xDom ? norm3({-axW.z, 0.f, axW.x}) : norm3({0.f, axW.z, -axW.y});
-            Vec3 yW{W[1][0], W[1][1], W[1][2]};
-            float dy = dot3(yW, axW);
-            yW = {yW.x - dy * axW.x, yW.y - dy * axW.y, yW.z - dy * axW.z};
-            if (dot3(yW, yW) < 1e-6f) {
-                yW = {W[0][0], W[0][1], W[0][2]};
-                dy = dot3(yW, axW);
-                yW = {yW.x - dy * axW.x, yW.y - dy * axW.y, yW.z - dy * axW.z};
-            }
-            yW = norm3(yW);
-            const float baseAngle = std::atan2(dot3(cross3(yW, perpW), axW), dot3(yW, perpW));
-            const float restAngle = tc.burstStart + baseAngle;
             pp->hingeHost = h.b2;
-            pp->hingeDelta = translation({-h.point.x, -h.point.y, -h.point.z}) *
-                             rotationAxisAngle(ax, restAngle) *
-                             translation(h.point);
+            pp->hingeDelta = computeBurstHingeDelta(*pp->model, h, pp->world, tc.burstStart);
+        } else if (tc.type == "SpinMotor" && !pp->model->hinges.empty()) {
+            const GmfHinge& h = pp->model->hinges[0];
+            Mat4 gDelta;
+            if (computeLimitedMotorGravityDelta(*pp->model, h, pp->world, gDelta)) {
+                pp->hingeHost = h.b2;
+                pp->hingeDelta = gDelta;
+            } else {
+                pp->hingeHost.clear();
+                pp->hingeDelta = Mat4{};
+            }
+        } else {
+            pp->hingeHost.clear();
+            pp->hingeDelta = Mat4{};
         }
         preview.partDeltas[static_cast<size_t>(idx)] = inverseAffine(origPp->world) * pp->world;
     }
@@ -1323,21 +1294,9 @@ MirroredPlacementGroup buildAndValidateMirroredPlacement(
 }
 
 float computeGmfComponentMassKg(const GmfModel& model, const ComponentStats* stats) {
-    float total = 0.f;
-    for (const GmfBodyTm& bt : model.allBodies) {
-        // Ghidra-verified: stock Component::GetWeight (FUN_004a6df0) sums every GMF rigid body
-        // sub-shape, including axles, wheel traction bodies, and SmartZones.
-        if (bt.mass > 0.f && std::isfinite(bt.mass)) total += bt.mass;
-    }
-    if (total <= 0.f) {
-        for (const GmfBody& b : model.bodies) {
-            if (b.mass > 0.f && std::isfinite(b.mass)) total += b.mass;
-        }
-    }
-    if (total <= 0.f && stats && stats->massOverride > 0.f && std::isfinite(stats->massOverride)) {
-        total = stats->massOverride;
-    }
-    return total;
+    return computeComponentMassKg(model,
+                                  stats ? stats->masterBody : std::string{},
+                                  stats ? stats->massOverride : 0.f);
 }
 
 float computeBotTotalMassKg(const Bot& bot,

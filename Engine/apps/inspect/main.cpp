@@ -11,7 +11,7 @@ int main(int argc, char** argv) {
         ra2::Bot bot = ra2::loadBotFile(argv[1]);
         ra2::ComponentCatalog cat;
         cat.loadTsv(std::string(argv[2]) + "/component_models.tsv");
-        cat.loadCfz(std::string(argv[3]) + "/Components.cfz");
+        cat.loadAllCfz(argv[3]);
         cat.loadStatsDir(std::string(argv[3]) + "/Components");
         auto assembled = ra2::assembleBot(bot, cat, std::string(argv[3]) + "/Components");
         std::printf("%s v%s: %zu components, %zu placed parts\n", bot.name.c_str(), bot.version.c_str(),

@@ -55,11 +55,32 @@ struct BotCombatState {
     bool destroyed = false;
     float matchPointsAccum = 0.f;
     float trafficBlinkT = 0.f;
+    float alertBlinkT = 0.f;
+    bool alertVisible = true;
 
     float chassisHp() const { return comps.empty() ? 0.f : comps[0].curHp; }
     float chassisMaxHp() const { return comps.empty() ? 100.f : comps[0].maxHp; }
     float armorFrac() const { return std::clamp(chassisHp() / std::max(1.f, chassisMaxHp()), 0.f, 1.f); }
     int matchPoints() const { return static_cast<int>(matchPointsAccum); }
+    bool showArmorAlert(bool eliminated) const {
+        return !eliminated && armorFrac() < 0.5f && alertVisible;
+    }
+    void stepHudBlinks(float dt, bool eliminated) {
+        if (eliminated || dt <= 0.f) return;
+        trafficBlinkT += dt;
+        const float af = armorFrac();
+        if (af >= 0.5f) {
+            alertVisible = true;
+            alertBlinkT = 0.f;
+            return;
+        }
+        const float period = std::max(0.1f, alertVisible ? (af * 0.5f) : (af * 2.0f));
+        alertBlinkT += dt;
+        while (alertBlinkT >= period) {
+            alertBlinkT -= period;
+            alertVisible = !alertVisible;
+        }
+    }
     float compHpScale(int compIdx) const {
         if (compIdx < 0 || compIdx >= static_cast<int>(comps.size())) return 1.f;
         return comps[compIdx].hpScale();

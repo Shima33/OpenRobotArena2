@@ -1,9 +1,15 @@
 #include "game/chassis_builder.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <sstream>
+
+#include "formats/cfz.hpp"
 
 namespace ra2::chassis {
 namespace {
@@ -892,6 +898,135 @@ std::vector<uint8_t> loadBmpToChassisSkinTga(const std::string& bmpPath) {
         }
     }
     return encodeTga32TopDown(kOutW, kOutH, rgba.data());
+}
+
+std::vector<ArmorDefinition> defaultArmorDefinitions() {
+    return {
+        {"Plastic", "Plastic armor is very lightweight, but offers little protection from attack.",
+         "botlab/armor_plastic.tga", 0, 8.f, 0.f, 0.f, 80.f},
+        {"Aluminum", "Aluminum armor is a standard-weight metal that provides some protection.",
+         "botlab/armor_aluminum.tga", 1, 12.f, 0.f, 0.f, 100.f},
+        {"Titanium", "Titanium armor is heavier than aluminum, but offers greater strength.",
+         "botlab/armor_titanium.tga", 3, 16.f, 0.f, 0.f, 150.f},
+        {"Steel", "Steel armor is quite heavy, but is a very strong defense.",
+         "botlab/armor_steel.tga", 2, 20.f, 0.f, 0.f, 175.f},
+    };
+}
+
+std::vector<ArmorDefinition> parseArmorDefinitions(std::string_view text) {
+    if (text.size() >= 3 &&
+        static_cast<uint8_t>(text[0]) == 0xEF &&
+        static_cast<uint8_t>(text[1]) == 0xBB &&
+        static_cast<uint8_t>(text[2]) == 0xBF) {
+        text.remove_prefix(3);
+    }
+
+    auto trimLine = [](std::string_view s) -> std::string {
+        size_t a = 0;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
+        size_t b = s.size();
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+        return std::string(s.substr(a, b - a));
+    };
+
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t nl = text.find('\n', pos);
+        const std::string_view raw = (nl == std::string_view::npos)
+                                         ? text.substr(pos)
+                                         : text.substr(pos, nl - pos);
+        std::string trimmed = trimLine(raw);
+        if (!trimmed.empty()) lines.push_back(std::move(trimmed));
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+
+    std::vector<ArmorDefinition> out;
+    for (size_t i = 0; i + 3 < lines.size(); i += 4) {
+        ArmorDefinition def;
+        def.name = lines[i];
+        def.description = lines[i + 1];
+        def.iconRel = lines[i + 2];
+        std::replace(def.iconRel.begin(), def.iconRel.end(), '\\', '/');
+
+        std::istringstream iss(lines[i + 3]);
+        std::vector<float> vals;
+        float v = 0.f;
+        while (iss >> v) vals.push_back(v);
+        if (vals.size() < 4) continue;
+
+        if (vals.size() >= 5) {
+            def.id = static_cast<int>(std::lround(vals[0]));
+            def.weight = vals[1];
+            def.extra0 = vals[2];
+            def.extra1 = vals[3];
+            def.strength = vals[4];
+        } else {
+            def.id = static_cast<int>(std::lround(vals[0]));
+            def.weight = vals[1];
+            def.extra0 = vals[2];
+            def.extra1 = 0.f;
+            def.strength = vals[3];
+        }
+
+        if (def.name.empty() || def.weight <= 0.f || def.strength <= 0.f) continue;
+        out.push_back(std::move(def));
+    }
+    return out;
+}
+
+std::vector<ArmorDefinition> loadArmorDefinitions(const std::string& assetsRoot) {
+    namespace fs = std::filesystem;
+    if (!assetsRoot.empty()) {
+        std::error_code ec;
+        const fs::path root(assetsRoot);
+        const fs::path loosePath = root / "Armor_Definitions.txt";
+        if (fs::is_regular_file(loosePath, ec) && !ec) {
+            std::ifstream f(loosePath, std::ios::binary);
+            if (f) {
+                std::string content((std::istreambuf_iterator<char>(f)),
+                                    std::istreambuf_iterator<char>());
+                auto parsed = parseArmorDefinitions(content);
+                if (!parsed.empty()) return parsed;
+            }
+        }
+
+        const fs::path cfzPath = root / "RA2.cfz";
+        ec.clear();
+        if (fs::is_regular_file(cfzPath, ec) && !ec) {
+            const auto sz = fs::file_size(cfzPath, ec);
+            if (!ec && sz >= 16) {
+                char magic[4] = {};
+                std::ifstream f(cfzPath, std::ios::binary);
+                if (f.read(magic, 4) && std::memcmp(magic, "CFL3", 4) == 0) {
+                    f.close();
+                    try {
+                        const std::vector<CfzEntry> entries = loadCfzFile(cfzPath.string());
+                        auto toLowerStr = [](std::string s) {
+                            std::transform(s.begin(), s.end(), s.begin(),
+                                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                            return s;
+                        };
+                        for (const CfzEntry& e : entries) {
+                            std::string norm = e.name;
+                            std::replace(norm.begin(), norm.end(), '\\', '/');
+                            const size_t slash = norm.rfind('/');
+                            const std::string base = (slash == std::string::npos) ? norm : norm.substr(slash + 1);
+                            if (toLowerStr(base) == "armor_definitions.txt") {
+                                std::string_view sv(reinterpret_cast<const char*>(e.data.data()), e.data.size());
+                                auto parsed = parseArmorDefinitions(sv);
+                                if (!parsed.empty()) return parsed;
+                            }
+                        }
+                    } catch (...) {
+                        // Fall through to built-in Stock v1.4 defaults.
+                    }
+                }
+            }
+        }
+    }
+    return defaultArmorDefinitions();
 }
 
 }  // namespace ra2::chassis

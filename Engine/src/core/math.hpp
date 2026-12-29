@@ -74,4 +74,54 @@ inline Mat4 inverseAffine(const Mat4& a) {
     return r;
 }
 
+// Orthonormalizes the upper 3x3 into a unit right-handed proper rotation (det = +1)
+// while preserving translation, matching D3DXQuaternionRotationMatrix + D3DXMatrixRotationQuaternion.
+inline Mat4 orthonormalizeRigid(const Mat4& m) {
+    auto dot = [](const float a[3], const float b[3]) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    };
+    auto cross = [](const float a[3], const float b[3], float out[3]) {
+        out[0] = a[1] * b[2] - a[2] * b[1];
+        out[1] = a[2] * b[0] - a[0] * b[2];
+        out[2] = a[0] * b[1] - a[1] * b[0];
+    };
+    auto norm = [&](float v[3]) {
+        const float len = std::sqrt(dot(v, v));
+        if (len < 1e-6f) return false;
+        const float inv = 1.0f / len;
+        v[0] *= inv;
+        v[1] *= inv;
+        v[2] *= inv;
+        return true;
+    };
+
+    float r0[3] = {m.m[0][0], m.m[0][1], m.m[0][2]};
+    if (!norm(r0)) { r0[0] = 1.0f; r0[1] = 0.0f; r0[2] = 0.0f; }
+
+    float r1[3] = {m.m[1][0], m.m[1][1], m.m[1][2]};
+    const float d01 = dot(r1, r0);
+    r1[0] -= d01 * r0[0];
+    r1[1] -= d01 * r0[1];
+    r1[2] -= d01 * r0[2];
+    if (!norm(r1)) {
+        const float fb[3] = {0.0f, (std::fabs(r0[1]) < 0.9f) ? 1.0f : 0.0f,
+                             (std::fabs(r0[1]) < 0.9f) ? 0.0f : 1.0f};
+        const float df = dot(fb, r0);
+        r1[0] = fb[0] - df * r0[0];
+        r1[1] = fb[1] - df * r0[1];
+        r1[2] = fb[2] - df * r0[2];
+        norm(r1);
+    }
+
+    float r2[3];
+    cross(r0, r1, r2);
+
+    Mat4 r;
+    r.m[0][0] = r0[0]; r.m[0][1] = r0[1]; r.m[0][2] = r0[2]; r.m[0][3] = 0.0f;
+    r.m[1][0] = r1[0]; r.m[1][1] = r1[1]; r.m[1][2] = r1[2]; r.m[1][3] = 0.0f;
+    r.m[2][0] = r2[0]; r.m[2][1] = r2[1]; r.m[2][2] = r2[2]; r.m[2][3] = 0.0f;
+    r.m[3][0] = m.m[3][0]; r.m[3][1] = m.m[3][1]; r.m[3][2] = m.m[3][2]; r.m[3][3] = 1.0f;
+    return r;
+}
+
 }  // namespace ra2

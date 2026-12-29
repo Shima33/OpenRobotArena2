@@ -27,6 +27,9 @@ struct PlayerTeam {
 
 class TeamHqStore {
 public:
+    static std::filesystem::path installStoreDir(const std::filesystem::path& exeDir,
+                                                 const std::filesystem::path& assetsRoot);
+
     bool init(const std::filesystem::path& bespokeRoot, const std::filesystem::path& assetsRoot);
 
     const std::filesystem::path& root() const { return root_; }

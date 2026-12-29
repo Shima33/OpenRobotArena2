@@ -347,6 +347,18 @@ FloatType = float
 StringType = str
 )PY";
 
+constexpr const char* kPyOsMod = R"PY(
+class _StatResult:
+    def __init__(self):
+        self.st_ctime = 0.0
+        self.st_mtime = 0.0
+        self.st_atime = 0.0
+        self.st_size = 0
+
+def stat(path):
+    return _StatResult()
+)PY";
+
 constexpr const char* kPyGooeyMod = R"PY(
 class _DummyWidget:
     def __init__(self, *args, **kwargs):
@@ -478,13 +490,21 @@ class Arena:
         _arena_set_lightning_pts(int(id), p1, p2)
 
     def AddXtra(self, *args):
-        pass
+        name = str(args[0]) if len(args) > 0 else ""
+        modelfile = str(args[1]) if len(args) > 1 else ""
+        mat = str(args[2]) if len(args) > 2 else "metal"
+        _arena_add_xtra(name, modelfile, mat, "")
 
     def AddXtraSound(self, *args):
-        pass
+        name = str(args[0]) if len(args) > 0 else ""
+        modelfile = str(args[1]) if len(args) > 1 else ""
+        mat = str(args[2]) if len(args) > 2 else "metal"
+        wav = str(args[3]) if len(args) > 3 else ""
+        _arena_add_xtra(name, modelfile, mat, wav)
 
     def RemoveXtra(self, *args):
-        pass
+        name = str(args[0]) if len(args) > 0 else ""
+        _arena_remove_xtra(name)
 
     def AddStaticCamera(self, *args):
         pass
@@ -1232,6 +1252,28 @@ struct ArenaScriptRuntime::Impl {
         py_newnone(py_retval());
         return true;
     }
+    static bool arenaAddXtra(int argc, py_Ref argv) {
+        PY_CHECK_ARGC(4);
+        PY_CHECK_ARG_TYPE(0, tp_str);
+        PY_CHECK_ARG_TYPE(1, tp_str);
+        PY_CHECK_ARG_TYPE(2, tp_str);
+        PY_CHECK_ARG_TYPE(3, tp_str);
+        if (Impl* self = ctx(); self && self->host) {
+            self->host->addArenaXtra(py_tostr(py_arg(0)), py_tostr(py_arg(1)),
+                                     py_tostr(py_arg(2)), py_tostr(py_arg(3)));
+        }
+        py_newnone(py_retval());
+        return true;
+    }
+    static bool arenaRemoveXtra(int argc, py_Ref argv) {
+        PY_CHECK_ARGC(1);
+        PY_CHECK_ARG_TYPE(0, tp_str);
+        if (Impl* self = ctx(); self && self->host) {
+            self->host->removeArenaXtra(py_tostr(py_arg(0)));
+        }
+        py_newnone(py_retval());
+        return true;
+    }
 
     bool recordExc(const char* stage) {
         if (py_checkexc()) {
@@ -1265,6 +1307,8 @@ struct ArenaScriptRuntime::Impl {
         if (!py_exec(kPyStringMod, "string.py", EXEC_MODE, modString)) return recordExc("string");
         py_GlobalRef modTypes = py_newmodule("types");
         if (!py_exec(kPyTypesMod, "types.py", EXEC_MODE, modTypes)) return recordExc("types");
+        py_GlobalRef modOs = py_newmodule("os");
+        if (!py_exec(kPyOsMod, "os.py", EXEC_MODE, modOs)) return recordExc("os");
         py_GlobalRef modGooey = py_newmodule("Gooey");
         if (!py_exec(kPyGooeyMod, "Gooey.py", EXEC_MODE, modGooey)) return recordExc("Gooey");
         py_GlobalRef modAI = py_newmodule("AI");
@@ -1355,6 +1399,8 @@ struct ArenaScriptRuntime::Impl {
         py_bindfunc(modPlus, "_arena_create_lightning", &Impl::arenaCreateLightning);
         py_bindfunc(modPlus, "_arena_set_lightning_visible", &Impl::arenaSetLightningVisible);
         py_bindfunc(modPlus, "_arena_set_lightning_pts", &Impl::arenaSetLightningPts);
+        py_bindfunc(modPlus, "_arena_add_xtra", &Impl::arenaAddXtra);
+        py_bindfunc(modPlus, "_arena_remove_xtra", &Impl::arenaRemoveXtra);
 
         if (!py_exec(kPyPlusArenaClasses, "plus_arena.py", EXEC_MODE, modPlus)) return recordExc("plus.Arena");
         return true;
@@ -1375,6 +1421,109 @@ struct ArenaScriptRuntime::Impl {
         return true;
     }
 };
+
+std::string escapeInvalidPy2StringEscapes(const std::string& src) {
+    std::string out;
+    out.reserve(src.size() + 16);
+    bool inSq = false, inDq = false, inTsq = false, inTdq = false, isRaw = false, inComment = false;
+    auto isValidPocketPyEscape = [](char ch) {
+        switch (ch) {
+            case '"': case '\'': case '\\': case 'n': case 'r': case 't':
+            case 'a': case 'b': case 'f': case 'v': case '0': case 'x': case '\n':
+                return true;
+            default:
+                return false;
+        }
+    };
+    for (size_t i = 0; i < src.size(); ++i) {
+        const char c = src[i];
+        if (inComment) {
+            out.push_back(c);
+            if (c == '\n') inComment = false;
+            continue;
+        }
+        if (inTsq || inTdq) {
+            const char q = inTsq ? '\'' : '"';
+            if (!isRaw && c == '\\' && i + 1 < src.size()) {
+                const char next = src[i + 1];
+                out.push_back('\\');
+                if (!isValidPocketPyEscape(next)) out.push_back('\\');
+                out.push_back(next);
+                ++i;
+                continue;
+            }
+            if (c == q && i + 2 < src.size() && src[i + 1] == q && src[i + 2] == q) {
+                out.append(3, q);
+                i += 2;
+                inTsq = inTdq = false;
+                isRaw = false;
+                continue;
+            }
+            out.push_back(c);
+            continue;
+        }
+        if (inSq || inDq) {
+            const char q = inSq ? '\'' : '"';
+            if (!isRaw && c == '\\' && i + 1 < src.size()) {
+                const char next = src[i + 1];
+                out.push_back('\\');
+                if (!isValidPocketPyEscape(next)) out.push_back('\\');
+                out.push_back(next);
+                ++i;
+                continue;
+            }
+            if (isRaw && c == '\\' && i + 1 < src.size()) {
+                out.push_back('\\');
+                out.push_back(src[i + 1]);
+                ++i;
+                continue;
+            }
+            if (c == q || c == '\n') {
+                inSq = inDq = false;
+                isRaw = false;
+            }
+            out.push_back(c);
+            continue;
+        }
+        if (c == '#') {
+            inComment = true;
+            out.push_back(c);
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            // Detect raw string prefix r/R (optionally with b/u/f prefix before or after).
+            bool rawPrefix = false;
+            if (i > 0) {
+                const auto isIdent = [](char ch) {
+                    return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+                };
+                size_t p = i;
+                while (p > 0 && (src[p - 1] == 'r' || src[p - 1] == 'R' ||
+                                 src[p - 1] == 'b' || src[p - 1] == 'B' ||
+                                 src[p - 1] == 'u' || src[p - 1] == 'U' ||
+                                 src[p - 1] == 'f' || src[p - 1] == 'F')) {
+                    if (src[p - 1] == 'r' || src[p - 1] == 'R') rawPrefix = true;
+                    --p;
+                }
+                if (p > 0 && isIdent(src[p - 1])) rawPrefix = false;
+            }
+            isRaw = rawPrefix;
+            if (i + 2 < src.size() && src[i + 1] == c && src[i + 2] == c) {
+                out.append(3, c);
+                i += 2;
+                if (c == '\'') inTsq = true;
+                else inTdq = true;
+            } else {
+                out.push_back(c);
+                if (c == '\'') inSq = true;
+                else inDq = true;
+            }
+            continue;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
 
 std::string preprocessPy2To3(const std::string& source) {
     std::string normalized;
@@ -1423,7 +1572,7 @@ std::string preprocessPy2To3(const std::string& source) {
         out.push_back('\n');
         pos = nl + 1;
     }
-    return out;
+    return escapeInvalidPy2StringEscapes(out);
 }
 
 std::string findArenaScriptModule(const std::string& arenaGmfPath,
@@ -1610,6 +1759,144 @@ bool ArenaScriptRuntime::loadModule(ArenaScriptHost* host, const std::string& mo
         "    pass\n";
     if (!py_exec(kElectricPatch, "<ra2_elec_patch>", EXEC_MODE, nullptr)) {
         py_clearexc(nullptr);
+    }
+
+    // Extend BBEANS_2's hardcoded 4-bot (0..3) flipper/weight checks to all Rumble slots >= 4.
+    static constexpr const char* kBbeans2RumblePatch =
+        "import plus as _ra2_bb2_plus\n"
+        "if hasattr(_ra2_arena_inst, 'floormaster') and hasattr(_ra2_arena_inst, 'botinne') and hasattr(_ra2_arena_inst, 'flipperpower'):\n"
+        "    _ra2_bb2_cls = type(_ra2_arena_inst)\n"
+        "    _ra2_orig_bb2_tick = _ra2_bb2_cls.Tick\n"
+        "    _ra2_orig_bb2_haz = _ra2_bb2_cls.HazardsOn\n"
+        "    def _ra2_bb2_haz(self, on):\n"
+        "        _res = _ra2_orig_bb2_haz(self, on)\n"
+        "        if on and hasattr(self, 'spinner'):\n"
+        "            for _p in _ra2_bb2_plus.getPlayers():\n"
+        "                if _p >= 4 and _ra2_bb2_plus.getWeight(_p) > 250:\n"
+        "                    self.spinner.SetPowerSettings(200, 68)\n"
+        "                    break\n"
+        "        return _res\n"
+        "    def _ra2_bb2_tick(self):\n"
+        "        if self.bHazardsOn and self.floormaster >= 329:\n"
+        "            for _p in _ra2_bb2_plus.getPlayers():\n"
+        "                if _p >= 4:\n"
+        "                    _loc = _ra2_bb2_plus.getLocation(_p)\n"
+        "                    if _loc[1] < -0.25:\n"
+        "                        if _loc[0] > 8 and _loc[0] < 12 and _loc[2] > 8 and _loc[2] < 12:\n"
+        "                            self.botinne = 1\n"
+        "                        elif _loc[0] > 8 and _loc[0] < 12 and _loc[2] < -8 and _loc[2] > -12:\n"
+        "                            self.botinse = 1\n"
+        "                        elif _loc[0] < -8 and _loc[0] > -12 and _loc[2] < -8 and _loc[2] > -12:\n"
+        "                            self.botinsw = 1\n"
+        "                        elif _loc[0] < -8 and _loc[0] > -12 and _loc[2] > 8 and _loc[2] < 12:\n"
+        "                            self.botinnw = 1\n"
+        "        _res = _ra2_orig_bb2_tick(self)\n"
+        "        if self.bHazardsOn and self.floormaster == 329 and self.flipperpower < 2000:\n"
+        "            for _p in _ra2_bb2_plus.getPlayers():\n"
+        "                if _p >= 4 and _ra2_bb2_plus.getWeight(_p) > 650:\n"
+        "                    self.flipperpower = 2000\n"
+        "                    break\n"
+        "        return _res\n"
+        "    _ra2_bb2_cls.HazardsOn = _ra2_bb2_haz\n"
+        "    _ra2_bb2_cls.Tick = _ra2_bb2_tick\n";
+    if (!py_exec(kBbeans2RumblePatch, "<ra2_bb2_patch>", EXEC_MODE, nullptr)) {
+        if (py_checkexc()) {
+            char* txt = py_formatexc();
+            std::fprintf(stderr, "[SCRIPT] bbeans2 patch failed: %s\n", txt ? txt : "unknown");
+            if (txt) py_free(txt);
+            py_clearexc(nullptr);
+        }
+    }
+
+    // Extend hardcoded 4-bot (0..3) logic in DSLDrumArena, oceanarena, and stuntarena to all Rumble slots >= 4.
+    static constexpr const char* kDslRumblePatches =
+        "import plus as _ra2_rum_plus\n"
+        "if hasattr(_ra2_arena_inst, 'robone') and hasattr(_ra2_arena_inst, 'robfor') and not hasattr(_ra2_arena_inst, 'robfiv'):\n"
+        "    _ra2_drum_cls = type(_ra2_arena_inst)\n"
+        "    _ra2_orig_drum_zone = _ra2_drum_cls.ZoneEvent\n"
+        "    _ra2_orig_drum_tick = _ra2_drum_cls.Tick\n"
+        "    _ra2_arena_inst._ra2_extra_fly = {}\n"
+        "    def _ra2_drum_zone(self, direction, id, robot, chassis):\n"
+        "        _res = _ra2_orig_drum_zone(self, direction, id, robot, chassis)\n"
+        "        if robot >= 5:\n"
+        "            if direction == 1:\n"
+        "                self._ra2_extra_fly[robot - 1] = 1\n"
+        "            elif direction == -1:\n"
+        "                self._ra2_extra_fly[robot - 1] = 0\n"
+        "        return _res\n"
+        "    def _ra2_drum_tick(self):\n"
+        "        _res = _ra2_orig_drum_tick(self)\n"
+        "        for _r, _in in self._ra2_extra_fly.items():\n"
+        "            if _in == 1:\n"
+        "                _ra2_rum_plus.force(_r, 0, 240 * _ra2_rum_plus.getWeight(_r), 0)\n"
+        "        return _res\n"
+        "    _ra2_drum_cls.ZoneEvent = _ra2_drum_zone\n"
+        "    _ra2_drum_cls.Tick = _ra2_drum_tick\n"
+        "elif hasattr(_ra2_arena_inst, 'modelfile') and 'oceanarena' in str(_ra2_arena_inst.modelfile).lower():\n"
+        "    _ra2_ocn_cls = type(_ra2_arena_inst)\n"
+        "    _ra2_orig_ocn_tick = _ra2_ocn_cls.Tick\n"
+        "    def _ra2_ocn_tick(self):\n"
+        "        _res = _ra2_orig_ocn_tick(self)\n"
+        "        for _p in _ra2_rum_plus.getPlayers():\n"
+        "            if _p >= 4 and _ra2_rum_plus.getLocation(_p)[1] < -4:\n"
+        "                _ra2_rum_plus.force(_p, 0, 170 * _ra2_rum_plus.getWeight(_p), 0)\n"
+        "        return _res\n"
+        "    _ra2_ocn_cls.Tick = _ra2_ocn_tick\n"
+        "elif hasattr(_ra2_arena_inst, 'robone') and hasattr(_ra2_arena_inst, 'robfiv') and hasattr(_ra2_arena_inst, 'robeig'):\n"
+        "    _ra2_stunt_cls = type(_ra2_arena_inst)\n"
+        "    _ra2_orig_stunt_zone = _ra2_stunt_cls.ZoneEvent\n"
+        "    _ra2_orig_stunt_tick = _ra2_stunt_cls.Tick\n"
+        "    _ra2_arena_inst._ra2_extra_z1 = {}\n"
+        "    _ra2_arena_inst._ra2_extra_z2 = {}\n"
+        "    def _ra2_stunt_zone(self, direction, id, robot, chassis):\n"
+        "        _res = _ra2_orig_stunt_zone(self, direction, id, robot, chassis)\n"
+        "        if robot >= 5:\n"
+        "            if id == 1:\n"
+        "                if direction == 1:\n"
+        "                    self._ra2_extra_z1[robot - 1] = 1\n"
+        "                elif direction == -1:\n"
+        "                    self._ra2_extra_z1[robot - 1] = 0\n"
+        "            elif id == 2:\n"
+        "                if direction == 1:\n"
+        "                    self._ra2_extra_z2[robot - 1] = 1\n"
+        "                elif direction == -1:\n"
+        "                    self._ra2_extra_z2[robot - 1] = 0\n"
+        "        return _res\n"
+        "    def _ra2_stunt_tick(self):\n"
+        "        _res = _ra2_orig_stunt_tick(self)\n"
+        "        for _r, _in in self._ra2_extra_z1.items():\n"
+        "            if _in == 1:\n"
+        "                _ra2_rum_plus.force(_r, 0, 183 * _ra2_rum_plus.getWeight(_r), 0)\n"
+        "        for _r, _in in self._ra2_extra_z2.items():\n"
+        "            if _in == 1:\n"
+        "                _ra2_rum_plus.force(_r, 0, 3000 * _ra2_rum_plus.getWeight(_r), 0)\n"
+        "        return _res\n"
+        "    _ra2_stunt_cls.ZoneEvent = _ra2_stunt_zone\n"
+        "    _ra2_stunt_cls.Tick = _ra2_stunt_tick\n"
+        "elif hasattr(_ra2_arena_inst, 'nextrock') and hasattr(_ra2_arena_inst, 'boltimer'):\n"
+        "    _ra2_cave_cls = type(_ra2_arena_inst)\n"
+        "    def _ra2_cave_zone(self, direction, id, robot, chassis):\n"
+        "        if robot >= 1 and direction == 1:\n"
+        "            if self.bHazardsOn:\n"
+        "                if id == 1 and self.nextrock < 31 and 19 < self.boltimer:\n"
+        "                    self.SetActive('boulder' + str(self.nextrock), True)\n"
+        "                    if self.nextrock > 15:\n"
+        "                        self.SetActive('boulder' + str(self.nextrock - 5), False)\n"
+        "                    self.nextrock += 1\n"
+        "                    _ra2_rum_plus.playSound(self.rocksound)\n"
+        "                    self.boltimer = 0\n"
+        "            elif id == 2:\n"
+        "                _ra2_rum_plus.damage(robot - 1, 0, 25000, _ra2_rum_plus.getLocation(robot - 1))\n"
+        "                _ra2_rum_plus.playSound(self.spikesound)\n"
+        "        return True\n"
+        "    _ra2_cave_cls.ZoneEvent = _ra2_cave_zone\n";
+    if (!py_exec(kDslRumblePatches, "<ra2_dsl_rumble_patches>", EXEC_MODE, nullptr)) {
+        if (py_checkexc()) {
+            char* txt = py_formatexc();
+            std::fprintf(stderr, "[SCRIPT] dsl rumble patch failed: %s\n", txt ? txt : "unknown");
+            if (txt) py_free(txt);
+            py_clearexc(nullptr);
+        }
     }
 
     py_newbool(py_r0(), hazardsEnabled);

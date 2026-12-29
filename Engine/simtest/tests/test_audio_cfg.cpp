@@ -179,6 +179,7 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
         "[End Input Config]\r\n";
 
     const ra2::RA2Config defCfg{};
+    RA2_CHECK(defCfg.vsync);
     RA2_CHECK_EQ(defCfg.soundVolumeDb, -2000);
     RA2_CHECK_EQ(defCfg.musicVolumeDb, -2000);
     RA2_CHECK_EQ(defCfg.crowdVolumeDb, -2000);
@@ -201,6 +202,7 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
 
     ra2::RA2Config mod = p1;
     mod.borderless = true;
+    mod.vsync = false;
     mod.graphicEffects = false;
     mod.statusMessages = false;
     mod.arenaIntros = true;
@@ -225,7 +227,8 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
     const std::string updated((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
     const ra2::RA2Config p2 = ra2::parseRA2Config(updated);
 
-    RA2_CHECK(p2.borderless && !p2.graphicEffects && !p2.statusMessages && p2.arenaIntros);
+    RA2_CHECK(p2.borderless && !p2.vsync && !p2.graphicEffects && !p2.statusMessages && p2.arenaIntros);
+    RA2_CHECK(updated.find("VSync=0") != std::string::npos);
     RA2_CHECK_EQ(p2.soundVolumeDb, -600);
     RA2_CHECK_EQ(p2.musicVolumeDb, -1200);
     RA2_CHECK_EQ(p2.crowdVolumeDb, -850);
@@ -237,6 +240,7 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
     RA2_CHECK(updated.find("device0 = guid 1234; deadzone 500") != std::string::npos);
     RA2_CHECK_EQ(ra2::RA2Config::normalizeCameraName("driver"), std::string("driver"));
     RA2_CHECK_EQ(ra2::RA2Config::normalizeCameraName("Cinematic"), std::string("cinematic"));
+    RA2_CHECK_EQ(ra2::RA2Config::normalizeCameraName("Helicopter"), std::string("helicopter"));
     RA2_CHECK_EQ(ra2::RA2Config::normalizeCameraName("unknown"), std::string("orbit"));
 }
 
@@ -367,6 +371,7 @@ RA2_TEST(audio, announcer_queue, Unit) {
     RA2_CHECK(!beginLines().empty());
     RA2_CHECK(!endLines().empty());
     RA2_CHECK(!introMusicTracks().empty());
+    RA2_CHECK_EQ(std::string(matchEndMusicTrack()), std::string("sounds\\intro_music\\hopp_club.wav"));
     RA2_CHECK(!arenaWelcomeLines("electric").empty());
     RA2_CHECK(!arenaFlavorIntroLines("skull").empty());
 
@@ -386,6 +391,7 @@ RA2_TEST(audio, announcer_queue, Unit) {
         checkList(beginLines());
         checkList(endLines());
         checkList(introMusicTracks());
+        checkList({std::string(matchEndMusicTrack())});
         for (const char* ar : {"bridge", "clawtop", "combat", "compressor", "electric",
                                "flextop", "half", "hilltop", "lumazone", "octagon",
                                "parkinglot", "skull", "custom_fallback"}) {

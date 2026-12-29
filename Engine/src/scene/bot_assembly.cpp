@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -103,6 +104,20 @@ void applyCategoryDefaults(int cat, ComponentStats& st) {
         case 6: st.hitpoints = 1000.f; st.fracture = 60.f; break; // extras
         default: st.category = 3; st.hitpoints = 400.f; st.fracture = 20.f; break;
     }
+}
+
+std::string canonicalizeBaseClass(std::string_view raw) {
+    const std::string t = trim(raw);
+    static constexpr const char* kCanonicalBases[] = {
+        "Chassis", "Component", "Weapon", "Wheel", "SpinMotor", "BurstMotor",
+        "ServoMotor", "Steering", "Battery", "AirTank", "BurstPiston", "ServoPiston",
+        "SmartZone", "ControlBoard", "AxleMount", "Cannon", "Flamethrower",
+        "Hovercraft", "Magnet",
+    };
+    for (const char* canon : kCanonicalBases) {
+        if (ieq(t, canon)) return canon;
+    }
+    return t;
 }
 
 void initCombatDefaultsFromBase(ComponentStats& st) {
@@ -232,7 +247,7 @@ void ComponentCatalog::loadStatsTsv(const std::string& path) {
         }
         if (c.size() < 6) continue;
         ComponentStats st;
-        st.base = trim(c[1]);
+        st.base = canonicalizeBaseClass(c[1]);
         initCombatDefaultsFromBase(st);
         st.speed = static_cast<float>(std::atof(c[2].c_str()));
         st.gain = static_cast<float>(std::atof(c[3].c_str()));
@@ -280,7 +295,11 @@ void ComponentCatalog::loadStatsTsv(const std::string& path) {
             else if (dm == "1" || dm == "true") st.damageable = true;
             if (!trim(c[31]).empty()) parseNormalSpec(c[31], st.normalBothSides, st.edgeNormals);
         }
-        stats_[normalizeComponentKey(c[0])] = std::move(st);
+        const std::string key = normalizeComponentKey(c[0]);
+        if (st.masterBody.empty()) {
+            if (auto mit = masters_.find(key); mit != masters_.end()) st.masterBody = mit->second;
+        }
+        stats_[key] = std::move(st);
     }
 }
 
@@ -303,6 +322,13 @@ bool ComponentCatalog::loadCfz(const std::string& cfzPath) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(cfzPath, ec) || ec) return false;
+    const auto sz = fs::file_size(cfzPath, ec);
+    if (ec || sz < 16) return false;
+    {
+        char magic[4] = {};
+        std::ifstream mf(cfzPath, std::ios::binary);
+        if (!mf.read(magic, 4) || std::memcmp(magic, "CFL3", 4) != 0) return false;
+    }
     try {
         const std::vector<CfzEntry> entries = loadCfzFile(cfzPath);
         size_t count = 0;
@@ -320,6 +346,36 @@ bool ComponentCatalog::loadCfz(const std::string& cfzPath) {
         std::fprintf(stderr, "warning: loadCfz(%s): %s\n", cfzPath.c_str(), e.what());
         return false;
     }
+}
+
+size_t ComponentCatalog::loadAllCfz(const std::string& assetsRoot) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root(assetsRoot);
+    if (!fs::is_directory(root, ec) || ec) return 0;
+
+    size_t loaded = 0;
+    const fs::path baseCfz = root / "Components.cfz";
+    if (loadCfz(baseCfz.string())) ++loaded;
+
+    std::vector<fs::path> extras;
+    for (const auto& entry : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) { ec.clear(); continue; }
+        std::error_code fe;
+        if (!entry.is_regular_file(fe) || fe) continue;
+        const fs::path p = entry.path();
+        if (lower(p.extension().string()) != ".cfz") continue;
+        const std::string fname = lower(p.filename().string());
+        if (fname == "components.cfz" || fname == "ra2.cfz") continue;
+        extras.push_back(p);
+    }
+    std::sort(extras.begin(), extras.end(), [](const fs::path& a, const fs::path& b) {
+        return lower(a.filename().string()) < lower(b.filename().string());
+    });
+    for (const fs::path& p : extras) {
+        if (loadCfz(p.string())) ++loaded;
+    }
+    return loaded;
 }
 
 void ComponentCatalog::loadStatsDir(const std::string& componentsDir) {
@@ -425,7 +481,10 @@ void ComponentCatalog::rebuildFromRawTxts() {
         }
 
         ComponentStats st;
-        st.base = (bit != merged.end() && !bit->second.empty()) ? bit->second : (isChassisDef ? std::string("Chassis") : std::string());
+        st.base = (bit != merged.end() && !bit->second.empty())
+                      ? canonicalizeBaseClass(bit->second)
+                      : (isChassisDef ? std::string("Chassis") : std::string());
+        if (auto mit = masters_.find(key); mit != masters_.end()) st.masterBody = mit->second;
         initCombatDefaultsFromBase(st);
 
         // `type =` sets Ghidra-verified category and default hitpoints / fracture thresholds (FUN_004622f0).
@@ -525,6 +584,10 @@ void ComponentCatalog::rebuildFromRawTxts() {
         }
         if (auto so = merged.find("sort"); so != merged.end()) {
             st.sortOrder = static_cast<float>(std::atof(so->second.c_str()));
+        }
+        if (auto fq = merged.find("frequency"); fq != merged.end()) {
+            const float f = static_cast<float>(std::atof(fq->second.c_str()));
+            if (std::isfinite(f) && f > 0.f) st.hitFrequency = std::max(1.0f, f);
         }
         if (auto pt = merged.find("passthru"); pt != merged.end()) {
             for (auto& tok : splitCommaTrim(pt->second)) {
@@ -657,13 +720,501 @@ std::vector<ComponentCatalog::CatalogItem> ComponentCatalog::catalogItemsForCate
     return out;
 }
 
+namespace {
+
+int resolveMasterBodyIndex(const GmfModel& model, const std::string& masterName) {
+    if (!masterName.empty()) {
+        for (size_t i = 0; i < model.allBodies.size(); ++i) {
+            if (!model.allBodies[i].isSubBody && PlacedPart::ieq(model.allBodies[i].name, masterName)) {
+                return static_cast<int>(i);
+            }
+        }
+        for (size_t i = 0; i < model.allBodies.size(); ++i) {
+            if (PlacedPart::ieq(model.allBodies[i].name, masterName)) {
+                return static_cast<int>(i);
+            }
+        }
+    }
+    int rootCount = 0;
+    int lastRoot = -1;
+    for (size_t i = 0; i < model.allBodies.size(); ++i) {
+        if (!model.allBodies[i].isSubBody) {
+            ++rootCount;
+            lastRoot = static_cast<int>(i);
+        }
+    }
+    return rootCount == 1 ? lastRoot : -1;
+}
+
+bool hasDisplayGeometry(const GmfModel& model, const std::string& dispName, bool useDisp) {
+    if (dispName.empty()) return false;
+    for (const GmfObject& o : model.objects) {
+        if ((o.type == 2 || o.type == 24) && PlacedPart::ieq(o.name, dispName)) {
+            if (!o.mesh.faces.empty()) return true;
+            break;
+        }
+    }
+    if (useDisp) {
+        for (const GmfObject& c : model.objects) {
+            if ((c.type == 2 || c.type == 24) && !c.mesh.faces.empty() && PlacedPart::ieq(c.parent, dispName)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+Mat4 masterFirstChildLocalTm(const GmfModel& model, int masterIdx) {
+    if (masterIdx < 0 || static_cast<size_t>(masterIdx) >= model.allBodies.size()) return Mat4{};
+    const GmfBodyTm& master = model.allBodies[static_cast<size_t>(masterIdx)];
+    const std::string& masterDisp = master.useDisp ? master.dispproxy : master.name;
+    if (hasDisplayGeometry(model, masterDisp, master.useDisp)) return Mat4{};
+
+    for (size_t k = static_cast<size_t>(masterIdx) + 1;
+         k < model.allBodies.size() && model.allBodies[k].isSubBody; ++k) {
+        const GmfBodyTm& sb = model.allBodies[k];
+        const std::string& subDisp = sb.useDisp ? sb.dispproxy : sb.name;
+        if (!hasDisplayGeometry(model, subDisp, sb.useDisp)) continue;
+        const GmfObject* src = nullptr;
+        for (const GmfObject& o : model.objects) {
+            if ((o.type == 2 || o.type == 24) && PlacedPart::ieq(o.name, sb.name)) {
+                src = &o;
+                break;
+            }
+        }
+        if (!src) {
+            const std::string& colName =
+                ((sb.shapeType == 3 || sb.shapeType == 6) && !sb.geoproxy.empty()) ? sb.geoproxy : sb.name;
+            for (const GmfObject& o : model.objects) {
+                if ((o.type == 2 || o.type == 24) && PlacedPart::ieq(o.name, colName)) {
+                    src = &o;
+                    break;
+                }
+            }
+        }
+        return src ? orthonormalizeRigid(src->localTm) : Mat4{};
+    }
+    return Mat4{};
+}
+
+}  // namespace
+
+Mat4 masterBodyTmFor(const GmfModel& model, const std::string& masterName, std::string* outBodyName) {
+    const int idx = resolveMasterBodyIndex(model, masterName);
+    if (idx < 0) {
+        if (outBodyName) outBodyName->clear();
+        return Mat4{};
+    }
+    const GmfBodyTm& b = model.allBodies[static_cast<size_t>(idx)];
+    if (outBodyName) *outBodyName = b.name;
+    return orthonormalizeRigid(b.tm);
+}
+
+Mat4 computeOwnMountFrame(const GmfModel& model, const std::string& masterName, const GmfObject* own) {
+    if (!own) return Mat4{};
+    const int masterIdx = resolveMasterBodyIndex(model, masterName);
+    if (masterIdx < 0) return own->tm;
+    const Mat4 masterTm = orthonormalizeRigid(model.allBodies[static_cast<size_t>(masterIdx)].tm);
+    if (!own->attachHost.empty()) {
+        const GmfBodyTm* hb = nullptr;
+        for (const GmfBodyTm& b : model.allBodies) {
+            if (!b.isSubBody && PlacedPart::ieq(b.name, own->attachHost)) {
+                hb = &b;
+                break;
+            }
+        }
+        if (!hb) {
+            for (const GmfBodyTm& b : model.allBodies) {
+                if (PlacedPart::ieq(b.name, own->attachHost)) {
+                    hb = &b;
+                    break;
+                }
+            }
+        }
+        if (hb) return own->tm * inverseAffine(orthonormalizeRigid(hb->tm)) * masterTm;
+        return own->tm * masterTm;
+    }
+    const Mat4 firstChildLocal = masterFirstChildLocalTm(model, masterIdx);
+    return own->tm * inverseAffine(firstChildLocal) * masterTm;
+}
+
+Mat4 computeBurstHingeDelta(const GmfModel& model, const GmfHinge& h, const Mat4& motorWorld, float burstStart) {
+    auto dot3 = [](Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    auto cross3 = [](Vec3 a, Vec3 b) {
+        return Vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    };
+    auto norm3 = [&](Vec3 v) {
+        const float l = std::sqrt(dot3(v, v));
+        return l > 1e-8f ? Vec3{v.x / l, v.y / l, v.z / l} : Vec3{0.f, 0.f, 1.f};
+    };
+    auto rotVec = [&](Vec3 v, Vec3 ax, float a) {
+        const float c = std::cos(a);
+        const float s = std::sin(a);
+        const float d = dot3(ax, v);
+        const Vec3 cr = cross3(ax, v);
+        return Vec3{
+            v.x * c + cr.x * s + ax.x * d * (1.f - c),
+            v.y * c + cr.y * s + ax.y * d * (1.f - c),
+            v.z * c + cr.z * s + ax.z * d * (1.f - c),
+        };
+    };
+    auto xformDir = [](Vec3 v, const Mat4& m) {
+        return Vec3{
+            v.x * m.m[0][0] + v.y * m.m[1][0] + v.z * m.m[2][0],
+            v.x * m.m[0][1] + v.y * m.m[1][1] + v.z * m.m[2][1],
+            v.x * m.m[0][2] + v.y * m.m[1][2] + v.z * m.m[2][2],
+        };
+    };
+    auto xformPt = [&](Vec3 p, const Mat4& m) {
+        const Vec3 d = xformDir(p, m);
+        return Vec3{d.x + m.m[3][0], d.y + m.m[3][1], d.z + m.m[3][2]};
+    };
+
+    const Vec3 ax = norm3(h.axis);
+    const Vec3 axW = norm3(xformDir(ax, motorWorld));
+    // Matches FUN_00525830 (_DAT_006abfc8 = 0.57) + FUN_004808a0 canonical basis.
+    const Vec3 perpW = (std::fabs(axW.x) >= 0.57f)
+        ? norm3({-axW.z, 0.f, axW.x})
+        : norm3({0.f, axW.z, -axW.y});
+    const Vec3 vZ{-axW.x, -axW.y, -axW.z};
+    const Vec3 vY = perpW;
+    const Vec3 vX = norm3(cross3(vY, vZ));
+
+    const Vec3 vXr = rotVec(vX, axW, burstStart);
+    const Vec3 vYr = rotVec(vY, axW, burstStart);
+    const Vec3 vZr = rotVec(vZ, axW, burstStart);
+
+    Mat4 wAxle;
+    wAxle.m[0][0] = vXr.x; wAxle.m[0][1] = vXr.y; wAxle.m[0][2] = vXr.z;
+    wAxle.m[1][0] = vYr.x; wAxle.m[1][1] = vYr.y; wAxle.m[1][2] = vYr.z;
+    wAxle.m[2][0] = vZr.x; wAxle.m[2][1] = vZr.y; wAxle.m[2][2] = vZr.z;
+
+    Mat4 axleBodyTm;
+    for (const GmfBodyTm& b : model.allBodies) {
+        if (PlacedPart::ieq(b.name, h.b2)) {
+            axleBodyTm = orthonormalizeRigid(b.tm);
+            break;
+        }
+    }
+    const Mat4 invAxleBodyTm = inverseAffine(axleBodyTm);
+    const Vec3 pivW = xformPt(h.point, motorWorld);
+    const Vec3 pivLocal = xformPt(h.point, invAxleBodyTm);
+    const Vec3 pivRot = xformDir(pivLocal, wAxle);
+    wAxle.m[3][0] = pivW.x - pivRot.x;
+    wAxle.m[3][1] = pivW.y - pivRot.y;
+    wAxle.m[3][2] = pivW.z - pivRot.z;
+
+    return invAxleBodyTm * wAxle * inverseAffine(motorWorld);
+}
+
+bool computeLimitedMotorGravityDelta(const GmfModel& model, const GmfHinge& h,
+                                     const Mat4& motorWorld, Mat4& outDelta) {
+    if (!h.isLimited || std::fabs(h.maxLimit - h.minLimit) < 0.02f) return false;
+
+    const GmfBodyTm* b2 = nullptr;
+    for (const GmfBodyTm& b : model.allBodies) {
+        if (PlacedPart::ieq(b.name, h.b2)) {
+            b2 = &b;
+            break;
+        }
+    }
+    if (!b2) return false;
+
+    const std::string& meshName = !b2->geoproxy.empty() ? b2->geoproxy : b2->name;
+    const GmfObject* geomObj = nullptr;
+    for (const GmfObject& o : model.objects) {
+        if ((o.type == 2 || o.type == 24) && !o.mesh.verts.empty() && PlacedPart::ieq(o.name, meshName)) {
+            geomObj = &o;
+            break;
+        }
+    }
+    if (!geomObj && !b2->geoproxy.empty()) {
+        for (const GmfObject& o : model.objects) {
+            if ((o.type == 2 || o.type == 24) && !o.mesh.verts.empty() && PlacedPart::ieq(o.name, b2->name)) {
+                geomObj = &o;
+                break;
+            }
+        }
+    }
+    if (!geomObj) return false;
+
+    double sx = 0.0, sy = 0.0, sz = 0.0;
+    for (const Vec3& v : geomObj->mesh.verts) {
+        sx += v.x;
+        sy += v.y;
+        sz += v.z;
+    }
+    const double invN = 1.0 / static_cast<double>(geomObj->mesh.verts.size());
+    const Vec3 comLocal{static_cast<float>(sx * invN),
+                        static_cast<float>(sy * invN),
+                        static_cast<float>(sz * invN)};
+
+    auto dot3 = [](Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    auto cross3 = [](Vec3 a, Vec3 b) {
+        return Vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    };
+    auto norm3 = [&](Vec3 v) {
+        const float l = std::sqrt(dot3(v, v));
+        return l > 1e-8f ? Vec3{v.x / l, v.y / l, v.z / l} : Vec3{0.f, 0.f, 0.f};
+    };
+    auto xformDir = [](Vec3 v, const Mat4& m) {
+        return Vec3{
+            v.x * m.m[0][0] + v.y * m.m[1][0] + v.z * m.m[2][0],
+            v.x * m.m[0][1] + v.y * m.m[1][1] + v.z * m.m[2][1],
+            v.x * m.m[0][2] + v.y * m.m[1][2] + v.z * m.m[2][2],
+        };
+    };
+    auto xformPt = [&](Vec3 p, const Mat4& m) {
+        const Vec3 d = xformDir(p, m);
+        return Vec3{d.x + m.m[3][0], d.y + m.m[3][1], d.z + m.m[3][2]};
+    };
+
+    const Mat4 b2Tm = orthonormalizeRigid(b2->tm);
+    const Vec3 comModel = xformPt(comLocal, b2Tm);
+
+    const Vec3 axW = norm3(xformDir(h.axis, motorWorld));
+    if (dot3(axW, axW) < 0.5f) return false;
+    const Vec3 ptW = xformPt(h.point, motorWorld);
+    const Vec3 comW = xformPt(comModel, motorWorld);
+
+    const Vec3 rW{comW.x - ptW.x, comW.y - ptW.y, comW.z - ptW.z};
+    const float rDotAx = dot3(rW, axW);
+    const Vec3 rPerp{rW.x - rDotAx * axW.x, rW.y - rDotAx * axW.y, rW.z - rDotAx * axW.z};
+    const float rPerpLen = std::sqrt(dot3(rPerp, rPerp));
+    if (rPerpLen < 2e-3f) return false;
+
+    const Vec3 g{0.f, -1.f, 0.f};
+    const float gDotAx = dot3(g, axW);
+    const Vec3 gPerp{g.x - gDotAx * axW.x, g.y - gDotAx * axW.y, g.z - gDotAx * axW.z};
+    const float gPerpLen = std::sqrt(dot3(gPerp, gPerp));
+    if (gPerpLen < 0.1f) return false;
+
+    const Vec3 uR{rPerp.x / rPerpLen, rPerp.y / rPerpLen, rPerp.z / rPerpLen};
+    const Vec3 uG{gPerp.x / gPerpLen, gPerp.y / gPerpLen, gPerp.z / gPerpLen};
+    // Row-vector rotationAxisAngle(ax, +a) rotates perpendicular vector v toward (ax x v).
+    float ang = std::atan2(dot3(axW, cross3(uR, uG)), dot3(uR, uG));
+    const float lo = std::min(h.minLimit, h.maxLimit);
+    const float hi = std::max(h.minLimit, h.maxLimit);
+    ang = std::clamp(ang, lo, hi);
+    if (std::fabs(ang) < 1e-3f) return false;
+
+    outDelta = translation({-h.point.x, -h.point.y, -h.point.z}) *
+               rotationAxisAngle(h.axis, ang) *
+               translation(h.point);
+    return true;
+}
+
+float computeComponentMassKg(const GmfModel& model, const std::string& masterName, float massOverride) {
+    std::vector<std::pair<std::string, float>> roots;
+    for (const GmfBodyTm& b : model.allBodies) {
+        const float bm = (b.mass > 0.f && std::isfinite(b.mass)) ? b.mass : 0.f;
+        if (!b.isSubBody || roots.empty()) {
+            roots.emplace_back(b.name, bm);
+        } else {
+            roots.back().second += bm;
+        }
+    }
+    const bool hasOverride = (massOverride > 0.f && std::isfinite(massOverride));
+    if (!roots.empty()) {
+        if (hasOverride) {
+            size_t masterIdx = 0;
+            if (!masterName.empty()) {
+                for (size_t r = 0; r < roots.size(); ++r) {
+                    if (PlacedPart::ieq(roots[r].first, masterName)) {
+                        masterIdx = r;
+                        break;
+                    }
+                }
+            }
+            roots[masterIdx].second = massOverride;
+        }
+        float total = 0.f;
+        for (const auto& [name, m] : roots) {
+            (void)name;
+            total += m;
+        }
+        return total;
+    }
+    if (hasOverride) return massOverride;
+    float fallback = 0.f;
+    for (const GmfBody& b : model.bodies) {
+        if (b.mass > 0.f && std::isfinite(b.mass)) fallback += b.mass;
+    }
+    return fallback;
+}
+
+bool isAttachPointOnMovingBody(const GmfModel& model, int mountId, const std::string& movingBody) {
+    const GmfObject* ap = model.attachPoint(mountId);
+    if (!ap || movingBody.empty()) return false;
+
+    auto matchesMovingBodyDirect = [&](const std::string& name) -> bool {
+        if (name.empty()) return false;
+        if (PlacedPart::ieq(name, movingBody)) return true;
+        for (const GmfBody& b : model.bodies) {
+            if (PlacedPart::ieq(b.name, movingBody) &&
+                !b.geoproxy.empty() && PlacedPart::ieq(b.geoproxy, name)) {
+                return true;
+            }
+        }
+        std::string curRoot;
+        for (const GmfBodyTm& b : model.allBodies) {
+            if (!b.isSubBody) curRoot = b.name;
+            if (PlacedPart::ieq(curRoot, movingBody)) {
+                if (PlacedPart::ieq(b.name, name) ||
+                    (!b.geoproxy.empty() && PlacedPart::ieq(b.geoproxy, name)) ||
+                    (!b.dispproxy.empty() && PlacedPart::ieq(b.dispproxy, name))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto hostMatchesMovingBody = [&](const std::string& name) -> bool {
+        if (name.empty()) return false;
+        if (matchesMovingBodyDirect(name)) return true;
+        const GmfObject* cur = nullptr;
+        for (const GmfObject& o : model.objects) {
+            if (PlacedPart::ieq(o.name, name)) { cur = &o; break; }
+        }
+        for (int depth = 0; cur && depth < 16; ++depth) {
+            if (matchesMovingBodyDirect(cur->name)) return true;
+            if (cur->parent.empty()) break;
+            const GmfObject* next = nullptr;
+            for (const GmfObject& o : model.objects) {
+                if (PlacedPart::ieq(o.name, cur->parent)) { next = &o; break; }
+            }
+            cur = next;
+        }
+        return false;
+    };
+
+    if (!ap->attachHost.empty()) {
+        return hostMatchesMovingBody(ap->attachHost);
+    }
+
+    if (!ap->parent.empty() && hostMatchesMovingBody(ap->parent)) {
+        return true;
+    }
+
+    bool anyAttachHostedOnMoving = false;
+    for (const GmfObject& o : model.objects) {
+        if (o.attachId >= 0 && !o.attachHost.empty() && hostMatchesMovingBody(o.attachHost)) {
+            anyAttachHostedOnMoving = true;
+            break;
+        }
+    }
+    if (anyAttachHostedOnMoving) {
+        return false;
+    }
+
+    const std::string kindLow = lower(ap->attachKind);
+    return kindLow.find("axle_m") != std::string::npos ||
+           kindLow.find("generic_m") != std::string::npos;
+}
+
+bool isHingedComponentMountedOnB2(const GmfModel& model, int selfMountId, const GmfHinge& hg) {
+    if (hg.b1.empty() || hg.b2.empty() || PlacedPart::ieq(hg.b1, hg.b2)) return false;
+    return isAttachPointOnMovingBody(model, selfMountId, hg.b2);
+}
+
+bool isAttachPointOnFreeHingeBody(const GmfModel& model, int selfMountId,
+                                  int childParentMountId, const GmfHinge& hg) {
+    const bool onB2 = isAttachPointOnMovingBody(model, childParentMountId, hg.b2);
+    return isHingedComponentMountedOnB2(model, selfMountId, hg) ? !onB2 : onB2;
+}
+
+Mat4 computeParentAttachTm(const GmfModel& parentModel,
+                           const std::string& parentMasterName,
+                           const GmfObject* pp,
+                           const std::string& parentHingeHost,
+                           const Mat4& parentHingeDelta) {
+    if (!pp) return Mat4{};
+    if (!parentHingeHost.empty() && PlacedPart::ieq(pp->attachHost, parentHingeHost)) {
+        return pp->tm * parentHingeDelta;
+    }
+    if (pp->attachHost.empty()) {
+        return pp->tm * masterBodyTmFor(parentModel, parentMasterName);
+    }
+    return pp->tm;
+}
+
+Mat4 computeChildTargetTm(const GmfModel& parentModel,
+                          const std::string& parentMasterName,
+                          const GmfObject* pp,
+                          const std::string& parentHingeHost,
+                          const Mat4& parentHingeDelta,
+                          const Mat4& parentWorld,
+                          const Vec3& childPos,
+                          const float childQuat[4]) {
+    Mat4 flip;  // mating frames face each other: 180 degrees about the mount's local Y
+    flip.m[0][0] = -1.f;
+    flip.m[2][2] = -1.f;
+
+    const Mat4 parentTm = computeParentAttachTm(
+        parentModel, parentMasterName, pp, parentHingeHost, parentHingeDelta);
+    const Mat4 parentApWorld = parentTm * parentWorld;
+
+    const float qLen2 = childQuat[0] * childQuat[0] + childQuat[1] * childQuat[1] +
+                        childQuat[2] * childQuat[2] + childQuat[3] * childQuat[3];
+    const bool hasNonIdentQuat = qLen2 > 1e-8f &&
+                                 (std::fabs(childQuat[0]) > 1e-4f ||
+                                  std::fabs(childQuat[1]) > 1e-4f ||
+                                  std::fabs(childQuat[2]) > 1e-4f);
+
+    Mat4 target;
+    if (!hasNonIdentQuat || !pp) {
+        target = flip * parentApWorld;
+    } else {
+        const float invLen = 1.0f / std::sqrt(qLen2);
+        const Mat4 qm = fromQuat(childQuat[0] * invLen, childQuat[1] * invLen,
+                                 childQuat[2] * invLen, childQuat[3] * invLen);
+        auto findHostBodyTm = [&](const std::string& name) -> Mat4 {
+            for (const GmfBodyTm& b : parentModel.allBodies) {
+                if (!b.isSubBody && PlacedPart::ieq(b.name, name)) return orthonormalizeRigid(b.tm);
+            }
+            for (const GmfBodyTm& b : parentModel.allBodies) {
+                if (PlacedPart::ieq(b.name, name)) return orthonormalizeRigid(b.tm);
+            }
+            return Mat4{};
+        };
+        Mat4 apInHost;
+        Mat4 hostInModel;
+        if (!parentHingeHost.empty() && PlacedPart::ieq(pp->attachHost, parentHingeHost)) {
+            const Mat4 hb = findHostBodyTm(parentHingeHost);
+            apInHost = pp->tm * inverseAffine(hb);
+            hostInModel = hb * parentHingeDelta;
+        } else if (!pp->attachHost.empty()) {
+            const Mat4 hb = findHostBodyTm(pp->attachHost);
+            apInHost = pp->tm * inverseAffine(hb);
+            hostInModel = hb;
+        } else {
+            apInHost = pp->tm;
+            hostInModel = masterBodyTmFor(parentModel, parentMasterName);
+        }
+        Mat4 apLocalRot = apInHost;
+        apLocalRot.m[3][0] = apLocalRot.m[3][1] = apLocalRot.m[3][2] = 0.f;
+        Mat4 hostWorldRot = hostInModel * parentWorld;
+        hostWorldRot.m[3][0] = hostWorldRot.m[3][1] = hostWorldRot.m[3][2] = 0.f;
+        target = flip * apLocalRot * qm * hostWorldRot;
+        target.m[3][0] = parentApWorld.m[3][0];
+        target.m[3][1] = parentApWorld.m[3][1];
+        target.m[3][2] = parentApWorld.m[3][2];
+    }
+
+    // Retail FUN_004de450 (004de9c5-004de9f9): childPos is an additive bot-space offset.
+    target.m[3][0] += childPos.x;
+    target.m[3][1] += childPos.y;
+    target.m[3][2] += childPos.z;
+    return target;
+}
+
 AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const std::string& componentsDir) {
     AssembledBot out;
     std::map<std::string, std::shared_ptr<const GmfModel>> cache;
     std::vector<Mat4> world(bot.components.size());
     std::vector<std::shared_ptr<const GmfModel>> models(bot.components.size());
     std::vector<std::string> hingeHosts(bot.components.size());
-    std::vector<Vec3> hingeAxes(bot.components.size());
     std::vector<Mat4> hingeDeltas(bot.components.size());
     std::vector<int> chainDepth(bot.components.size(), 0);
 
@@ -680,6 +1231,20 @@ AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const 
             continue;
         }
         std::string path = componentsDir + "/" + rel;
+        {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(path, ec)) {
+                const std::filesystem::path p(path);
+                const std::filesystem::path parent = p.parent_path();
+                const std::filesystem::path dirStem = parent.filename();
+                if (!dirStem.empty()) {
+                    const std::filesystem::path alt = parent / (dirStem.string() + ".gmf");
+                    if (std::filesystem::is_regular_file(alt, ec)) {
+                        path = alt.string();
+                    }
+                }
+            }
+        }
         auto& m = cache[path];
         if (!m) {
             try { m = std::make_shared<GmfModel>(loadGmfFile(path)); }
@@ -690,27 +1255,7 @@ AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const 
         // Frame of this part's own mount point (model space) and where it must land.
         constexpr float kPi = 3.14159265358979323846f;
         const GmfObject* own = m->attachPoint(c.mount);
-        Mat4 ownFrame = own ? own->tm : Mat4{};
-        if (own) {
-            const Mat4* masterTm = nullptr;
-            const std::string masterName = catalog.masterFor(c.file);
-            if (!masterName.empty()) {
-                for (const GmfBodyTm& b : m->allBodies) {
-                    if (ieq(b.name, masterName)) { masterTm = &b.tm; break; }
-                }
-            }
-            if (!masterTm && !m->hasConstraints && m->allBodies.size() == 1) {
-                masterTm = &m->allBodies[0].tm;
-            }
-            if (masterTm) {
-                Mat4 bodyRot = *masterTm;
-                bodyRot.m[3][0] = bodyRot.m[3][1] = bodyRot.m[3][2] = 0.f;
-                const Vec3 pos{ownFrame.m[3][0], ownFrame.m[3][1], ownFrame.m[3][2]};
-                ownFrame.m[3][0] = ownFrame.m[3][1] = ownFrame.m[3][2] = 0.f;
-                ownFrame = ownFrame * bodyRot;
-                ownFrame.m[3][0] = pos.x; ownFrame.m[3][1] = pos.y; ownFrame.m[3][2] = pos.z;
-            }
-        }
+        const Mat4 ownFrame = computeOwnMountFrame(*m, catalog.masterFor(c.file), own);
 
         Mat4 target;
         const bool onChassis = c.parent <= 0 || c.parent >= static_cast<int>(i) || !models[c.parent];
@@ -720,16 +1265,15 @@ AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const 
         } else {
             const GmfObject* pp = models[c.parent]->attachPoint(c.parentMount);
             if (!pp) out.warnings.push_back("missing parent mount " + std::to_string(c.parentMount) + " for " + c.file);
-            Mat4 flip;  // mating frames face each other: 180 degrees about the mount's local Y
-            flip.m[0][0] = -1; flip.m[2][2] = -1;
-            Mat4 parentTm = pp ? pp->tm : Mat4{};
-            if (pp && !hingeHosts[c.parent].empty() && ieq(pp->attachHost, hingeHosts[c.parent])) {
-                const Vec3& ha = hingeAxes[c.parent];
-                const float axDot = pp->tm.m[0][0] * ha.x + pp->tm.m[0][1] * ha.y + pp->tm.m[0][2] * ha.z;
-                const float axleRoll = axDot >= 0.f ? kPi : 0.f;
-                parentTm = rotationZ(axleRoll) * parentTm * hingeDeltas[c.parent];
-            }
-            target = flip * parentTm * world[c.parent];
+            target = computeChildTargetTm(
+                *models[c.parent],
+                catalog.masterFor(bot.components[c.parent].file),
+                pp,
+                hingeHosts[c.parent],
+                hingeDeltas[c.parent],
+                world[c.parent],
+                c.pos,
+                c.quat);
         }
         float ang = -c.angle;
         if (onChassis) ang += kPi;
@@ -737,42 +1281,15 @@ AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const 
 
         if (c.hasBurstLimits && !m->hinges.empty()) {
             const GmfHinge& h = m->hinges[0];
-            auto dot3 = [](Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
-            auto cross3 = [](Vec3 a, Vec3 b) {
-                return Vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-            };
-            auto norm3 = [&](Vec3 v) {
-                const float l = std::sqrt(dot3(v, v));
-                return l > 1e-8f ? Vec3{v.x / l, v.y / l, v.z / l} : Vec3{0, 0, 1};
-            };
-            const Vec3 ax = norm3(h.axis);
-            const auto& W = world[i].m;
-            const Vec3 axW = norm3({
-                ax.x * W[0][0] + ax.y * W[1][0] + ax.z * W[2][0],
-                ax.x * W[0][1] + ax.y * W[1][1] + ax.z * W[2][1],
-                ax.x * W[0][2] + ax.y * W[1][2] + ax.z * W[2][2],
-            });
-            // BotLab / Havok measures burstStart around axW from the canonical perpendicular reference:
-            // cross(axW, +Y) when |axW.x| is dominant, else cross(axW, +X).
-            const bool xDom = std::fabs(axW.x) > std::fabs(axW.y) && std::fabs(axW.x) > std::fabs(axW.z);
-            const Vec3 perpW = xDom ? norm3({-axW.z, 0.f, axW.x}) : norm3({0.f, axW.z, -axW.y});
-            // Project model +Y (fallback +X) into the hinge plane in bot space and measure signed angle to perpW around axW.
-            Vec3 yW{W[1][0], W[1][1], W[1][2]};
-            float dy = dot3(yW, axW);
-            yW = {yW.x - dy * axW.x, yW.y - dy * axW.y, yW.z - dy * axW.z};
-            if (dot3(yW, yW) < 1e-6f) {
-                yW = {W[0][0], W[0][1], W[0][2]};
-                dy = dot3(yW, axW);
-                yW = {yW.x - dy * axW.x, yW.y - dy * axW.y, yW.z - dy * axW.z};
-            }
-            yW = norm3(yW);
-            const float baseAngle = std::atan2(dot3(cross3(yW, perpW), axW), dot3(yW, perpW));
-            const float restAngle = c.burstStart + baseAngle;
             hingeHosts[i] = h.b2;
-            hingeAxes[i] = ax;
-            hingeDeltas[i] = translation({-h.point.x, -h.point.y, -h.point.z}) *
-                             rotationAxisAngle(ax, restAngle) *
-                             translation(h.point);
+            hingeDeltas[i] = computeBurstHingeDelta(*m, h, world[i], c.burstStart);
+        } else if (c.type == "SpinMotor" && !m->hinges.empty()) {
+            const GmfHinge& h = m->hinges[0];
+            Mat4 gDelta;
+            if (computeLimitedMotorGravityDelta(*m, h, world[i], gDelta)) {
+                hingeHosts[i] = h.b2;
+                hingeDeltas[i] = gDelta;
+            }
         }
         PlacedPart p;
         p.componentIndex = static_cast<int>(i);

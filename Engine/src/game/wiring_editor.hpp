@@ -82,6 +82,10 @@ struct WiringPreviewPose {
     std::vector<float> inertia;             // kg*m^2 about each actuator hinge axis
     std::vector<float> movingMass;          // kg of moving subtree for prismatic pistons
     std::vector<bool> isWheelDrive;
+    std::vector<bool> hingeLimited;
+    std::vector<bool> hingeLocked;
+    std::vector<float> hingeMinLimit;
+    std::vector<float> hingeMaxLimit;
     bool prepared = false;
 
     void reset(size_t numComps = 0);

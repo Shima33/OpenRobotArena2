@@ -181,7 +181,7 @@ std::string normalizeNone(std::string s) {
     return s;
 }
 
-void skipBodies(BinReader& r, GmfModel& model) {
+void skipBodies(BinReader& r, GmfModel& model, int depth = 0) {
     int n = r.i();
     for (int k = 0; k < n; ++k) {
         Hdr h = hdr(r);
@@ -206,6 +206,7 @@ void skipBodies(BinReader& r, GmfModel& model) {
         btm.noCollision = noColl;
         btm.inactive = inactive;
         btm.isInfinitePlane = (u3 == 1);
+        btm.isSubBody = (depth > 0);
         btm.shapeType = u2;
         btm.mass = mass;
         btm.elasticity = elasticity;
@@ -220,7 +221,7 @@ void skipBodies(BinReader& r, GmfModel& model) {
         if (r.i() > 0) {
             Hdr h2 = hdr(r);
             expect(h2, 33, 2, r);
-            skipBodies(r, model);
+            skipBodies(r, model, depth + 1);
         }
     }
 }
@@ -338,6 +339,7 @@ void resolveParents(GmfModel& model) {
 void objectList(BinReader& r, GmfModel& model, bool ra1) {
     int count = r.i();
     for (int k = 0; k < count; ++k) {
+        if (r.eof()) break;  // Matches retail FUN_005be8b0: stop cleanly at EOF on object boundary (e.g. sircenter.GMF).
         Hdr h = hdr(r);
         const bool geom = (h.t == 2 && (h.v == 2 || h.v == 4)) || (h.t == 24 && h.v == 2);
         if (geom) {
@@ -346,6 +348,7 @@ void objectList(BinReader& r, GmfModel& model, bool ra1) {
             o.name = r.str();
             if (h.t != 24 && !ra1) { o.parent = r.str(); r.b(); }
             o.tm = nodeTm(r);
+            o.localTm = o.tm;
             o.mesh = meshData(r);
             model.objects.push_back(std::move(o));
         } else if (h.t == 21 && h.v == 2) {
@@ -353,6 +356,55 @@ void objectList(BinReader& r, GmfModel& model, bool ra1) {
             o.type = 21;
             o.name = r.str();
             o.tm = nodeTm(r);
+            // Match retail FUN_0051ee80 (matrix -> quaternion) when an attach point carries a
+            // left-handed (det < 0) basis, such as Point08 in DSL-IRL/2.2 pneuburst1..5.gmf.
+            // Strict tr > 0.0f (matching D3DXQuaternionRotationMatrix) is critical because Point08
+            // has exact tr == 0.0f: the else branch produces q = (0.5, 0.5, -0.5, -0.5) ->
+            // [[0, -1, 0], [0, 0, 1], [-1, 0, 0]], whereas tr >= 0.0f flips it by 180 deg.
+            {
+                auto& m = o.tm.m;
+                const float c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+                const float c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
+                const float c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+                const float det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+                if (det < 0.0f) {
+                    const float tr = m[0][0] + m[1][1] + m[2][2];
+                    float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
+                    if (tr > 0.0f) {
+                        const float s = std::sqrt(tr + 1.0f);
+                        qw = 0.5f * s;
+                        const float inv = (s > 1e-8f) ? (0.5f / s) : 0.0f;
+                        qx = (m[1][2] - m[2][1]) * inv;
+                        qy = (m[2][0] - m[0][2]) * inv;
+                        qz = (m[0][1] - m[1][0]) * inv;
+                    } else {
+                        static constexpr int kNext[3] = {1, 2, 0};
+                        int i = (m[1][1] > m[0][0]) ? 1 : 0;
+                        if (m[2][2] > m[i][i]) i = 2;
+                        const int j = kNext[i];
+                        const int k = kNext[j];
+                        const float s = std::sqrt((m[i][i] - (m[j][j] + m[k][k])) + 1.0f);
+                        float q[3] = {0.0f, 0.0f, 0.0f};
+                        q[i] = 0.5f * s;
+                        const float inv = (s > 1e-8f) ? (0.5f / s) : 0.0f;
+                        qw = (m[j][k] - m[k][j]) * inv;
+                        q[j] = (m[i][j] + m[j][i]) * inv;
+                        q[k] = (m[i][k] + m[k][i]) * inv;
+                        qx = q[0]; qy = q[1]; qz = q[2];
+                    }
+                    const float qLen = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+                    if (qLen > 1e-8f) {
+                        const float n = 1.0f / qLen;
+                        qx *= n; qy *= n; qz *= n; qw *= n;
+                    }
+                    const float tx = m[3][0], ty = m[3][1], tz = m[3][2];
+                    o.tm = fromQuat(qx, qy, qz, qw);
+                    o.tm.m[3][0] = tx;
+                    o.tm.m[3][1] = ty;
+                    o.tm.m[3][2] = tz;
+                }
+            }
+            o.localTm = o.tm;
             std::string ud = r.str();
             o.attachId = parseAttachId(ud);
             o.attachHost = parseAttachValue(ud, "host");
@@ -402,6 +454,173 @@ Vec3 GmfModel::canonicalMotorAxis(const GmfHinge& hg) const {
         }
     }
     return hg.axis;
+}
+
+namespace {
+
+bool ieqGmf(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Mat4 resolveObjectTmImpl(const GmfModel& model, const GmfObject& o, int depth) {
+    if (o.type != 2 && o.type != 24) return o.tm;
+
+    // Pass 1: body display mesh (matches FUN_004afd30).
+    // Both root and compound sub-bodies use their authoritative RIGIDBODY NodeTM (b.tm),
+    // orthonormalized to strip non-unit export scale and ignore stale OBJ2 parent helpers.
+    for (const GmfBodyTm& b : model.allBodies) {
+        const std::string& dispName = b.useDisp ? b.dispproxy : b.name;
+        if (!dispName.empty() && ieqGmf(dispName, o.name)) {
+            return orthonormalizeRigid(b.tm);
+        }
+    }
+
+    // Pass 2: body collision mesh (matches FUN_004afd30).
+    for (const GmfBodyTm& b : model.allBodies) {
+        const std::string& colName =
+            ((b.shapeType == 3 || b.shapeType == 6) && !b.geoproxy.empty()) ? b.geoproxy : b.name;
+        if (!colName.empty() && ieqGmf(colName, o.name)) {
+            return orthonormalizeRigid(b.tm);
+        }
+    }
+
+    // Pass 3: child visual sub-mesh parented to a display/body mesh.
+    if (!o.parent.empty() && depth < 16) {
+        for (const GmfObject& pObj : model.objects) {
+            if ((pObj.type == 2 || pObj.type == 24) && &pObj != &o && ieqGmf(pObj.name, o.parent)) {
+                return o.localTm * resolveObjectTmImpl(model, pObj, depth + 1);
+            }
+        }
+    }
+
+    return o.tm;
+}
+
+}  // namespace
+
+Mat4 GmfModel::resolveObjectTm(const GmfObject& o) const {
+    return resolveObjectTmImpl(*this, o, 0);
+}
+
+bool GmfModel::isHiddenBodyCollisionMesh(const GmfObject& o) const {
+    if ((o.type != 2 && o.type != 24) || o.name.empty()) return false;
+    bool overridden = false;
+    for (const GmfBodyTm& b : allBodies) {
+        if (b.useDisp && ieqGmf(b.name, o.name) && !ieqGmf(b.dispproxy, o.name)) {
+            overridden = true;
+            break;
+        }
+    }
+    if (!overridden) return false;
+    for (const GmfBodyTm& b2 : allBodies) {
+        if ((!b2.useDisp && ieqGmf(b2.name, o.name)) ||
+            (b2.useDisp && !b2.dispproxy.empty() && ieqGmf(b2.dispproxy, o.name))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<GmfVisualInstance> resolveArenaVisualInstances(const GmfModel& model) {
+    std::vector<GmfVisualInstance> out;
+    const size_t nObj = model.objects.size();
+    std::vector<bool> touchedObj(nObj, false);
+
+    auto isGeom = [](const GmfObject& o) { return o.type == 2 || o.type == 24; };
+
+    for (size_t bi = 0; bi < model.allBodies.size(); ++bi) {
+        const GmfBodyTm& b = model.allBodies[bi];
+        if (b.isInfinitePlane) continue;
+
+        const std::string& colName =
+            ((b.shapeType == 3 || b.shapeType == 6) && !b.geoproxy.empty()) ? b.geoproxy : b.name;
+        if (!colName.empty()) {
+            for (size_t oi = 0; oi < nObj; ++oi) {
+                if (isGeom(model.objects[oi]) && ieqGmf(model.objects[oi].name, colName)) {
+                    touchedObj[oi] = true;
+                }
+            }
+        }
+
+        const std::string dispName =
+            (b.isSubBody && b.useDisp) ? std::string() : (b.useDisp ? b.dispproxy : b.name);
+        if (dispName.empty()) continue;
+
+        const Mat4 bodyWorld = orthonormalizeRigid(b.tm);
+
+        // Direct display match (retail 0x004b0186): break on FIRST matching OBJ2.
+        int directMatchOi = -1;
+        for (size_t oi = 0; oi < nObj; ++oi) {
+            const GmfObject& o = model.objects[oi];
+            if (isGeom(o) && ieqGmf(o.name, dispName)) {
+                directMatchOi = static_cast<int>(oi);
+                touchedObj[oi] = true;
+                if (!o.mesh.faces.empty()) {
+                    out.push_back(GmfVisualInstance{directMatchOi, static_cast<int>(bi), bodyWorld});
+                }
+                break;
+            }
+        }
+
+        // Child match (retail 0x004b02aa): ONLY when useDisp is set on a root body.
+        if (b.useDisp && !b.isSubBody) {
+            for (size_t ci = 0; ci < nObj; ++ci) {
+                if (static_cast<int>(ci) == directMatchOi) continue;
+                const GmfObject& child = model.objects[ci];
+                if (!isGeom(child) || child.parent.empty()) continue;
+
+                Mat4 localToDisp = child.localTm;
+                std::string curParent = child.parent;
+                size_t curIdx = ci;
+                bool matched = false;
+                for (int depth = 0; depth < 16; ++depth) {
+                    if (ieqGmf(curParent, dispName)) {
+                        matched = true;
+                        break;
+                    }
+                    int nextIdx = -1;
+                    for (size_t pi = 0; pi < nObj; ++pi) {
+                        if (pi == curIdx) continue;
+                        const GmfObject& pObj = model.objects[pi];
+                        if (isGeom(pObj) && ieqGmf(pObj.name, curParent)) {
+                            nextIdx = static_cast<int>(pi);
+                            break;
+                        }
+                    }
+                    if (nextIdx < 0) break;
+                    const GmfObject& pObj = model.objects[static_cast<size_t>(nextIdx)];
+                    localToDisp = localToDisp * pObj.localTm;
+                    if (pObj.parent.empty()) break;
+                    curParent = pObj.parent;
+                    curIdx = static_cast<size_t>(nextIdx);
+                }
+                if (!matched) continue;
+                touchedObj[ci] = true;
+                if (!child.mesh.faces.empty()) {
+                    out.push_back(GmfVisualInstance{
+                        static_cast<int>(ci), static_cast<int>(bi), localToDisp * bodyWorld});
+                }
+            }
+        }
+    }
+
+    // Loose visual fallback: preserve unreferenced non-hidden OBJ2 meshes (e.g. lightflares, zero-body arenas).
+    for (size_t oi = 0; oi < nObj; ++oi) {
+        if (touchedObj[oi]) continue;
+        const GmfObject& o = model.objects[oi];
+        if (!isGeom(o) || o.mesh.faces.empty()) continue;
+        if (model.isHiddenBodyCollisionMesh(o)) continue;
+        out.push_back(GmfVisualInstance{static_cast<int>(oi), -1, o.tm});
+    }
+
+    return out;
 }
 
 const GmfTexture* GmfMaterial::findDiffuse() const {

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <map>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <variant>
@@ -582,9 +583,45 @@ bool AiData::loadBindingsPy(const std::string& pyPath) {
                     if (auto n = val.asNum()) b.turnSpeed = static_cast<float>(*n);
                 } else if (lk == "range") {
                     if (auto n = val.asNum()) b.range = static_cast<float>(*n);
+                } else if (lk == "fbs_range") {
+                    if (auto n = val.asNum()) b.fbsRange = static_cast<float>(*n);
+                    b.extra["fbs_range"] = val.summaryStr();
+                } else if (lk == "clockwise") {
+                    b.clockwise = val.asBool();
+                    b.extra["clockwise"] = *b.clockwise ? "True" : "False";
+                } else if (lk == "chase_time") {
+                    if (auto n = val.asNum()) b.chaseTime = static_cast<float>(*n);
+                    b.extra["chase_time"] = val.summaryStr();
+                } else if (lk == "servorange") {
+                    if (auto n = val.asNum()) b.servoRange = static_cast<float>(*n);
+                    b.extra["servorange"] = val.summaryStr();
+                } else if (lk == "delta") {
+                    if (auto n = val.asNum()) b.turretDelta = static_cast<float>(*n);
+                    b.extra["delta"] = val.summaryStr();
+                } else if (lk == "servonose") {
+                    if (auto n = val.asNum()) b.servoNose = static_cast<float>(*n);
+                    b.extra["servonose"] = val.summaryStr();
+                } else if (lk == "mayfire") {
+                    b.mayFire = val.asBool();
+                    b.extra["mayfire"] = *b.mayFire ? "True" : "False";
                 } else if (lk == "reload") {
                     if (auto n = val.asNum()) b.reload = static_cast<int>(std::llround(*n));
                     b.extra["reload"] = val.summaryStr();
+                } else if (lk == "motorid") {
+                    if (auto n = val.asNum()) b.motorId = static_cast<int>(std::llround(*n));
+                    b.extra["MotorID"] = val.summaryStr();
+                } else if (lk == "startangle") {
+                    if (auto n = val.asNum()) b.startAngle = static_cast<float>(*n);
+                    b.extra["StartAngle"] = val.summaryStr();
+                } else if (lk == "tolerance") {
+                    if (auto n = val.asNum()) b.tolerance = static_cast<float>(*n);
+                    b.extra["Tolerance"] = val.summaryStr();
+                } else if (lk == "beta") {
+                    if (auto n = val.asNum()) b.betaForce = static_cast<float>(*n);
+                    b.extra["beta"] = val.summaryStr();
+                } else if (lk == "tactic") {
+                    b.tactic = val.str;
+                    b.extra["tactic"] = val.str;
                 } else if (lk == "trigger") {
                     b.trigger = val.str;
                     b.extra["trigger"] = val.str;
@@ -738,6 +775,8 @@ void AiData::seedBuiltinProfiles() {
         p.whipZone = "squeeze";
         reg(p);
     }
+    builtinProfileNames_.clear();
+    for (const auto& [k, _] : profiles_) builtinProfileNames_.insert(k);
     builtinProfilesSeeded_ = true;
 }
 
@@ -756,7 +795,16 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
     static const std::regex trigStrRe(R"(\bself\.trigger\s*=\s*['"]([^'"]+)['"])");
     static const std::regex spinspeedRe(R"(\bself\.spinspeed\s*=)");
     static const std::regex inputLitRe(R"(\bself\.Input\s*\(\s*['"]([^'"]+)['"]\s*,)");
+    static const std::regex inputSelfAttrRe(R"(\bself\.Input\s*\(\s*self\.(trigger\d*)\s*,)");
     static const std::regex forSelfAttrRe(R"(\bfor\s+\w+\s+in\s+self\.(triggers?\d*)\s*:)");
+    static const std::regex turnRangeRe(R"(\bself\.turn_range\s*=\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+))");
+    static const std::regex servoRangeRe(R"(\bself\.servo_range\s*=\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+))");
+    static const std::regex deltaRe(R"(\bself\.delta\s*=\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+))");
+    static const std::regex servoNoseRe(R"(\bself\.servoNose\s*=\s*(-?[0-9]+(?:\.[0-9]*)?|-?\.[0-9]+))");
+    static const std::regex funcAliasRe(R"(\bself\.\w+Function\s*=\s*self\.(\w+))");
+    static const std::regex inputOnRe(R"(\bself\.Input\s*\(\s*['"]([^'"]+)['"]\s*,\s*0\s*,\s*(?:100|1)\s*\))");
+    static const std::regex spinRevRe(R"(\bself\.Input\s*\(\s*['"][Ss]pin['"]\s*,\s*0\s*,\s*-100\s*\))");
+    static const std::regex selfTrigAttrRe(R"(\bself\.(triggers?\d*)\b)");
 
     std::vector<fs::path> pyFiles;
     for (const auto& ent : fs::directory_iterator(aiDir, ec)) {
@@ -799,16 +847,12 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
         for (const ClassSlice& cs : slices) {
             if (lowStr(cs.base) == "tactic") continue;  // skip AI.Tactic helper subclasses (e.g. Bee's Ram tactic)
 
-            const std::string lowName = lowStr(cs.name);
-            const bool isBuiltin = profiles_.count(lowName) > 0;
-            AiClassProfile prof = isBuiltin ? profiles_[lowName] : AiClassProfile{};
-            prof.name = cs.name;
-            prof.baseClass = cs.base;
-
             const std::string body = cs.body;
             const std::string lbody = lowStr(body);
 
-            // Detect explicit display `name = "..."` inside class body.
+            // Detect explicit display `name = "..."` inside class body before profile registration
+            // (matches RA2's AI.register(), so e.g. Swarf.py with `class TopPusher` + `name = "Swarf"`
+            // registers strictly under "swarf" and never clobbers TopPusher.py).
             std::string altName;
             {
                 std::istringstream bis(body);
@@ -822,33 +866,40 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
                 }
             }
 
-            // Base tactics
-            if (body.find("Tactics.Engage") != std::string::npos) prof.useEngage = true;
-            if (body.find("Tactics.Charge") != std::string::npos || body.find("Tactics.Ram") != std::string::npos ||
-                body.find("Tactics.Shove") != std::string::npos || body.find("Tactics.ReverseRam") != std::string::npos)
+            const std::string regName = !altName.empty() ? altName : cs.name;
+            const std::string lowReg = lowStr(regName);
+            const bool isBuiltin = builtinProfileNames_.count(lowReg) > 0;
+            AiClassProfile prof = isBuiltin ? profiles_[lowReg] : AiClassProfile{};
+            prof.name = regName;
+            prof.baseClass = cs.base;
+
+            const std::string initBody = extractDefBody(body, "__init__");
+            const std::string& tacticSrc = initBody.empty() ? body : initBody;
+            const std::string actBody = extractDefBody(body, "Activate");
+            const std::string chkBody = extractDefBody(body, "CheckSensors");
+            const std::string tickBody = extractDefBody(body, "Tick");
+            const std::string szeBody = extractDefBody(body, "SmartZoneEvent");
+            const std::string invBody = extractDefBody(body, "InvertHandler");
+
+            // Base tactics (scoped to __init__ so LostComponent fallbacks don't bleed into start tactics)
+            const bool hasEngage = tacticSrc.find("Tactics.Engage") != std::string::npos ||
+                                   tacticSrc.find("FlipperEngage") != std::string::npos ||
+                                   tacticSrc.find("theTactic = \"Engage\"") != std::string::npos ||
+                                   tacticSrc.find("theTactic = 'Engage'") != std::string::npos;
+            if (hasEngage) prof.useEngage = true;
+            const bool tacticArgBranch = tacticSrc.find("'tactic' in args") != std::string::npos ||
+                                         tacticSrc.find("\"tactic\" in args") != std::string::npos;
+            if (!(tacticArgBranch && hasEngage) &&
+                (tacticSrc.find("Tactics.Charge") != std::string::npos ||
+                 tacticSrc.find("Tactics.Ram") != std::string::npos ||
+                 tacticSrc.find("Tactics.Shove") != std::string::npos ||
+                 tacticSrc.find("Tactics.ReverseRam") != std::string::npos)) {
                 prof.useCharge = true;
-            if (body.find("Tactics.Reorient") != std::string::npos) prof.useReorient = true;
-
-            // FBS / spin speed / spin range / spin trigger
-            if (lowName == "fbs" || lowStr(cs.base) == "fbs" || std::regex_search(body, spinspeedRe)) {
-                prof.isFbs = true;
-                prof.isSpinner = true;
             }
-            {
-                std::smatch sm;
-                if (std::regex_search(body, sm, spinRangeRe)) {
-                    prof.isSpinner = true;
-                    prof.defaultSpinRange = static_cast<float>(std::atof(sm[1].str().c_str()));
-                }
-                if (prof.isSpinner && std::regex_search(body, sm, trigStrRe)) {
-                    prof.spinTrigger = lowStr(sm[1].str());
-                }
-                if (std::regex_search(body, sm, reloadRe)) {
-                    prof.defaultReloadTicks = std::atoi(sm[1].str().c_str());
-                }
-            }
+            if (tacticSrc.find("Tactics.Reorient") != std::string::npos) prof.useReorient = true;
+            if (lowReg == "flipper2" || body.find("FlipperEngage") != std::string::npos) prof.isFlipper = true;
 
-            // Collect zone and trigger attributes defined on self.
+            // Collect zone and trigger attributes defined on self before spinTrigger selection.
             std::map<std::string, std::string> zonesByAttr;
             for (std::sregex_iterator it(body.begin(), body.end(), zoneAttrRe), end; it != end; ++it) {
                 zonesByAttr[lowStr((*it)[1].str())] = lowStr((*it)[2].str());
@@ -858,6 +909,59 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
                 const std::string attr = lowStr((*it)[1].str());
                 auto vals = parseStringListExpr((*it)[2].str());
                 if (!vals.empty()) trigsByAttr[attr] = std::move(vals);
+            }
+
+            // FBS / spin speed / spin range / spin trigger
+            if (lowReg == "fbs" || lowReg.rfind("fbs_", 0) == 0 || lowStr(cs.base) == "fbs" ||
+                std::regex_search(body, spinspeedRe) ||
+                body.find("fbs_range") != std::string::npos ||
+                body.find("ThwackLeft") != std::string::npos) {
+                prof.isFbs = true;
+                prof.isSpinner = true;
+            }
+            {
+                std::smatch sm;
+                if (std::regex_search(tacticSrc, sm, turnRangeRe) || std::regex_search(body, sm, turnRangeRe)) {
+                    prof.defaultFbsRange = static_cast<float>(std::atof(sm[1].str().c_str()));
+                }
+                if (std::regex_search(body, sm, spinRangeRe)) {
+                    prof.isSpinner = true;
+                    prof.defaultSpinRange = static_cast<float>(std::atof(sm[1].str().c_str()));
+                }
+                if (prof.isSpinner && zonesByAttr.find("zone") == zonesByAttr.end() &&
+                    std::regex_search(body, sm, trigStrRe)) {
+                    prof.spinTrigger = lowStr(sm[1].str());
+                }
+                if (std::regex_search(body, sm, reloadRe)) {
+                    prof.defaultReloadTicks = std::atoi(sm[1].str().c_str());
+                }
+            }
+
+            // Judge-style servo/thruster hammer AI detection
+            if (lowReg == "judge" ||
+                (body.find("GetMotorAngle") != std::string::npos && lbody.find("\"hammer\"") != std::string::npos)) {
+                prof.isJudge = true;
+                prof.hammerChannel = "hammer";
+                if (prof.defaultReloadTicks <= 0) prof.defaultReloadTicks = 4;
+                prof.useEngage = true;
+                prof.useCharge = false;
+            }
+
+            // LaserGuided-style servo turret AI detection
+            if (!prof.isJudge && body.find("AimTowards") != std::string::npos &&
+                body.find("GetMotorAngle") != std::string::npos &&
+                (lbody.find("'servo'") != std::string::npos || lbody.find("\"servo\"") != std::string::npos)) {
+                prof.isTurret = true;
+                prof.turretServoChannel = "servo";
+                prof.turretFireChannel = "servofire";
+                prof.turretRequiresZone = (tickBody.find("botinzone") != std::string::npos);
+                std::smatch sm;
+                if (std::regex_search(tacticSrc, sm, servoRangeRe))
+                    prof.defaultServoRange = static_cast<float>(std::atof(sm[1].str().c_str()));
+                if (std::regex_search(tacticSrc, sm, deltaRe))
+                    prof.defaultTurretDelta = static_cast<float>(std::atof(sm[1].str().c_str()));
+                if (std::regex_search(tacticSrc, sm, servoNoseRe))
+                    prof.defaultServoNose = static_cast<float>(std::atof(sm[1].str().c_str()));
             }
 
             // Whipper / Frenzy / Topknot detection
@@ -872,14 +976,93 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
                 }
             }
 
-            // CheckSensors & SmartZoneEvent literal zone-input wiring (handles Dual.py, EcoOmni.py, etc.)
-            const std::string chkBody = extractDefBody(body, "CheckSensors");
-            const std::string tickBody = extractDefBody(body, "Tick");
-            const std::string szeBody = extractDefBody(body, "SmartZoneEvent");
+            // Continuous channels enabled once inside Activate() (e.g. EternalFlame, AlcoholicStepfather)
+            if (!actBody.empty()) {
+                for (std::sregex_iterator it(actBody.begin(), actBody.end(), inputOnRe), end; it != end; ++it) {
+                    pushUniqueLow(prof.alwaysOnChannels, (*it)[1].str());
+                }
+            }
+
+            // Inverted analog spin reversal (e.g. Drum, VertSpinner)
+            if (tickBody.find("IsUpsideDown") != std::string::npos && std::regex_search(tickBody, spinRevRe)) {
+                prof.invertReverseSpin = true;
+            }
+
+            // Collect CheckSensors, Tick, plus helper methods assigned via `self.*Function = self.<Method>` (e.g. Arrowhead::Backup)
+            std::vector<std::string> zoneSearchBodies = {chkBody, tickBody};
+            for (std::sregex_iterator it(initBody.begin(), initBody.end(), funcAliasRe), end; it != end; ++it) {
+                const std::string helperBody = extractDefBody(body, (*it)[1].str());
+                if (!helperBody.empty()) zoneSearchBodies.push_back(helperBody);
+            }
+
+            // InvertHandler self-righting channels & invert-only trigger attributes
+            std::set<std::string> invertOnlyTrigAttrs;
+            if (!invBody.empty()) {
+                for (std::sregex_iterator it(invBody.begin(), invBody.end(), forSelfAttrRe), end; it != end; ++it) {
+                    const std::string attr = lowStr((*it)[1].str());
+                    if (auto tit = trigsByAttr.find(attr); tit != trigsByAttr.end()) {
+                        for (const std::string& c : tit->second) pushUniqueLow(prof.srimechTriggers, c);
+                    }
+                }
+                for (std::sregex_iterator it(invBody.begin(), invBody.end(), inputSelfAttrRe), end; it != end; ++it) {
+                    const std::string attr = lowStr((*it)[1].str());
+                    if (auto tit = trigsByAttr.find(attr); tit != trigsByAttr.end()) {
+                        for (const std::string& c : tit->second) pushUniqueLow(prof.srimechTriggers, c);
+                    }
+                }
+                for (std::sregex_iterator it(invBody.begin(), invBody.end(), inputLitRe), end; it != end; ++it) {
+                    pushUniqueLow(prof.srimechTriggers, (*it)[1].str());
+                }
+                // Identify self.triggersN / self.triggerN used exclusively inside InvertHandler (e.g. Arrowhead.triggers2)
+                std::set<std::string> usedOutside;
+                auto collectAttrs = [&](const std::string& blk) {
+                    for (std::sregex_iterator it(blk.begin(), blk.end(), selfTrigAttrRe), end; it != end; ++it) {
+                        usedOutside.insert(lowStr((*it)[1].str()));
+                    }
+                };
+                for (const std::string& blk : zoneSearchBodies) collectAttrs(blk);
+                collectAttrs(szeBody);
+                for (std::sregex_iterator it(invBody.begin(), invBody.end(), selfTrigAttrRe), end; it != end; ++it) {
+                    const std::string attr = lowStr((*it)[1].str());
+                    if (usedOutside.count(attr) != 0) continue;
+                    // Only exclude invert-only trigger attributes that carry self-righting channels (e.g. Arrowhead.triggers2 = ["Srimech"]),
+                    // never weapon triggers reused in InvertHandler (e.g. Flipper2.trigger = "Flip").
+                    auto tit = trigsByAttr.find(attr);
+                    if (tit != trigsByAttr.end() && !tit->second.empty()) {
+                        bool allSrimech = true;
+                        for (const std::string& v : tit->second) {
+                            if (v != "srimech") { allSrimech = false; break; }
+                        }
+                        if (allSrimech) invertOnlyTrigAttrs.insert(attr);
+                    }
+                }
+            }
+
+            // Extra Tick() self-righting channels guarded by `IsUpsideDown()` (e.g. VertSpinner Sriturn, SpinupOmni2 Sridrive, InvertOmni DriveBack)
+            if (!tickBody.empty()) {
+                size_t upPos = 0;
+                const std::string needle = "IsUpsideDown(";
+                while ((upPos = tickBody.find(needle, upPos)) != std::string::npos) {
+                    const size_t preStart = upPos >= 12 ? upPos - 12 : 0;
+                    const std::string pre = tickBody.substr(preStart, upPos - preStart);
+                    if (pre.find("not ") == std::string::npos) {
+                        const std::string sub = tickBody.substr(upPos, std::min<size_t>(220, tickBody.size() - upPos));
+                        for (std::sregex_iterator it(sub.begin(), sub.end(), inputOnRe), end; it != end; ++it) {
+                            const std::string ch = lowStr((*it)[1].str());
+                            if (ch != "spin" && ch != "forward" && ch != "leftright") {
+                                pushUniqueLow(prof.srimechTriggers, ch);
+                            }
+                        }
+                    }
+                    upPos += needle.size();
+                }
+            }
+
+            // CheckSensors / Tick / helper methods literal zone-input wiring (Dual, EcoOmni, TopPusher, Arrowhead, etc.)
             auto findZoneTriggeredInput = [&](const std::string& attrSuffix) -> std::string {
                 // Dual.py pattern: CheckSensors reads GetZoneContents(self.zone1) then calls self.Input("Fire2", 0, 1)
                 const std::string needle = "self.zone" + attrSuffix;
-                for (const std::string& blk : {chkBody, tickBody}) {
+                for (const std::string& blk : zoneSearchBodies) {
                     const size_t zp = blk.find(needle);
                     if (zp != std::string::npos) {
                         const std::string sub = blk.substr(zp, std::min<size_t>(600, blk.size() - zp));
@@ -887,17 +1070,42 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
                         if (std::regex_search(sub, im, inputLitRe)) return lowStr(im[1].str());
                     }
                 }
-                // EcoOmni.py pattern: self.botinzoneN == 1 ... self.Input("Fire2", 0, 1)
-                if (!attrSuffix.empty()) {
-                    const std::string bneedle = "botinzone" + attrSuffix;
-                    for (const std::string& blk : {tickBody, chkBody}) {
-                        const size_t bp = blk.find(bneedle);
-                        if (bp != std::string::npos) {
+                auto searchZoneFlag = [&](const std::string& bn) -> std::string {
+                    for (const std::string& blk : zoneSearchBodies) {
+                        size_t bp = 0;
+                        while ((bp = blk.find(bn, bp)) != std::string::npos) {
+                            const size_t after = bp + bn.size();
+                            if (after < blk.size() && std::isdigit(static_cast<unsigned char>(blk[after]))) {
+                                bp = after;
+                                continue;
+                            }
                             const std::string sub = blk.substr(bp, std::min<size_t>(300, blk.size() - bp));
                             std::smatch im;
                             if (std::regex_search(sub, im, inputLitRe)) return lowStr(im[1].str());
+                            bp = after;
                         }
                     }
+                    return {};
+                };
+                if (!attrSuffix.empty()) {
+                    // EcoOmni.py / Arrowhead.py pattern: self.botinzoneN == 1 ... self.Input("Fire2", 0, 1)
+                    if (std::string r = searchZoneFlag("botinzone" + attrSuffix); !r.empty()) return r;
+                    if (std::string r = searchZoneFlag("compinzone" + attrSuffix); !r.empty()) return r;
+                    // Flipper2.py pattern: SmartZoneEvent `if id == 2:` sets `self.botinzone` (no "2" suffix).
+                    if (attrSuffix == "2") {
+                        const size_t id2Pos = szeBody.find("id == 2");
+                        if (id2Pos != std::string::npos) {
+                            const std::string id2Sub = szeBody.substr(id2Pos, std::min<size_t>(300, szeBody.size() - id2Pos));
+                            if (id2Sub.find("botinzone") != std::string::npos &&
+                                id2Sub.find("botinzone2") == std::string::npos) {
+                                if (std::string r = searchZoneFlag("botinzone"); !r.empty()) return r;
+                            }
+                        }
+                    }
+                } else {
+                    // TopPusher.py pattern: self.compinzone == 1 ... self.Input("Push", 0, 100)
+                    if (std::string r = searchZoneFlag("compinzone"); !r.empty()) return r;
+                    if (std::string r = searchZoneFlag("botinzone"); !r.empty()) return r;
                 }
                 return {};
             };
@@ -906,10 +1114,14 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
             std::vector<AiZoneRule> extractedRules;
             for (const auto& [zAttr, zName] : zonesByAttr) {
                 const std::string suffix = zAttr.size() > 4 ? zAttr.substr(4) : "";  // "" or "1", "2", ...
+                const std::string trigsKey = "triggers" + suffix;
+                const std::string trigKey = "trigger" + suffix;
                 std::vector<std::string> chs;
-                if (auto tit = trigsByAttr.find("triggers" + suffix); tit != trigsByAttr.end()) {
+                if (auto tit = trigsByAttr.find(trigsKey);
+                    tit != trigsByAttr.end() && invertOnlyTrigAttrs.count(trigsKey) == 0) {
                     chs = tit->second;
-                } else if (auto tit2 = trigsByAttr.find("trigger" + suffix); tit2 != trigsByAttr.end()) {
+                } else if (auto tit2 = trigsByAttr.find(trigKey);
+                           tit2 != trigsByAttr.end() && invertOnlyTrigAttrs.count(trigKey) == 0) {
                     chs = tit2->second;
                 } else {
                     const std::string inferred = findZoneTriggeredInput(suffix);
@@ -928,27 +1140,7 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
                 }
             }
 
-            // InvertHandler self-righting channels
-            const std::string invBody = extractDefBody(body, "InvertHandler");
-            if (!invBody.empty()) {
-                for (std::sregex_iterator it(invBody.begin(), invBody.end(), forSelfAttrRe), end; it != end; ++it) {
-                    const std::string attr = lowStr((*it)[1].str());
-                    if (auto tit = trigsByAttr.find(attr); tit != trigsByAttr.end()) {
-                        for (const std::string& c : tit->second) pushUniqueLow(prof.srimechTriggers, c);
-                    }
-                }
-                for (std::sregex_iterator it(invBody.begin(), invBody.end(), inputLitRe), end; it != end; ++it) {
-                    pushUniqueLow(prof.srimechTriggers, (*it)[1].str());
-                }
-            }
-            (void)szeBody;
-            (void)lbody;
-
-            profiles_[lowName] = prof;
-            if (!altName.empty()) {
-                const std::string lalt = lowStr(altName);
-                if (lalt != lowName && profiles_.find(lalt) == profiles_.end()) profiles_[lalt] = prof;
-            }
+            profiles_[lowReg] = prof;
         }
     }
 
@@ -976,6 +1168,33 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
             setOr(prof.isFlipper, base.isFlipper);
             setOr(prof.isPoker, base.isPoker);
             setOr(prof.isFbs, base.isFbs);
+            setOr(prof.isJudge, base.isJudge);
+            setOr(prof.isTurret, base.isTurret);
+            setOr(prof.turretRequiresZone, base.turretRequiresZone);
+            setOr(prof.invertReverseSpin, base.invertReverseSpin);
+
+            if (prof.hammerChannel.empty() && !base.hammerChannel.empty()) {
+                prof.hammerChannel = base.hammerChannel;
+                changed = true;
+            }
+            if (base.isJudge && !prof.isJudge) {
+                prof.defaultMotorId = base.defaultMotorId;
+                prof.defaultStartAngle = base.defaultStartAngle;
+                prof.defaultTolerance = base.defaultTolerance;
+                changed = true;
+            }
+            if (base.isTurret && !prof.isTurret) {
+                prof.turretServoChannel = base.turretServoChannel;
+                prof.turretFireChannel = base.turretFireChannel;
+                prof.defaultServoRange = base.defaultServoRange;
+                prof.defaultTurretDelta = base.defaultTurretDelta;
+                prof.defaultServoNose = base.defaultServoNose;
+                changed = true;
+            }
+            if (base.isFbs && !prof.isFbs) {
+                prof.defaultFbsRange = base.defaultFbsRange;
+                changed = true;
+            }
 
             if (prof.spinTrigger.empty() && !base.spinTrigger.empty()) {
                 prof.spinTrigger = base.spinTrigger;
@@ -1009,6 +1228,11 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
                 const size_t before = prof.srimechTriggers.size();
                 pushUniqueLow(prof.srimechTriggers, st);
                 if (prof.srimechTriggers.size() != before) changed = true;
+            }
+            for (const std::string& ao : base.alwaysOnChannels) {
+                const size_t before = prof.alwaysOnChannels.size();
+                pushUniqueLow(prof.alwaysOnChannels, ao);
+                if (prof.alwaysOnChannels.size() != before) changed = true;
             }
         }
         if (!changed) break;

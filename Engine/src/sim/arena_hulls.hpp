@@ -279,4 +279,127 @@ inline std::vector<PhysicsWorld::HullPart> buildDynamicArenaHulls(
     return out;
 }
 
+// Seals two modeling defects in lt_rwarena/rwarena.gmf's arena_collision mesh (Jolt Y-up space):
+//  1) All 12 North/South wall panels (z = +/-15.92..16.40) float at y = 0.024 above the y = 0 floor,
+//     allowing 4.7 mm dragging skirts (Shogun, UnDeadbeat) to wedge into the 2.4 cm undercut slot.
+//  2) 18 vertical gaps (14.5-19.3 cm wide) sit between adjacent perimeter wall panels on all 4 sides.
+// Snaps the floating North/South wall bottoms down to y = 0.0 and emits inward-facing quads across
+// the panel-to-panel gaps so thin skirts slide cleanly without snagging.
+inline void patchRwarenaWallSeams(std::vector<float>& verts, std::vector<std::uint32_t>& idx) {
+    if (verts.empty() || idx.empty()) return;
+    for (size_t i = 0; i + 2 < verts.size(); i += 3) {
+        float& y = verts[i + 1];
+        const float z = verts[i + 2];
+        if (y > 0.01f && y < 0.035f && std::fabs(z) > 15.8f) {
+            y = 0.0f;
+        }
+    }
+    auto emitQuad = [&](V3 a, V3 b, V3 c, V3 d) {
+        const std::uint32_t base = static_cast<std::uint32_t>(verts.size() / 3);
+        verts.insert(verts.end(), {a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, d.x, d.y, d.z});
+        idx.insert(idx.end(), {base + 0, base + 1, base + 2, base + 0, base + 2, base + 3});
+    };
+    // North/South walls (z = +/-15.920, y = 0..2.220)
+    constexpr float kZGaps[5][2] = {
+        {-13.529f, -13.367f},
+        { -6.802f,  -6.656f},
+        { -0.091f,   0.091f},
+        {  6.656f,   6.802f},
+        { 13.367f,  13.529f},
+    };
+    for (const auto& g : kZGaps) {
+        const float x0 = g[0], x1 = g[1];
+        // Z+ inward normal (-Z)
+        emitQuad({x0, 0.f, 15.920f}, {x0, 2.220f, 15.920f}, {x1, 2.220f, 15.920f}, {x1, 0.f, 15.920f});
+        // Z- inward normal (+Z)
+        emitQuad({x0, 0.f, -15.920f}, {x1, 0.f, -15.920f}, {x1, 2.220f, -15.920f}, {x0, 2.220f, -15.920f});
+    }
+    // East/West walls (x = +/-19.935, y = 0..2.196)
+    constexpr float kXGaps[4][2] = {
+        {-8.110f, -7.956f},
+        {-4.121f, -3.975f},
+        { 3.975f,  4.120f},
+        { 7.956f,  8.149f},
+    };
+    for (const auto& g : kXGaps) {
+        const float z0 = g[0], z1 = g[1];
+        // X+ inward normal (-X)
+        emitQuad({19.935f, 0.f, z0}, {19.935f, 0.f, z1}, {19.935f, 2.196f, z1}, {19.935f, 2.196f, z0});
+        // X- inward normal (+X)
+        emitQuad({-19.935f, 0.f, z0}, {-19.935f, 2.196f, z0}, {-19.935f, 2.196f, z1}, {-19.935f, 0.f, z1});
+    }
+}
+
+// Identifies Battlebox (BATTLEBOX_2_0/arena.gmf) across DSL 2.1 / 2.2 / 2.6 / Starcore / NAR AI.
+inline bool isBattleboxArenaPath(const std::string& path) {
+    std::string low = path;
+    for (char& c : low) {
+        if (c == '\\') c = '/';
+        else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return low.find("battlebox_2_0") != std::string::npos && low.find("arena.gmf") != std::string::npos;
+}
+
+// Fixes authoring bugs strictly in BATTLEBOX_2_0/arena.gmf:
+//  1) hammerhinge3 & hammerhinge4 had copy-pasted b1="Box252" instead of their actual overlapping
+//     static pedestals ("Box254" for Box178, "Box256" for Box40), causing hammers 3 & 4 to jam permanently.
+//  2) Projects distant hinge anchor points onto the hinge line closest to the child body's center.
+//     In Battlebox, Hinge01/02 and saw_hinge..05 place `hg.point` 62.4-65.3 m *along* the hinge axis
+//     (true perpendicular radius R_perp is only 1.55-1.65 m!). Sliding the anchor along the axis leaves
+//     the exact hinge geometry and flip arc 100% identical to DSL while eliminating massive lever-arm
+//     solver drift, plate wobble, and floating/misaligned killsaws.
+inline void patchBattleboxHinges(std::vector<GmfHinge>& hinges, const std::vector<GmfObject>& objects,
+                                 const std::vector<GmfBodyTm>& bodies) {
+    auto ieq = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) return false;
+        }
+        return true;
+    };
+    auto findChildCom = [&](const std::string& bodyName, Vec3& outCom) -> bool {
+        const Mat4* bodyTm = nullptr;
+        for (const GmfBodyTm& b : bodies) {
+            if (ieq(b.name, bodyName)) { bodyTm = &b.tm; break; }
+        }
+        if (!bodyTm) return false;
+        for (const GmfObject& o : objects) {
+            if ((o.type == 2 || o.type == 24) && !o.mesh.verts.empty() && ieq(o.name, bodyName)) {
+                double sx = 0.0, sy = 0.0, sz = 0.0;
+                for (const Vec3& v : o.mesh.verts) {
+                    sx += v.x * bodyTm->m[0][0] + v.y * bodyTm->m[1][0] + v.z * bodyTm->m[2][0] + bodyTm->m[3][0];
+                    sy += v.x * bodyTm->m[0][1] + v.y * bodyTm->m[1][1] + v.z * bodyTm->m[2][1] + bodyTm->m[3][1];
+                    sz += v.x * bodyTm->m[0][2] + v.y * bodyTm->m[1][2] + v.z * bodyTm->m[2][2] + bodyTm->m[3][2];
+                }
+                const double inv = 1.0 / static_cast<double>(o.mesh.verts.size());
+                outCom = {static_cast<float>(sx * inv), static_cast<float>(sy * inv), static_cast<float>(sz * inv)};
+                return true;
+            }
+        }
+        outCom = {bodyTm->m[3][0], bodyTm->m[3][1], bodyTm->m[3][2]};
+        return true;
+    };
+
+    for (GmfHinge& hg : hinges) {
+        std::string low = hg.name;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (low == "hammerhinge3" && hg.b1 == "Box252") hg.b1 = "Box254";
+        else if (low == "hammerhinge4" && hg.b1 == "Box252") hg.b1 = "Box256";
+
+        const float axLen = std::sqrt(hg.axis.x * hg.axis.x + hg.axis.y * hg.axis.y + hg.axis.z * hg.axis.z);
+        if (axLen < 1e-6f) continue;
+        const Vec3 ax{hg.axis.x / axLen, hg.axis.y / axLen, hg.axis.z / axLen};
+        Vec3 com{};
+        if (!findChildCom(hg.b2, com)) continue;
+        const float dx = com.x - hg.point.x;
+        const float dy = com.y - hg.point.y;
+        const float dz = com.z - hg.point.z;
+        const float proj = dx * ax.x + dy * ax.y + dz * ax.z;
+        if (std::fabs(proj) > 0.5f) {
+            hg.point = {hg.point.x + ax.x * proj, hg.point.y + ax.y * proj, hg.point.z + ax.z * proj};
+        }
+    }
+}
+
 }  // namespace ra2::sim

@@ -152,7 +152,8 @@ struct ComponentGizmoFrame {
 
 ComponentGizmoFrame computeComponentGizmoFrame(const Bot& bot,
                                                const AssembledBot& assembled,
-                                               int compIdx);
+                                               int compIdx,
+                                               const ComponentCatalog* catalog = nullptr);
 
 struct SubtreeTransformPreview {
     bool valid = false;

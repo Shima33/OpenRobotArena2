@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,13 +35,28 @@ struct AiClassProfile {
     bool isFlipper = false;
     bool isPoker = false;
     bool isFbs = false;
+    bool isJudge = false;
+    bool isTurret = false;
+    bool turretRequiresZone = false;
+    std::string turretServoChannel = "servo";
+    std::string turretFireChannel = "servofire";
+    float defaultServoRange = 3.5f;
+    float defaultTurretDelta = 0.2f;
+    float defaultServoNose = 1.0f;
+    float defaultFbsRange = 3.0f;
+    bool invertReverseSpin = false;
     std::string spinTrigger = "spin";
     float defaultSpinRange = 3.0f;
     std::string whipZone = "whipzone";
     std::string whipChannel;           // e.g. "hammer" for Frenzy-style analog weapon whip
+    std::string hammerChannel;         // e.g. "hammer" for Judge-style servo/hammer AI
+    int defaultMotorId = 8;
+    float defaultStartAngle = 3.1415927f;
+    float defaultTolerance = 3.1415927f / 8.f;
     int defaultReloadTicks = 0;
     std::vector<AiZoneRule> zoneRules;
-    std::vector<std::string> srimechTriggers;  // lowercase self-righting channels from InvertHandler
+    std::vector<std::string> srimechTriggers;  // lowercase self-righting channels from InvertHandler / Tick
+    std::vector<std::string> alwaysOnChannels; // lowercase continuous channels activated in Activate()
 };
 
 struct BotBinding {
@@ -50,7 +66,12 @@ struct BotBinding {
     bool invertible = false;
     bool car = false;
     std::optional<float> radius, topSpeed, throttle, turn, turnSpeed, range;
+    std::optional<float> fbsRange, chaseTime, servoRange, turretDelta, servoNose;
+    std::optional<bool> clockwise, mayFire;
     std::optional<int> reload;
+    std::optional<int> motorId;
+    std::optional<float> startAngle, tolerance, betaForce;
+    std::string tactic;
     std::string trigger, zone, whip;
     std::vector<std::string> triggers;
     std::vector<int> weapons;  // component indices (informational only: RA2 never disables attacks on weapon loss)
@@ -95,6 +116,7 @@ private:
     std::map<std::pair<int, int>, BotBinding> bindings_;
     std::map<std::string, BotBinding> bindingsByName_;
     std::map<std::string, AiClassProfile> profiles_;
+    std::set<std::string> builtinProfileNames_;
     bool builtinProfilesSeeded_ = false;
     std::map<std::string, bool> invertibleByName_;
     std::map<std::string, bool> carByName_;

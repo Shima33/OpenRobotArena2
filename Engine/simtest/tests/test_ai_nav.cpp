@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@
 
 using namespace ra2::sim;
 using ra2::test::fmtNote;
+using ra2::test::ScopedTempDir;
 
 RA2_TEST(ai, hazard_avoidance, Unit) {
     const std::vector<botai::HazardZone> hazards = {{{-2.f, -1.f}, {2.f, 1.f}}};
@@ -223,7 +225,61 @@ RA2_TEST(ai, rumble_spawns, Unit) {
     for (const auto& sp : capped) {
         RA2_CHECK_LE(std::hypot(sp.x, sp.z), 30.01f);
     }
-    ctx.setNote(fmtNote("total=%zu capped=%zu upper=%d", spawns.size(), capped.size(), hasUpperLayer ? 1 : 0));
+
+    const auto classicPasses = botai::buildRumbleSpawnPasses(1.5f);
+    RA2_REQUIRE_EQ(classicPasses.size(), size_t{3});
+    RA2_CHECK_NEAR(classicPasses[0].minSpacing, 2.50f, 1e-4f);
+    RA2_CHECK_NEAR(classicPasses[0].flatRadius, 1.50f, 1e-4f);
+    RA2_CHECK_NEAR(classicPasses[1].minSpacing, 2.15f, 1e-4f);
+    RA2_CHECK_NEAR(classicPasses[1].flatRadius, 1.275f, 1e-4f);
+    RA2_CHECK_NEAR(classicPasses[2].minSpacing, 1.85f, 1e-4f);
+    RA2_CHECK_NEAR(classicPasses[2].flatRadius, 1.08f, 1e-4f);
+
+    const auto wide6Passes = botai::buildRumbleSpawnPasses(6.0f);
+    RA2_REQUIRE_EQ(wide6Passes.size(), size_t{2});
+    RA2_CHECK_NEAR(wide6Passes[0].minSpacing, 12.0f, 1e-4f);
+    RA2_CHECK_NEAR(wide6Passes[0].flatRadius, 6.0f, 1e-4f);
+    RA2_CHECK_NEAR(wide6Passes[1].minSpacing, 9.9f, 1e-4f);
+    RA2_CHECK_NEAR(wide6Passes[1].flatRadius, 6.0f, 1e-4f);
+
+    const auto wide10Passes = botai::buildRumbleSpawnPasses(10.0f);
+    RA2_REQUIRE_EQ(wide10Passes.size(), size_t{2});
+    RA2_CHECK_NEAR(wide10Passes[0].minSpacing, 20.0f, 1e-4f);
+    RA2_CHECK_NEAR(wide10Passes[0].flatRadius, 10.0f, 1e-4f);
+    RA2_CHECK_NEAR(wide10Passes[1].minSpacing, 16.5f, 1e-4f);
+    RA2_CHECK_NEAR(wide10Passes[1].flatRadius, 10.0f, 1e-4f);
+
+    std::vector<botai::NavPoint> wideSeed = {{-5.f, 0.f, -5.f}, {5.f, 0.f, -5.f}, {5.f, 0.f, 5.f}, {-5.f, 0.f, 5.f}};
+    const size_t stockCount = wideSeed.size();
+    const auto widePass1 = bg.computeRumbleSpawns(
+        wideSeed, wide6Passes[0].minSpacing, wide6Passes[0].flatRadius,
+        [&](float x, float y, float z) {
+            return !bw.hasStaticOverlapCylinder({x, y + 0.625f, z}, wide6Passes[0].flatRadius, 0.425f);
+        },
+        40.f);
+    for (size_t i = stockCount; i < widePass1.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            RA2_CHECK_GE(std::hypot(widePass1[i].x - widePass1[j].x, widePass1[i].z - widePass1[j].z),
+                         12.0f - 1e-3f);
+        }
+    }
+    const auto widePass2 = bg.computeRumbleSpawns(
+        widePass1, wide6Passes[1].minSpacing, wide6Passes[1].flatRadius,
+        [&](float x, float y, float z) {
+            return !bw.hasStaticOverlapCylinder({x, y + 0.625f, z}, wide6Passes[1].flatRadius, 0.425f);
+        },
+        40.f);
+    RA2_CHECK_GT(widePass2.size(), stockCount);
+    for (size_t i = stockCount; i < widePass2.size(); ++i) {
+        RA2_CHECK_LE(std::fabs(widePass2[i].x), 39.01f);
+        RA2_CHECK_LE(std::fabs(widePass2[i].z), 39.01f);
+        for (size_t j = 0; j < i; ++j) {
+            RA2_CHECK_GE(std::hypot(widePass2[i].x - widePass2[j].x, widePass2[i].z - widePass2[j].z),
+                         9.9f - 1e-3f);
+        }
+    }
+    ctx.setNote(fmtNote("total=%zu capped=%zu wide6=%zu upper=%d",
+                        spawns.size(), capped.size(), widePass2.size(), hasUpperLayer ? 1 : 0));
 }
 
 RA2_TEST(ai, koth_ai, Unit) {
@@ -435,6 +491,70 @@ RA2_TEST(ai, camera_director, Unit) {
               ((cin.focusPrimary == 0 && cin.focusSecondary == 1) ||
                (cin.focusPrimary == 1 && cin.focusSecondary == 0)));
 
+    // Verify world-space rail shots on stationary bots: displacement, crane rise, and wall clearance.
+    cin.reset();
+    bots[0].vel = {};
+    bots[1].vel = {};
+    bots[2].vel = {};
+    int railKindsSeen = 0;
+    bool seenDolly = false, seenCrane = false, seenFlyby = false, seenBridge = false;
+    float cinClock = 1.0f;
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        cin.requestManualCut();
+        const CamPose p0 = cin.update(bots, cinClock, 0.016f, true, 0.0f, -5.0f, {}, nullptr);
+        cinClock += 0.016f;
+        RA2_CHECK(isFinitePose(p0));
+        RA2_CHECK_GE(p0.pos.y, 0.28f);
+        if (!cin.shotUsesRail) continue;
+
+        RA2_CHECK_LE(p0.pos.y, 2.2f);
+        const auto startKind = cin.shotKind;
+        CamPose pCur = p0;
+        const int maxSteps = std::max(1, static_cast<int>((cin.shotDuration - 0.15f) / 0.05f));
+        for (int step = 0; step < maxSteps; ++step) {
+            cinClock += 0.05f;
+            pCur = cin.update(bots, cinClock, 0.05f, true, 0.0f, -5.0f, {}, nullptr);
+            RA2_CHECK(isFinitePose(pCur));
+            RA2_CHECK_GE(pCur.pos.y, 0.28f);
+        }
+        RA2_CHECK(cin.shotKind == startKind);
+        const float disp = std::sqrt((pCur.pos.x - p0.pos.x) * (pCur.pos.x - p0.pos.x) +
+                                     (pCur.pos.y - p0.pos.y) * (pCur.pos.y - p0.pos.y) +
+                                     (pCur.pos.z - p0.pos.z) * (pCur.pos.z - p0.pos.z));
+        RA2_CHECK_GT(disp, 1.5f);
+
+        if (cin.shotKind == CinematicDirector::ShotKind::DollyTrack && !seenDolly) {
+            seenDolly = true; ++railKindsSeen;
+            const float d0 = std::hypot(p0.pos.x - p0.target.x, p0.pos.z - p0.target.z);
+            const float d1 = std::hypot(pCur.pos.x - pCur.target.x, pCur.pos.z - pCur.target.z);
+            const float lat = std::hypot(pCur.pos.x - p0.pos.x, pCur.pos.z - p0.pos.z);
+            RA2_CHECK(lat > 1.5f || std::fabs(d1 - d0) > 0.3f);
+        } else if (cin.shotKind == CinematicDirector::ShotKind::CraneReveal && !seenCrane) {
+            seenCrane = true; ++railKindsSeen;
+            RA2_CHECK_GT(pCur.pos.y - p0.pos.y, 0.8f);
+        } else if (cin.shotKind == CinematicDirector::ShotKind::FlybyPass && !seenFlyby) {
+            seenFlyby = true; ++railKindsSeen;
+            const float lat = std::hypot(pCur.pos.x - p0.pos.x, pCur.pos.z - p0.pos.z);
+            RA2_CHECK_GT(lat, 1.5f);
+        } else if (cin.shotKind == CinematicDirector::ShotKind::RackPanBridge && !seenBridge) {
+            seenBridge = true; ++railKindsSeen;
+        }
+    }
+    RA2_CHECK_GE(railKindsSeen, 2);
+
+    // Ensure a rail shot with +Z wall blocking stays clear of the wall.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        cin.requestManualCut();
+        const CamPose pWall = cin.update(bots, cinClock, 0.1f, true, 0.0f, -5.0f, {}, blockPlusZ);
+        cinClock += 0.1f;
+        RA2_CHECK(isFinitePose(pWall));
+        RA2_CHECK_GE(pWall.pos.y, 0.28f);
+        if (cin.shotUsesRail) {
+            RA2_CHECK_LE(pWall.pos.z - bots[cin.focusPrimary].pos.z, cin.shotDist * 0.45f);
+            break;
+        }
+    }
+
     FreeCameraState freeC;
     freeC.initFromPose({10.f, 5.f, 10.f}, {0.f, 2.f, 0.f});
     const CamPose f0 = freeC.pose();
@@ -446,6 +566,70 @@ RA2_TEST(ai, camera_director, Unit) {
     RA2_CHECK(isFinitePose(f0) && isFinitePose(fFly));
     RA2_CHECK_GT(dotDir, 0.9995f);
     RA2_CHECK_LT(fFly.pos.y, -10.f);
+
+    std::vector<BotKinematics> heliBots = bots;
+    BotKinematics farBot{};
+    farBot.slot = 3;
+    farBot.pos = {45.f, 0.2f, 45.f};
+    farBot.loaded = true;
+    heliBots.push_back(farBot);
+
+    HelicopterCameraState heli;
+    const CamPose h0 = heli.update(heliBots, 0.016f, true, 0.0f, -5.0f, {0.f, 0.25f, 0.f}, 14.f, nullptr);
+    RA2_CHECK(isFinitePose(h0));
+    RA2_CHECK_GE(h0.pos.y, 8.0f);
+    RA2_CHECK_LE(h0.pos.y, 15.0f);
+    RA2_CHECK_GE(heli.focusPrimary, 0);
+    RA2_CHECK_LE(heli.focusPrimary, 2);
+    if (heli.focusPaired) {
+        RA2_CHECK_GE(heli.focusSecondary, 0);
+        RA2_CHECK_LE(heli.focusSecondary, 2);
+    }
+    RA2_CHECK_LT(std::hypot(h0.target.x, h0.target.z), 6.f);
+    RA2_CHECK_NEAR(h0.fovy, 42.f, 1e-4f);
+    RA2_CHECK_NEAR(std::sqrt(h0.up.x * h0.up.x + h0.up.y * h0.up.y + h0.up.z * h0.up.z), 1.f, 1e-4f);
+    RA2_CHECK_GT(h0.up.y, 0.f);
+    const Vec3 h0Fwd = normalize3({h0.target.x - h0.pos.x, h0.target.y - h0.pos.y, h0.target.z - h0.pos.z});
+    RA2_CHECK_NEAR(h0Fwd.x * h0.up.x + h0Fwd.y * h0.up.y + h0Fwd.z * h0.up.z, 0.f, 1e-4f);
+
+    CamPose hPrev = h0, h1 = h0;
+    float maxStepJump = 0.f;
+    for (int step = 0; step < 100; ++step) {
+        h1 = heli.update(heliBots, 0.05f, true, 0.0f, -5.0f, {0.f, 0.25f, 0.f}, 14.f, nullptr);
+        RA2_CHECK(isFinitePose(h1));
+        RA2_CHECK_GE(h1.pos.y, 8.0f);
+        const float jump = std::sqrt((h1.pos.x - hPrev.pos.x) * (h1.pos.x - hPrev.pos.x) +
+                                     (h1.pos.y - hPrev.pos.y) * (h1.pos.y - hPrev.pos.y) +
+                                     (h1.pos.z - hPrev.pos.z) * (h1.pos.z - hPrev.pos.z));
+        maxStepJump = std::max(maxStepJump, jump);
+        hPrev = h1;
+    }
+    RA2_CHECK_GT(std::hypot(h1.pos.x - h0.pos.x, h1.pos.z - h0.pos.z), 2.0f);
+    RA2_CHECK_LT(maxStepJump, 0.5f);
+
+    auto ceilingAt8 = [](Vec3, Vec3, float) { return 8.0f; };
+    CamPose hCeil = h1;
+    for (int step = 0; step < 30; ++step) {
+        hCeil = heli.update(heliBots, 0.05f, true, 0.0f, -5.0f, {0.f, 0.25f, 0.f}, 14.f, ceilingAt8);
+    }
+    RA2_CHECK(isFinitePose(hCeil));
+    RA2_CHECK_LT(hCeil.pos.y, 8.5f);
+    RA2_CHECK_GE(hCeil.pos.y, 2.5f);
+
+    heli.nextPass();
+    const CamPose hNext = heli.update(heliBots, 0.016f, true, 0.0f, -5.0f, {0.f, 0.25f, 0.f}, 14.f, nullptr);
+    RA2_CHECK(isFinitePose(hNext));
+    RA2_CHECK_GT(std::hypot(hNext.pos.x - h1.pos.x, hNext.pos.z - h1.pos.z), 1.5f);
+
+    heli.setTarget(3);
+    CamPose hFar = hNext;
+    for (int step = 0; step < 80; ++step) {
+        hFar = heli.update(heliBots, 0.05f, true, 0.0f, -5.0f, {0.f, 0.25f, 0.f}, 14.f, nullptr);
+    }
+    RA2_CHECK(isFinitePose(hFar));
+    RA2_CHECK_EQ(heli.focusPrimary, 3);
+    RA2_CHECK(!heli.focusPaired);
+    RA2_CHECK_LT(std::hypot(hFar.target.x - 45.f, hFar.target.z - 45.f), 1.5f);
 
     const auto orbUneven = computeOrbitFrame({{6.f, 0.f, 0.f}, {6.f, 0.f, 1.f}, {6.f, 0.f, -1.f}, {-6.f, 0.f, 0.f}}, 20.f);
     const auto orbTier = computeOrbitFrame({{0.f, 0.f, -4.f}, {0.f, 4.f, 4.f}}, 20.f);
@@ -581,4 +765,392 @@ RA2_TEST(integration, ai_packs, StockAssets) {
     }
 
     ctx.setNote(fmtNote("stock=%d dsl=%d starcore=%d(%d prof)", stockBinds, dslBinds, starBinds, starProfs));
+}
+
+RA2_TEST(ai, judge_profile_and_bindings, Unit) {
+    namespace fs = std::filesystem;
+    constexpr float kPi = 3.14159265f;
+
+    // 1. Synthetic unit check for Judge-style binding keys and AI profile detection.
+    {
+        ScopedTempDir tmp("judgeai");
+        const fs::path pyBind = tmp / "Bindings.py";
+        {
+            std::ofstream f(pyBind);
+            f << "list = []\n";
+            f << "list.append((\"SynthJudge\",\"Judge\",{'MotorID':45,'StartAngle':-math.pi/2,'Tolerance':math.pi/4,'reload':8,'beta':-64000,'tactic':\"Charge\",'weapons':(46,)}))\n";
+        }
+        const fs::path pyClass = tmp / "Judge.py";
+        {
+            std::ofstream f(pyClass);
+            f << "class Judge(AI.SuperAI):\n";
+            f << "    def __init__(self, **args):\n";
+            f << "        self.reloadDelay = 4\n";
+            f << "    def Tick(self):\n";
+            f << "        if abs(self.GetMotorAngle(self.motor) - self.startangle) > self.tolerance:\n";
+            f << "            self.Input(\"Hammer\", 0, -100)\n";
+        }
+        ra2::AiData ai;
+        RA2_REQUIRE(ai.loadBindingsPy(pyBind.string()));
+        ai.loadAiScripts(tmp.path().string());
+        const auto* pj = ai.profileFor("Judge");
+        RA2_REQUIRE(pj != nullptr);
+        RA2_CHECK(pj->isJudge);
+        RA2_CHECK_EQ(pj->hammerChannel, std::string("hammer"));
+        RA2_CHECK_EQ(pj->defaultReloadTicks, 4);
+        const auto* b = ai.bindingFor("", "SynthJudge");
+        RA2_REQUIRE(b != nullptr);
+        RA2_REQUIRE(b->motorId.has_value() && b->startAngle.has_value() && b->tolerance.has_value() && b->betaForce.has_value() && b->reload.has_value());
+        RA2_CHECK_EQ(*b->motorId, 45);
+        RA2_CHECK_NEAR(*b->startAngle, -kPi * 0.5f, 1e-3f);
+        RA2_CHECK_NEAR(*b->tolerance, kPi * 0.25f, 1e-3f);
+        RA2_CHECK_EQ(*b->reload, 8);
+        RA2_CHECK_NEAR(*b->betaForce, -64000.f, 1e-1f);
+        RA2_CHECK_EQ(b->tactic, std::string("Charge"));
+    }
+
+    // 2. Live DSL 2.2 Judge.py + all 5 Bindings.py entries.
+    const fs::path dsl22Ai = ctx.env.repoRoot / "DSL 2.2 Reference" / "AI";
+    int dsl22Checked = 0;
+    if (fs::is_regular_file(dsl22Ai / "Bindings.py") && fs::is_regular_file(dsl22Ai / "Judge.py")) {
+        ra2::AiData ai;
+        RA2_REQUIRE(ai.loadBindingsPy((dsl22Ai / "Bindings.py").string()));
+        ai.loadAiScripts(dsl22Ai.string());
+        const auto* pj = ai.profileFor("Judge");
+        RA2_REQUIRE(pj != nullptr);
+        RA2_CHECK(pj->isJudge);
+        RA2_CHECK_EQ(pj->hammerChannel, std::string("hammer"));
+        RA2_CHECK_EQ(pj->defaultReloadTicks, 4);
+
+        const auto* beta = ai.bindingFor("", "Beta");
+        const auto* judge = ai.bindingFor("", "The Judge");
+        const auto* ok = ai.bindingFor("", "OverKill");
+        const auto* tdd = ai.bindingFor("", "That Darn Dustpan!");
+        const auto* fz = ai.bindingFor("", "frenZy");
+        RA2_REQUIRE(beta && judge && ok && tdd && fz);
+
+        RA2_CHECK(beta->ai == "Judge" && beta->motorId && *beta->motorId == 1 && beta->reload && *beta->reload == 5);
+        RA2_CHECK(beta->startAngle && std::fabs(*beta->startAngle - (-0.6f * kPi)) < 1e-3f);
+        RA2_CHECK(beta->betaForce && std::fabs(*beta->betaForce - (-64000.f)) < 1.f);
+
+        RA2_CHECK(judge->ai == "Judge" && judge->motorId && *judge->motorId == 45 && judge->reload && *judge->reload == 8);
+        RA2_CHECK(judge->startAngle && std::fabs(*judge->startAngle - (-0.5f * kPi)) < 1e-3f);
+        RA2_CHECK_EQ(judge->tactic, std::string("Charge"));
+
+        RA2_CHECK(ok->ai == "Judge" && ok->motorId && *ok->motorId == 6 && ok->reload && *ok->reload == 4 && ok->invertible);
+        RA2_CHECK(ok->startAngle && std::fabs(*ok->startAngle - (0.5f * kPi)) < 1e-3f);
+
+        RA2_CHECK(tdd->ai == "Judge" && tdd->motorId && *tdd->motorId == 13 && tdd->reload && *tdd->reload == 32);
+        RA2_CHECK(tdd->startAngle && std::fabs(*tdd->startAngle - (0.5f * kPi)) < 1e-3f);
+
+        RA2_CHECK(fz->ai == "Judge" && fz->motorId && *fz->motorId == 5);
+        RA2_CHECK(fz->startAngle && std::fabs(*fz->startAngle - (0.6f * kPi)) < 1e-3f);
+        dsl22Checked = 5;
+    }
+
+    ctx.setNote(fmtNote("unit ok; dsl22 bots=%d", dsl22Checked));
+}
+
+RA2_TEST(ai, wide_bot_wall_clearance_and_unhook, Unit) {
+    // 1. Flat 18x18 arena with a central pillar wall x in [-1.0, 1.0], z in [-2.5, 2.5].
+    botai::NavGrid nav;
+    auto rayAll = [](float, float, float, float, float, float) {
+        return std::vector<botai::NavHit>{{0.f, 1.f, 0.f, 0.f}};
+    };
+    auto segHitsPillar = [](float x0, float z0, float x1, float z1) {
+        float t0 = 0.f, t1 = 1.f;
+        const float dx = x1 - x0, dz = z1 - z0;
+        auto clip = [&](float p, float q) {
+            if (std::fabs(p) < 1e-6f) return q >= 0.f;
+            const float r = q / p;
+            if (p < 0.f) { if (r > t1) return false; if (r > t0) t0 = r; }
+            else         { if (r < t0) return false; if (r < t1) t1 = r; }
+            return true;
+        };
+        return clip(-dx, x0 - (-1.0f)) && clip(dx, 1.0f - x0) &&
+               clip(-dz, z0 - (-2.5f)) && clip(dz, 2.5f - z0);
+    };
+    auto rayWall = [&](float x0, float, float z0, float x1, float, float z1) {
+        return segHitsPillar(x0, z0, x1, z1);
+    };
+    nav.build(-9.f, 9.f, -1.f, 3.f, -9.f, 9.f, -5.f, {{-5.f, 0.f, 0.f}}, {}, {}, rayAll, rayWall);
+    RA2_REQUIRE(!nav.empty());
+
+    auto minClearanceAlong = [&](const std::vector<botai::NavPoint>& path) {
+        int minC = 999;
+        for (const auto& pt : path) {
+            const int ni = nav.findNearestNode(pt.x, pt.y, pt.z);
+            if (ni >= 0) minC = std::min(minC, nav.nodes[ni].clearance);
+        }
+        return minC;
+    };
+    const auto pNarrow = nav.findPath(-4.5f, 0.f, 0.5f, 4.5f, 0.f, 0.5f, 1);
+    const auto pWide = nav.findPath(-4.5f, 0.f, 0.5f, 4.5f, 0.f, 0.5f, 3);
+    RA2_REQUIRE(!pNarrow.empty());
+    RA2_REQUIRE(!pWide.empty());
+    const int minCNarrow = minClearanceAlong(pNarrow);
+    const int minCWide = minClearanceAlong(pWide);
+    RA2_CHECK_GT(minCWide, minCNarrow);
+
+    // 2. wallEscapeDir next to the left face of the pillar (x ~ -1.3) points in -X (away from wall).
+    const int nearWallIdx = nav.findNearestNode(-1.4f, 0.f, 0.f);
+    RA2_REQUIRE_GE(nearWallIdx, 0);
+    float ex = 0.f, ez = 0.f;
+    RA2_REQUIRE(nav.wallEscapeDir(nearWallIdx, ex, ez));
+    RA2_CHECK_LT(ex, -0.7f);
+
+    // 3. Wide bot Brain (bodyRadius = 2.4 m) stalled next to the pillar triggers early wall-unhook (< 1.0 s).
+    botai::Params bp;
+    bp.bodyRadius = 2.4f;
+    bp.radius = 0.1f;
+    bp.topSpeed = 12.f;
+    bp.maxThrottle = 100.f;
+    bp.maxTurn = 60.f;
+    botai::Brain brain("Omni", bp);
+    const std::vector<botai::Enemy> enemies = {{1, {5.f, 0.f}, false, 0.f}};
+
+    botai::Self self;
+    self.pos = {-1.4f, 0.f};
+    self.fwd = {1.f, 0.f};
+    self.speed = 0.05f;
+    self.yawRate = 0.05f;
+    self.immobileFor = -1.f;
+    self.y = 0.f;
+
+    bool unhooked = false;
+    float unhookT = -1.f;
+    float unhookThrottle = 0.f;
+    constexpr float kDt = 1.f / 60.f;
+    for (int i = 0; i < 66; ++i) {
+        self.time = static_cast<float>(i) * kDt;
+        const auto o = brain.step(kDt, self, enemies, {}, &nav);
+        if (i >= 10 && o.throttle < -50.f) {
+            unhooked = true;
+            unhookT = self.time;
+            unhookThrottle = o.throttle;
+            break;
+        }
+    }
+    RA2_CHECK(unhooked);
+    RA2_CHECK_LE(unhookT, 1.15f);
+    RA2_CHECK_LT(unhookThrottle, -50.f);
+    ctx.setNote(fmtNote("minClr=%d->%d esc=(%.2f,%.2f) unhookT=%.2fs thr=%.0f",
+                        minCNarrow, minCWide, ex, ez, unhookT, unhookThrottle));
+}
+
+RA2_TEST(ai, flipper2_profile_no_spin_hijack, Unit) {
+    namespace fs = std::filesystem;
+
+    auto hasZoneRule = [](const ra2::AiClassProfile* p, const char* zn, const char* trig) {
+        if (!p) return false;
+        for (const auto& r : p->zoneRules) {
+            if (r.zone == zn && std::find(r.triggers.begin(), r.triggers.end(), trig) != r.triggers.end()) return true;
+        }
+        return false;
+    };
+    auto hasSrimech = [](const ra2::AiClassProfile* p, const char* trig) {
+        return p && std::find(p->srimechTriggers.begin(), p->srimechTriggers.end(), trig) != p->srimechTriggers.end();
+    };
+
+    // 1. Synthetic unit check covering Flipper2 (zone + trigger + spin_range) and Spinner (no zone).
+    {
+        ScopedTempDir tmp("flipper2ai");
+        {
+            std::ofstream f(tmp / "Flipper2.py");
+            f << "class FlipperEngage(AI.Tactic):\n";
+            f << "    pass\n";
+            f << "class Flipper2(AI.SuperAI):\n";
+            f << "    def __init__(self, **args):\n";
+            f << "        self.zone = \"flip\"\n";
+            f << "        self.zone2 = \"weapon\"\n";
+            f << "        self.trigger = \"Flip\"\n";
+            f << "        self.spin_range = 50\n";
+            f << "        self.tactics.append(FlipperEngage(self))\n";
+            f << "    def Tick(self):\n";
+            f << "        if self.botinzone == 1:\n";
+            f << "            self.Input(\"Fire\", 0, 1)\n";
+            f << "        self.Input(\"Spin\", 0, 100)\n";
+            f << "    def InvertHandler(self):\n";
+            f << "        if self.UseSrimech == 1:\n";
+            f << "            self.Input(\"Srimech\", 0, 1)\n";
+            f << "        else:\n";
+            f << "            self.Input(self.trigger, 0, 1)\n";
+            f << "    def SmartZoneEvent(self, direction, id, robot, chassis):\n";
+            f << "        if id == 2:\n";
+            f << "            self.botinzone = 1\n";
+        }
+        {
+            std::ofstream f(tmp / "Spinner.py");
+            f << "class Spinner(AI.SuperAI):\n";
+            f << "    def __init__(self, **args):\n";
+            f << "        self.spin_range = 3.0\n";
+            f << "        self.trigger = \"Spin\"\n";
+        }
+        ra2::AiData ai;
+        ai.loadAiScripts(tmp.path().string());
+
+        const auto* f2 = ai.profileFor("Flipper2");
+        const auto* sp = ai.profileFor("Spinner");
+        RA2_REQUIRE(f2 && sp);
+        RA2_CHECK_EQ(f2->spinTrigger, std::string("spin"));
+        RA2_CHECK(f2->isFlipper && f2->useEngage && f2->isSpinner);
+        RA2_CHECK(hasZoneRule(f2, "flip", "flip"));
+        RA2_CHECK(hasZoneRule(f2, "weapon", "fire"));
+        RA2_CHECK(hasSrimech(f2, "srimech"));
+        RA2_CHECK(hasSrimech(f2, "flip"));
+
+        RA2_CHECK(sp->isSpinner);
+        RA2_CHECK_EQ(sp->spinTrigger, std::string("spin"));
+    }
+
+    // 2. Live DSL 2.2 Flipper2.py + T-Minus binding check.
+    const fs::path dsl22Ai = ctx.env.repoRoot / "DSL 2.2 Reference" / "AI";
+    int liveChecked = 0;
+    if (fs::is_regular_file(dsl22Ai / "Bindings.py") && fs::is_regular_file(dsl22Ai / "Flipper2.py")) {
+        ra2::AiData ai;
+        RA2_REQUIRE(ai.loadBindingsPy((dsl22Ai / "Bindings.py").string()));
+        ai.loadAiScripts(dsl22Ai.string());
+
+        const auto* tminus = ai.bindingFor("", "T-Minus");
+        const auto* f2 = ai.profileFor("Flipper2");
+        RA2_REQUIRE(tminus && f2);
+        RA2_CHECK_EQ(tminus->ai, std::string("Flipper2"));
+        RA2_CHECK_EQ(f2->spinTrigger, std::string("spin"));
+        RA2_CHECK(f2->isFlipper && f2->useEngage && f2->isSpinner);
+        RA2_CHECK(hasZoneRule(f2, "flip", "flip"));
+        RA2_CHECK(hasZoneRule(f2, "weapon", "fire"));
+        RA2_CHECK(hasSrimech(f2, "srimech"));
+        RA2_CHECK(hasSrimech(f2, "flip"));
+        liveChecked = 1;
+    }
+    ctx.setNote(fmtNote("dsl22=%d", liveChecked));
+}
+
+RA2_TEST(ai, dsl_irl_ai_profiles_and_fbs, Unit) {
+    namespace fs = std::filesystem;
+
+    auto hasZoneRule = [](const ra2::AiClassProfile* p, const char* zn, const char* trig) {
+        if (!p) return false;
+        for (const auto& r : p->zoneRules) {
+            if (r.zone == zn && std::find(r.triggers.begin(), r.triggers.end(), trig) != r.triggers.end()) return true;
+        }
+        return false;
+    };
+    auto hasSrimech = [](const ra2::AiClassProfile* p, const char* trig) {
+        return p && std::find(p->srimechTriggers.begin(), p->srimechTriggers.end(), trig) != p->srimechTriggers.end();
+    };
+    auto hasAlwaysOn = [](const ra2::AiClassProfile* p, const char* ch) {
+        return p && std::find(p->alwaysOnChannels.begin(), p->alwaysOnChannels.end(), ch) != p->alwaysOnChannels.end();
+    };
+
+    int checkedPacks = 0;
+
+    // 1. Live DSL-IRL 2.6 AI pack checks
+    const fs::path irlAi = ctx.env.repoRoot / "DSL-IRL 2.6" / "AI";
+    if (fs::is_regular_file(irlAi / "Bindings.py") && fs::is_regular_file(irlAi / "TopPusher.py")) {
+        ra2::AiData ai;
+        RA2_REQUIRE(ai.loadBindingsPy((irlAi / "Bindings.py").string()));
+        ai.loadAiScripts(irlAi.string());
+
+        const auto* tp = ai.profileFor("TopPusher");
+        const auto* sw = ai.profileFor("Swarf");
+        const auto* hunter = ai.bindingFor("", "Hunter");
+        RA2_REQUIRE(tp && sw && hunter);
+        // TopPusher inherits Omni (spin_range=3.0), so verify it is NOT polluted by Swarf.py's "hammer" srimech.
+        RA2_CHECK(!hasSrimech(tp, "hammer"));
+        RA2_CHECK(hasZoneRule(tp, "push", "push"));
+        RA2_CHECK_EQ(hunter->tactic, std::string("Charge"));
+        RA2_CHECK(sw->isSpinner && hasSrimech(sw, "hammer"));
+
+        const auto* ah = ai.profileFor("Arrowhead");
+        RA2_REQUIRE(ah);
+        RA2_CHECK(hasZoneRule(ah, "zone1", "fire1"));
+        RA2_CHECK(hasZoneRule(ah, "zone2", "fire2"));
+        RA2_CHECK(!hasZoneRule(ah, "zone2", "srimech"));
+        RA2_CHECK(hasSrimech(ah, "srimech"));
+        RA2_CHECK(ah->useEngage && !ah->useCharge);
+
+        const auto* lth = ai.profileFor("LaserGuidedTH");
+        const auto* taz = ai.bindingFor("", "Tazbot");
+        RA2_REQUIRE(lth && taz);
+        RA2_CHECK(lth->isTurret && lth->turretRequiresZone && lth->useEngage && !lth->useCharge);
+        RA2_REQUIRE(taz->servoRange.has_value() && taz->turretDelta.has_value());
+        RA2_CHECK_NEAR(*taz->servoRange, 4.f, 1e-4f);
+        RA2_CHECK_NEAR(*taz->turretDelta, 0.75f, 1e-4f);
+
+        const auto* lv2 = ai.profileFor("LaserGuidedV2");
+        RA2_REQUIRE(lv2);
+        RA2_CHECK(lv2->isTurret && !lv2->turretRequiresZone && lv2->useEngage && !lv2->useCharge);
+
+        const auto* fbs2 = ai.profileFor("FBS_2");
+        const auto* slap = ai.bindingFor("", "Slap Happy");
+        RA2_REQUIRE(fbs2 && slap);
+        RA2_CHECK(fbs2->isFbs && fbs2->isSpinner && fbs2->useEngage && !fbs2->useCharge);
+        RA2_REQUIRE(slap->fbsRange.has_value() && slap->chaseTime.has_value());
+        RA2_CHECK_NEAR(*slap->fbsRange, 8.f, 1e-4f);
+        RA2_CHECK_NEAR(*slap->chaseTime, 15.f, 1e-4f);
+
+        const auto* drum = ai.profileFor("Drum");
+        const auto* vert = ai.profileFor("VertSpinner");
+        const auto* invOmni = ai.profileFor("InvertOmni");
+        const auto* spinup2 = ai.profileFor("SpinupOmni2");
+        const auto* bidir = ai.profileFor("BiDirRam");
+        RA2_REQUIRE(drum && vert && invOmni && spinup2 && bidir);
+        RA2_CHECK(drum->invertReverseSpin && drum->useEngage && !drum->useCharge);
+        RA2_CHECK(vert->invertReverseSpin && vert->useEngage && !vert->useCharge);
+        RA2_CHECK(hasSrimech(vert, "sriturn"));
+        RA2_CHECK(hasSrimech(invOmni, "driveback"));
+        RA2_CHECK(hasSrimech(spinup2, "sridrive"));
+        RA2_CHECK(bidir->useCharge && !bidir->useEngage);
+        ++checkedPacks;
+    }
+
+    // 2. Live DSL 2.2 Reference AI pack checks
+    const fs::path dsl22Ai = ctx.env.repoRoot / "DSL 2.2 Reference" / "AI";
+    if (fs::is_regular_file(dsl22Ai / "Bindings.py") && fs::is_regular_file(dsl22Ai / "EternalFlame.py")) {
+        ra2::AiData ai;
+        RA2_REQUIRE(ai.loadBindingsPy((dsl22Ai / "Bindings.py").string()));
+        ai.loadAiScripts(dsl22Ai.string());
+
+        const auto* ef = ai.profileFor("EternalFlame");
+        const auto* alc = ai.profileFor("AlcoholicStepfather");
+        RA2_REQUIRE(ef && alc);
+        RA2_CHECK(hasAlwaysOn(ef, "flame"));
+        RA2_CHECK(ef->useEngage && !ef->useCharge);
+        RA2_CHECK(alc->isTurret && !alc->turretRequiresZone);
+        RA2_CHECK(hasAlwaysOn(alc, "literalfire"));
+        ++checkedPacks;
+    }
+
+    // 3. botai::Brain FBS runtime check (CCW, CW, and out-of-range)
+    auto stepBrain = [](botai::Brain& b, float enemyDist) {
+        botai::Self s{};
+        s.pos = {0.f, 0.f};
+        s.fwd = {0.f, 1.f};
+        s.time = 1.0f;
+        const std::vector<botai::Enemy> enemies = {{1, {0.f, enemyDist}, false, 0.f}};
+        return b.step(botai::Brain::kTickInterval, s, enemies);
+    };
+
+    botai::Params pCcw;
+    pCcw.useProfile = true;
+    pCcw.profEngage = true;
+    pCcw.profFbs = true;
+    pCcw.fbsRange = 12.f;
+    pCcw.fbsClockwise = false;
+    botai::Brain bCcw("FBS_2", pCcw);
+    const auto oCcw = stepBrain(bCcw, 5.f);
+    RA2_CHECK_LE(oCcw.turn, -99.f);
+
+    botai::Params pCw = pCcw;
+    pCw.fbsClockwise = true;
+    botai::Brain bCw("FBS_2", pCw);
+    const auto oCw = stepBrain(bCw, 5.f);
+    RA2_CHECK_GE(oCw.turn, 99.f);
+
+    botai::Brain bFar("FBS_2", pCcw);
+    const auto oFar = stepBrain(bFar, 25.f);
+    RA2_CHECK_GT(oFar.turn, -99.f);
+
+    ctx.setNote(fmtNote("packs=%d ccw=%.1f cw=%.1f far=%.1f", checkedPacks, oCcw.turn, oCw.turn, oFar.turn));
 }
