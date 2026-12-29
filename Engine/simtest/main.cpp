@@ -1,6 +1,6 @@
 // RA2 physics sandbox: the viewer front end (main menu, four-slot match setup) plus a Jolt physics world.
 // Standalone: shares no files or runtime state with ra2_viewer. Press P in a match to drop placeholder bodies.
-// Usage: ra2_simtest [file.bot] [--assets DIR] [--data DIR] [--arena FILE] [--shot out.png] [--yaw DEG] [--pitch DEG] [--dist M] [--drop]
+// Usage: OpenRobotArena2 [file.bot] [--assets DIR] [--data DIR] [--arena FILE] [--shot out.png] [--yaw DEG] [--pitch DEG] [--dist M] [--drop]
 // With no bot argument the main menu opens; with a bot (or --shot) it opens that bot directly in the viewer.
 #include <algorithm>
 #include <array>
@@ -43,6 +43,7 @@
 #include "audio/announcer.hpp"
 #include "game/ai_data.hpp"
 #include "game/arena_script.hpp"
+#include "game/install_scan.hpp"
 #include "game/chassis_builder.hpp"
 #include "game/combat.hpp"
 #include "game/component_placer.hpp"
@@ -220,7 +221,7 @@ int main(int argc, char** argv) {
     }
     setCrashFile(assets.c_str());
     if (data.empty()) data = findDataDir(exeDir);
-    if (assets.empty() || !looksLikeGameRoot(assets)) {
+    if (assets.empty() || !ra2::looksLikeGameRoot(assets)) {
         const char* msg1 = "Couldn't find the Robot Arena 2 folder.";
         const char* msg2 = "Put this program inside your Robot Arena 2 folder (or a sub-folder of it), or run it with --assets \"<folder>\".";
         if (headless) std::fprintf(stderr, "%s\n%s\n", msg1, msg2);
@@ -228,8 +229,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (data.empty()) {
-        const char* msg1 = "Couldn't find the ra2_simtest_data folder.";
-        const char* msg2 = "Keep the ra2_simtest_data folder next to ra2_simtest.exe.";
+        const char* msg1 = "Couldn't find the OpenRobotArena2_data folder.";
+        const char* msg2 = "Keep the OpenRobotArena2_data folder next to OpenRobotArena2.exe.";
         if (headless) std::fprintf(stderr, "%s\n%s\n", msg1, msg2);
         else showFatal(msg1, msg2);
         return 1;
@@ -280,13 +281,13 @@ int main(int argc, char** argv) {
         unsigned int winFlags = FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE;
         if (appliedVsync) winFlags |= FLAG_VSYNC_HINT;
         SetConfigFlags(winFlags);
-        InitWindow(1280, 720, "RA2 simtest (physics)");
+        InitWindow(1280, 720, "OpenRobotArena2");
         if (!IsWindowReady()) {
             // Fallback for AMD/overlay drivers that reject 4x MSAA or VSync hints during context creation.
             recordGraphicsLogLine(LOG_WARNING, "Initial InitWindow failed; retrying without MSAA/VSync hints.");
             appliedVsync = false;
             SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-            InitWindow(1280, 720, "RA2 simtest (physics)");
+            InitWindow(1280, 720, "OpenRobotArena2");
         }
         if (!IsWindowReady()) {
             reportStartupFatal(
@@ -5749,11 +5750,11 @@ int main(int argc, char** argv) {
                 if (const std::tm* lt = std::localtime(&now))
                     std::snprintf(ts, sizeof(ts), "%04d%02d%02d_%02d%02d%02d",
                                   lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday, lt->tm_hour, lt->tm_min, lt->tm_sec);
-                fs::path resDir = exeDir / "simtest_results";
+                fs::path resDir = exeDir / "match_results";
                 std::error_code ec;
                 fs::create_directories(resDir, ec);
                 fs::path outDir = fs::is_directory(resDir, ec) ? resDir : exeDir;
-                savePath = (outDir / (std::string("ra2_simtest_results_") + ts + ".txt")).string();
+                savePath = ra2::safePathToString(outDir / (std::string("OpenRobotArena2_results_") + ts + ".txt"));
             }
             if (!savePath.empty()) {
                 fs::path parent = fs::path(savePath).parent_path();

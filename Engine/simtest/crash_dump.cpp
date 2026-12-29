@@ -74,7 +74,7 @@ const char* exceptionName(DWORD code) {
 
 FILE* openCrashFile(const SYSTEMTIME& st, std::filesystem::path& outPath) {
     wchar_t fileName[128] = {};
-    std::swprintf(fileName, 128, L"ra2_simtest_crash_%04u%02u%02u_%02u%02u%02u.txt",
+    std::swprintf(fileName, 128, L"OpenRobotArena2_crash_%04u%02u%02u_%02u%02u%02u.txt",
                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
 
     // 1. Try next to the executable (wide path for Unicode usernames).
@@ -201,8 +201,8 @@ std::string writeCrashReport(const char* reason, EXCEPTION_POINTERS* ep, bool sh
     const std::string writtenUtf8 = writtenPath.empty() ? std::string{} : pathToUtf8(writtenPath);
 
     if (f) {
-        std::fprintf(f, "RA2 Simtest Crash Report\n");
-        std::fprintf(f, "========================\n");
+        std::fprintf(f, "OpenRobotArena2 Crash Report\n");
+        std::fprintf(f, "============================\n");
         std::fprintf(f, "Time:    %04u-%02u-%02u %02u:%02u:%02u\n",
                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         std::fprintf(f, "Reason:  %s\n", reason ? reason : "Unhandled exception");

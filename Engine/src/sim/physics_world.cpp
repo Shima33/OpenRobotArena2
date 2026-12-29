@@ -876,7 +876,8 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         if (w.drive != 0.f) gc.anyDrive = true;
         ++gc.groundedCount;
 
-        const float wheelLoad = 0.25f * gc.mass;
+        const float nTotal = static_cast<float>(std::max(1, gc.allWheelCount));
+        const float wheelLoad = gc.mass / nTotal;
         const Vec3 relPv = gc.pv - supportVel;
         const Vec3 contactV = relPv + gc.av.Cross(wc.center - gc.com);
         if (w.radius > 0.f && !w.noSpin) {
@@ -896,13 +897,12 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         const float maxF = w.grip * gMag * wheelLoad;
         const float eScale = ((w.botSlot >= 0 && w.elecRate > 0.f) ? im.botElecScale(w.botSlot) : 1.f) * w.hpScale;
         const float latMaxF = maxF * surfGrip;
-        const float nTotal = static_cast<float>(std::max(1, gc.allWheelCount));
         const Vec3& latRef = isCar ? contactV : relCenV;
-        // Retail RA2 MagicMobility (0x00485987): tank-drive lateral drift is -0.5 * mass / totalWheels * grip;
-        // car-steered wheels use a softer tau (0.25 s) for responsive cornering without slot-car rigidity.
-        float latF = isCar
-            ? std::clamp(-latRef.Dot(side) * wheelLoad * w.grip * surfGrip / 0.25f, -latMaxF, latMaxF)
-            : std::clamp(-latRef.Dot(side) * (0.5f * gc.mass / nTotal) * w.gripRaw * surfGrip, -latMaxF, latMaxF);
+        // Retail RA2 MagicMobility (0x00485A10 -> 0x004B0A10 applyImpulseAtPoint at 60 Hz):
+        // Wheel lateral traction cancels sideways slip quickly (tau ~ 0.07s) so bots do not drift on normal floors,
+        // while scaling smoothly by surfGrip on Ice Arena.
+        const float latRate = isCar ? (12.5f * w.grip) : std::min(15.0f * w.gripRaw, 60.0f);
+        float latF = std::clamp(-latRef.Dot(side) * wheelLoad * latRate * surfGrip, -latMaxF, latMaxF);
         Vec3 force = side * latF;
         if (isCar) {
             bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(force).GetY(), 0.f));

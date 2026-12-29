@@ -120,6 +120,7 @@ add_executable(ra2_simtest
     src/game/arena_script.cpp)
 target_include_directories(ra2_simtest PRIVATE src)
 target_link_libraries(ra2_simtest PRIVATE ra2core ra2sim ra2py raylib)
+set_target_properties(ra2_simtest PROPERTIES OUTPUT_NAME "OpenRobotArena2")
 if(MSVC)
     target_compile_options(ra2_simtest PRIVATE /Zi $<$<NOT:$<CONFIG:Debug>>:/Gy /Gw>)
     target_link_options(ra2_simtest PRIVATE /DEBUG /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup $<$<NOT:$<CONFIG:Debug>>:/OPT:REF /OPT:ICF>)
@@ -128,7 +129,7 @@ if(WIN32)
     target_link_libraries(ra2_simtest PRIVATE dbghelp)
 endif()
 add_custom_command(TARGET ra2_simtest POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/simtest/data $<TARGET_FILE_DIR:ra2_simtest>/ra2_simtest_data)
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/simtest/data $<TARGET_FILE_DIR:ra2_simtest>/OpenRobotArena2_data)
 
 # Distribution: `cmake --install build --component viewer --prefix dist\RA2_Viewer` gives ra2_viewer.exe + ra2_viewer_data\ ready to drop into a
 # Robot Arena 2 folder (or a sub-folder of it). Paths are discovered at run time; nothing is baked in.

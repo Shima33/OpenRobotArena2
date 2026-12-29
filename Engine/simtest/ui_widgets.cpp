@@ -700,11 +700,18 @@ bool looksLikeGameRoot(const fs::path& d) {
 }
 
 
-static std::string installsFile(const fs::path& exeDir) { return (exeDir / "ra2_simtest_installs.txt").string(); }
+static fs::path installsFile(const fs::path& exeDir) { return exeDir / "OpenRobotArena2_installs.txt"; }
+static fs::path legacyInstallsFile(const fs::path& exeDir) { return exeDir / "ra2_simtest_installs.txt"; }
 
 std::vector<std::string> loadSavedInstalls(const fs::path& exeDir) {
     std::vector<std::string> out;
-    std::ifstream in(installsFile(exeDir));
+    std::error_code ec;
+    fs::path f = installsFile(exeDir);
+    if (!fs::exists(f, ec)) {
+        fs::path legacy = legacyInstallsFile(exeDir);
+        if (fs::exists(legacy, ec)) f = legacy;
+    }
+    std::ifstream in(f);
     for (std::string l; std::getline(in, l);) {
         while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
         if (!l.empty()) out.push_back(l);
@@ -886,7 +893,7 @@ std::vector<Install> findGameInstalls(const fs::path& exeDir, std::vector<std::s
 
 // Separate start-up window: choose which Robot Arena 2 install (or mod) to load. Returns the chosen path, or "" if closed.
 std::string pickInstall(std::vector<Install>& installs, const std::vector<std::string>& autoFound, const fs::path& exeDir) {
-    InitWindow(960, 560, "RA2 simtest - choose a game folder");
+    InitWindow(960, 560, "OpenRobotArena2 - Choose a Game Folder");
     if (!IsWindowReady()) {
         reportStartupFatal(
             "OpenRobotArena2 — Graphics Initialization Failed",
@@ -989,7 +996,7 @@ std::string findDataDir(const fs::path& exeDir) {
     std::error_code ec;
     fs::path d = exeDir;
     for (int up = 0; up < 6 && !d.empty(); ++up) {
-        for (const char* name : {"ra2_simtest_data"})
+        for (const char* name : {"OpenRobotArena2_data", "ra2_simtest_data"})
             if (fs::exists(d / name / "teams.tsv", ec)) return (d / name).string();
         fs::path p = d.parent_path();
         if (p == d) break;
@@ -1000,7 +1007,7 @@ std::string findDataDir(const fs::path& exeDir) {
 
 // Shown when the game folder can't be found, instead of exiting silently.
 void showFatal(const std::string& line1, const std::string& line2) {
-    InitWindow(900, 220, "RA2 simtest");
+    InitWindow(900, 220, "OpenRobotArena2");
     if (!IsWindowReady()) {
         showFatalMessageBox("OpenRobotArena2", (line1 + "\n\n" + line2).c_str());
         return;
