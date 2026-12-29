@@ -101,6 +101,7 @@ struct GmfBodyTm {
     bool useDisp = false;
     bool noCollision = false;
     bool inactive = false;
+    bool unyield = false;
     bool isInfinitePlane = false;
     bool isSubBody = false;  // true when nested inside another rigid body (depth > 0)
     int shapeType = 0;  // u2: 2=box/plane, 3=convex, 5=mesh

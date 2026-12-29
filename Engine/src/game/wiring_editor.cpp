@@ -1,4 +1,5 @@
 #include "game/wiring_editor.hpp"
+#include "sim/physics_world.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -565,6 +566,7 @@ void WiringPreviewPose::step(const Bot& bot, const AssembledBot& assembled,
                         angVel[i] *= std::exp(-3.0f * h);
                     }
                 } else {
+                    ratedSpeed = ra2::sim::ra2EffectiveSpinSpeed(ratedSpeed);
                     const float power = std::min(gain * kTorqueScale * kMotorPowerFrac, 25000.f);
                     const float tau = (std::fabs(t) > 0.01f) ? power : (power * 0.5f);
                     angVel[i] = slewToward(angVel[i], t * ratedSpeed, (tau * invI) * h);
@@ -597,14 +599,15 @@ void WiringPreviewPose::step(const Bot& bot, const AssembledBot& assembled,
                     ? st->burstSpeed
                     : std::max(st ? st->speed : 0.f, 10.f);
                 const float fireGain = (st && st->burstGain > 0.f)
-                    ? (st->burstGain + st->burstForce * 0.25f)
+                    ? st->burstGain
                     : std::max(st ? st->gain : 0.f, 20.f);
-                const float fireTorque = fireGain * kTorqueScale;
+                constexpr float kBurstTorqueScale = 40.f;
+                const float fireTorque = fireGain * kBurstTorqueScale;
                 const float retractSpeed = (st && st->speed > 0.f)
                     ? std::min(st->speed, fireSpeed * 0.5f)
                     : (fireSpeed * 0.5f);
                 const float retractTorque = (st && st->gain > 0.f)
-                    ? std::min(st->gain * kTorqueScale * 0.5f, fireTorque * 0.5f)
+                    ? std::min(st->gain * kBurstTorqueScale, fireTorque)
                     : (fireTorque * 0.5f);
                 constexpr float kHoldSecs = 0.50f;
                 const bool fire = evaluateFireSignal(bot, ci, signals);

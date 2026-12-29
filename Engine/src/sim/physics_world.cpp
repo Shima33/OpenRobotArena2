@@ -369,21 +369,23 @@ struct PhysicsWorld::Impl {
                                                       dmgScaleB, piercingB, concussionB,
                                                       siA, siB});
         }
-        static void applyWallSlideFriction(const Body& b1, const Body& b2, const ContactManifold& manifold,
-                                           ContactSettings& ioSettings) {
+        void applySurfaceFrictionOverrides(const Body& b1, const Body& b2, const ContactManifold& manifold,
+                                           ContactSettings& ioSettings) const {
             if (b1.IsStatic() == b2.IsStatic()) return;  // only dynamic-vs-static contacts
             if (std::fabs(manifold.mWorldSpaceNormal.GetY()) < 0.45f) {
                 ioSettings.mCombinedFriction = std::min(ioSettings.mCombinedFriction, 0.18f);
+            } else if (owner && owner->surfaceGripScale < 0.99f) {
+                ioSettings.mCombinedFriction *= owner->surfaceGripScale;
             }
         }
         void OnContactAdded(const Body& inBody1, const Body& inBody2, const ContactManifold& inManifold,
                             ContactSettings& ioSettings) override {
-            applyWallSlideFriction(inBody1, inBody2, inManifold, ioSettings);
+            applySurfaceFrictionOverrides(inBody1, inBody2, inManifold, ioSettings);
             recordContact(inBody1, inBody2, inManifold, false);
         }
         void OnContactPersisted(const Body& inBody1, const Body& inBody2, const ContactManifold& inManifold,
                                 ContactSettings& ioSettings) override {
-            applyWallSlideFriction(inBody1, inBody2, inManifold, ioSettings);
+            applySurfaceFrictionOverrides(inBody1, inBody2, inManifold, ioSettings);
             recordContact(inBody1, inBody2, inManifold, true);
         }
     };
@@ -435,16 +437,10 @@ struct PhysicsWorld::Impl {
         Vec3 com = Vec3::sZero();
         Vec3 pv = Vec3::sZero();
         Vec3 av = Vec3::sZero();
+        Vec3 driveTorqueSum = Vec3::sZero();
         int allWheelCount = 0;
         int groundedCount = 0;
         float mass = 1.f;
-        float cmdYawNum = 0.f;
-        float cmdYawDen = 0.f;
-        float drivenYawGain = 0.f;
-        float maxYawBrake = 0.f;
-        float resSum = 0.f;
-        float gripSum = 0.f;
-        float turnCoupleY = 0.f;
         bool isCar = false;
         bool hasSteered = false;
         bool anyDrive = false;
@@ -844,6 +840,7 @@ void PhysicsWorld::Impl::applyMagicDrive() {
     }
 
     const float surfGrip = im.surfaceGripScale;
+    const float gMag = std::max(0.1f, im.system.GetGravity().Length());
     // Phase 3: O(W) + O(C) deterministic force application.
     for (int wi = 0; wi < nWheels; ++wi) {
         MagicWheel& w = im.wheels[wi];
@@ -876,8 +873,6 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         const Vec3 supportVel = wc.dynamicSupport ? wc.supportVel : Vec3::sZero();
         gc.supportVelSum += supportVel;
         gc.groundedPosSum += wc.center;
-        gc.resSum += w.resistance;
-        gc.gripSum += w.gripRaw;
         if (w.drive != 0.f) gc.anyDrive = true;
         ++gc.groundedCount;
 
@@ -898,88 +893,86 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         Vec3 fwd = dir;
         Vec3 side = wc.axis - wc.normal * wc.axis.Dot(wc.normal);
         side = side.LengthSq() > 1e-6f ? side.Normalized() : wc.axis;
-        const float maxF = w.grip * 9.81f * wheelLoad;
-        const float tau = 0.08f;  // seconds to cancel slip at grip 1
+        const float maxF = w.grip * gMag * wheelLoad;
         const float eScale = ((w.botSlot >= 0 && w.elecRate > 0.f) ? im.botElecScale(w.botSlot) : 1.f) * w.hpScale;
-        if (w.driven && !isCar) {
-            constexpr float kWheelFreeSpeed = 10.f;
-            const Vec3 wheelOff(wc.center.GetX() - cen.GetX(), 0.f, wc.center.GetZ() - cen.GetZ());
-            const float rPerp = wheelOff.Cross(fwd).GetY();
-            gc.cmdYawNum += rPerp * (w.spin * eScale * kWheelFreeSpeed);
-            gc.cmdYawDen += rPerp * rPerp;
-            gc.drivenYawGain += (wheelLoad * w.grip * surfGrip / (tau * 1.5f)) * (rPerp * rPerp);
-            gc.maxYawBrake += 0.75f * (maxF * surfGrip) * std::abs(rPerp);
-        }
         const float latMaxF = maxF * surfGrip;
+        const float nTotal = static_cast<float>(std::max(1, gc.allWheelCount));
         const Vec3& latRef = isCar ? contactV : relCenV;
-        float latF = std::clamp(-latRef.Dot(side) * wheelLoad * w.grip * surfGrip / tau, -latMaxF, latMaxF);
+        // Retail RA2 MagicMobility (0x00485987): tank-drive lateral drift is -0.5 * mass / totalWheels * grip;
+        // car-steered wheels use a softer tau (0.25 s) for responsive cornering without slot-car rigidity.
+        float latF = isCar
+            ? std::clamp(-latRef.Dot(side) * wheelLoad * w.grip * surfGrip / 0.25f, -latMaxF, latMaxF)
+            : std::clamp(-latRef.Dot(side) * (0.5f * gc.mass / nTotal) * w.gripRaw * surfGrip, -latMaxF, latMaxF);
         Vec3 force = side * latF;
         if (isCar) {
             bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(force).GetY(), 0.f));
         }
-        Vec3 push = Vec3::sZero();
+        // Retail RA2 velocity-proportional rolling resistance (0x00485AA1) along wheel forward axis,
+        // using wheel contact velocity and applying arm x F torque (0x00485AF4 - 0x00485B26).
+        const float fwdVel = contactV.Dot(fwd);
+        float fwdDragMag = -fwdVel * (gc.mass / nTotal) * (6.0f * w.resistance) * surfGrip;
         if (w.drive == 0.f && w.driven) {
-            force += fwd * std::clamp(-relCenV.Dot(fwd) * wheelLoad * w.grip * surfGrip / (tau * 3.f),
-                                      -latMaxF * 0.5f, latMaxF * 0.5f);
-        } else {
+            fwdDragMag += -fwdVel * (gc.mass / nTotal) * (5.5f * w.gripRaw) * surfGrip;
+        }
+        const Vec3 fwdDrag = fwd * fwdDragMag;
+        force += fwdDrag;
+        bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(fwdDrag).GetY(), 0.f));
+        Vec3 push = Vec3::sZero();
+        if (w.drive != 0.f) {
             const float sgn = w.drive < 0.f ? -1.f : 1.f;
             const Vec3 d = fwd * sgn;
-            // Retail MagicMobility::ApplyAction (0x004858F4): drive force uses grip * drive only;
-            // wheel resistance is velocity-proportional linear drag (0x00485AA1), never a drive cutoff.
+            // Retail MagicMobility::ApplyAction (0x004858F4): drive force uses grip * drive only.
             const float driveEff = eScale;
             push = d * (std::abs(w.drive) * w.gripRaw * driveEff);
             const Vec3 arm = (wc.center - cen) + (cen - gc.com) * 0.25f;
             const Vec3 torque = arm.Cross(push);
             bi.AddForce(cid, push);
-            bi.AddTorque(cid, torque);
-            gc.turnCoupleY += torque.GetY();
+            gc.driveTorqueSum += torque;
         }
         bi.AddForce(cid, force);
         if (wc.dynamicSupport) bi.AddForce(BodyID(wc.supportId), -(push + force), wc.supportPt);
     }
 
-    // Once-per-grounded-chassis linear world/drivetrain drag + light rolling resistance + yaw braking + turn-couple boost.
-    constexpr float kLinDrag = 360.f;
-    constexpr float kRollRes = 0.05f;
+    // Retail RA2 MagicMobility per-chassis terms (0x00485C32 - 0x00485E8C):
+    // turn deadzone (145 N*m), grounded quadratic angular brake, mass-scaled ground/air drag,
+    // speed-proportional downforce (-2 * |v| * |g|), and 10 rad/s grounded angular speed limiter.
     for (const ChassisAgg& gc : im.chassisAggs) {
-        if (gc.groundedCount <= 0) {
-            if (gc.turnCoupleY != 0.f) {
-                const float yawRate = std::abs(gc.av.GetY());
-                const float boost = 2.f * std::clamp(1.f - yawRate / 2.f, 0.f, 1.f);
-                bi.AddTorque(BodyID(gc.id), Vec3(0.f, gc.turnCoupleY * boost, 0.f));
-            }
-            continue;
-        }
         const BodyID cid(gc.id);
-        const Vec3 avgCen = gc.groundedPosSum / static_cast<float>(gc.groundedCount);
-        const Vec3 cenOff(avgCen.GetX() - gc.com.GetX(), 0.f, avgCen.GetZ() - gc.com.GetZ());
-        const Vec3 avgSup = gc.supportVelSum / static_cast<float>(gc.groundedCount);
-        const Vec3 v = gc.pv + gc.av.Cross(cenOff) - avgSup;
-        const float vx = v.GetX(), vz = v.GetZ();
-        const float spd = std::hypot(vx, vz);
-        if (spd > 1e-4f) {
-            const float avgRes = gc.resSum / static_cast<float>(gc.groundedCount);
-            const float avgGrip = gc.gripSum / static_cast<float>(gc.groundedCount);
-            const float linDragScale = gc.anyDrive ? 1.0f : avgGrip;
-            const float resDragScale = std::clamp(avgRes / 0.20f, 0.25f, 5.0f);
-            const float dragMag = ((kLinDrag * linDragScale * resDragScale) * spd + kRollRes * gc.mass * 9.81f) * surfGrip;
-            bi.AddForce(cid, Vec3(-vx / spd * dragMag, 0.f, -vz / spd * dragMag));
-        }
-        bi.AddTorque(cid, Vec3(0.f, -gc.av.GetY() * 25.f * surfGrip, 0.f));
-        if (gc.drivenYawGain > 0.f && !gc.hasSteered) {
-            const float cmdYaw = gc.cmdYawDen > 1e-4f ? (gc.cmdYawNum / gc.cmdYawDen) : 0.f;
-            const float wy = gc.av.GetY();
-            const bool opposingOrExcess = (cmdYaw == 0.f) || (wy * cmdYaw < 0.f) || (std::abs(wy) > std::abs(cmdYaw));
-            if (opposingOrExcess) {
-                const float excess = (wy * cmdYaw > 0.f) ? (wy - cmdYaw) : wy;
-                const float yawBrake = std::clamp(-excess * gc.drivenYawGain, -gc.maxYawBrake, gc.maxYawBrake);
-                bi.AddTorque(cid, Vec3(0.f, yawBrake, 0.f));
+        // 1) Turn torque deadzone (0x00485C32, 145 N*m) + grounded quadratic angular brake (0x00485CB5 -> 0x00485EC0, 0.05 * 60 = 3.0).
+        if (gc.driveTorqueSum.Length() > 145.f) {
+            bi.AddTorque(cid, gc.driveTorqueSum);
+        } else if (gc.groundedCount > 0) {
+            const float wMag = gc.av.Length();
+            if (wMag > 1e-4f && gc.allWheelCount > 0) {
+                const float gFrac = static_cast<float>(gc.groundedCount) / static_cast<float>(gc.allWheelCount);
+                bi.AddTorque(cid, -gc.av * ((wMag * 3.0f + 4.0f) * gc.mass * gFrac * surfGrip));
             }
         }
-        if (gc.turnCoupleY != 0.f) {
-            const float yawRate = std::abs(gc.av.GetY());
-            const float boost = 2.f * std::clamp(1.f - yawRate / 2.f, 0.f, 1.f);
-            bi.AddTorque(cid, Vec3(0.f, gc.turnCoupleY * boost, 0.f));
+
+        // 2) Linear drag (0x00485D0C - 0x00485D69): -1.0*mass*v grounded (all axes), -0.10*mass*v airborne.
+        if (gc.groundedCount > 0) {
+            const Vec3 avgCen = gc.groundedPosSum / static_cast<float>(gc.groundedCount);
+            const Vec3 cenOff(avgCen.GetX() - gc.com.GetX(), 0.f, avgCen.GetZ() - gc.com.GetZ());
+            const Vec3 avgSup = gc.supportVelSum / static_cast<float>(gc.groundedCount);
+            const Vec3 v = gc.pv + gc.av.Cross(cenOff) - avgSup;
+            bi.AddForce(cid, Vec3(-v.GetX() * gc.mass * surfGrip, -v.GetY() * gc.mass, -v.GetZ() * gc.mass * surfGrip));
+        } else {
+            bi.AddForce(cid, -gc.pv * (0.10f * gc.mass));
+        }
+
+        // 3) Speed downforce (0x00485D6E - 0x00485DF3): F_y = -2.0 * |v| * |g|.
+        const float spd = gc.pv.Length();
+        if (spd > 1e-4f) {
+            bi.AddForce(cid, Vec3(0.f, -2.0f * spd * gMag, 0.f));
+        }
+
+        // 4) Grounded chassis angular velocity limiter (0x00485DFF - 0x00485E8C -> 0x00485EC0, 0.10 * 60 = 6.0): 10 rad/s cap.
+        if (gc.groundedCount > 0) {
+            const float wMag = gc.av.Length();
+            if (wMag > 10.f) {
+                const Vec3 excess = gc.av - gc.av * (10.f / wMag);
+                bi.AddTorque(cid, -excess * (6.0f * gc.mass));
+            }
         }
     }
 }
@@ -993,7 +986,7 @@ PhysicsWorld::PhysicsWorld() {
     static constexpr JPH::uint kMaxContactConstraints = 262144;
     m->system.Init(kMaxBodies, /*mutexes*/ 0, kMaxBodyPairs, kMaxContactConstraints, m->broadPhase, m->objVsBroad,
                    m->objPair);
-    m->system.SetGravity(Vec3(0, -9.81f, 0));
+    m->system.SetGravity(Vec3(0, -12.0f, 0));
     m->system.SetCombineFriction(combineFriction);
     // Bots are ~0.5 units tall, so Jolt's default 2 cm slop/contact margin is visible as sinking.
     PhysicsSettings ps = m->system.GetPhysicsSettings();
@@ -3049,6 +3042,10 @@ V3 PhysicsWorld::angularVelocity(BodyId id) const {
 
 void PhysicsWorld::setLinearVelocity(BodyId id, V3 v) {
     if (id != kInvalidBody) m->system.GetBodyInterface().SetLinearVelocity(BodyID(id), toJ(v));
+}
+
+void PhysicsWorld::setAngularVelocity(BodyId id, V3 w) {
+    if (id != kInvalidBody) m->system.GetBodyInterface().SetAngularVelocity(BodyID(id), toJ(w));
 }
 
 float PhysicsWorld::ra2Mass(BodyId id) const {

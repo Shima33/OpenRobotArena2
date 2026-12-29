@@ -1,6 +1,7 @@
 // Thin wrapper around Jolt Physics. Jolt types stay out of this header so the viewer/apps don't need Jolt's includes.
 // The simulation runs at a fixed rate (kStepHz) regardless of the render frame rate.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -18,6 +19,17 @@ struct Quat4 {
 
 using BodyId = std::uint32_t;
 constexpr BodyId kInvalidBody = 0xFFFFFFFFu;
+
+// Retail RA2 Havok 1.1 hkHingeConstraint (FUN_00535a50, 60 Hz tracked-angle PD with single +/-2pi wrap):
+// Low-speed motors (<= 12 rad/s) track at 1.0x; continuous unlimited spinners settle along
+// 12 + 0.48 * (speed - 12), matching Havok's steady-state I=2..10 kg*m^2 curve (~0.48-0.55x at high RPM)
+// without Havok's alternating-substep self-braking stutter.
+inline float ra2EffectiveSpinSpeed(float rawSpeed) {
+    const float mag = std::fabs(rawSpeed);
+    if (mag <= 12.f) return rawSpeed;
+    const float eff = 12.f + 0.48f * (mag - 12.f);
+    return rawSpeed < 0.f ? -eff : eff;
+}
 
 class PhysicsWorld {
 public:
@@ -267,6 +279,7 @@ public:
     V3 linearVelocity(BodyId id) const;
     V3 angularVelocity(BodyId id) const;
     void setLinearVelocity(BodyId id, V3 v);
+    void setAngularVelocity(BodyId id, V3 w);
     float ra2Mass(BodyId id) const;
     int bodyCount() const;
 

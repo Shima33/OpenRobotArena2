@@ -435,10 +435,13 @@ RA2_TEST(physics, wheel_calibration, Unit) {
         BodyId bot = w.addDynamicCompound({ch}, {0.f, 0.30f, 0.f}, 1.f, 0, 0);
         PhysicsWorld::HullPart whp;
         whp.mass = 10.f; whp.friction = 0.05f;
-        whp.xyz = {
-            -0.2f, -0.20f, -0.1f,  0.2f, -0.20f, -0.1f,  0.2f, 0.20f, -0.1f,  -0.2f, 0.20f, -0.1f,
-            -0.2f, -0.20f,  0.1f,  0.2f, -0.20f,  0.1f,  0.2f, 0.20f,  0.1f,  -0.2f, 0.20f,  0.1f,
-        };
+        // 8-sided octagonal cylinder wheel (radius 0.20 m, width 0.20 m) so high-speed rolling doesn't vault on square corners.
+        for (int k = 0; k < 8; ++k) {
+            const float a = static_cast<float>(k) * (2.f * 3.14159265f / 8.f);
+            const float wx = 0.20f * std::cos(a);
+            const float wy = 0.20f * std::sin(a);
+            whp.xyz.insert(whp.xyz.end(), {wx, wy, -0.1f, wx, wy, 0.1f});
+        }
         BodyId wl = w.addDynamicCompound({whp}, {0.f, 0.20f, -0.55f}, 1.f, 0, 1);
         BodyId wr = w.addDynamicCompound({whp}, {0.f, 0.20f,  0.55f}, 1.f, 0, 2);
         auto hl = w.addHinge(bot, wl, {0.f, 0.20f, -0.55f}, {0.f, 0.f, -1.f});
@@ -2180,10 +2183,13 @@ RA2_TEST(physics, negative_wheel_grip_magnitude, Unit) {
         BodyId bot = w.addDynamicCompound({ch}, {0.f, 0.30f, 0.f}, 1.f, 0, 0);
         PhysicsWorld::HullPart whp;
         whp.mass = 10.f; whp.friction = 0.05f;
-        whp.xyz = {
-            -0.2f, -0.20f, -0.1f,  0.2f, -0.20f, -0.1f,  0.2f, 0.20f, -0.1f,  -0.2f, 0.20f, -0.1f,
-            -0.2f, -0.20f,  0.1f,  0.2f, -0.20f,  0.1f,  0.2f, 0.20f,  0.1f,  -0.2f, 0.20f,  0.1f,
-        };
+        // 8-sided octagonal cylinder wheel (radius 0.20 m, width 0.20 m) so high-speed rolling doesn't vault on square corners.
+        for (int k = 0; k < 8; ++k) {
+            const float a = static_cast<float>(k) * (2.f * 3.14159265f / 8.f);
+            const float wx = 0.20f * std::cos(a);
+            const float wy = 0.20f * std::sin(a);
+            whp.xyz.insert(whp.xyz.end(), {wx, wy, -0.1f, wx, wy, 0.1f});
+        }
         BodyId wl = w.addDynamicCompound({whp}, {0.f, 0.20f, -0.55f}, 1.f, 0, 1);
         BodyId wr = w.addDynamicCompound({whp}, {0.f, 0.20f,  0.55f}, 1.f, 0, 2);
         auto hl = w.addHinge(bot, wl, {0.f, 0.20f, -0.55f}, {0.f, 0.f, -1.f});
@@ -2554,7 +2560,7 @@ RA2_TEST(physics, ice_arena_surface_grip_coast, Unit) {
         // Give lateral velocity impulse and measure sideways slide distance.
         const float x0 = w.position(ch).x;
         w.setLinearVelocity(ch, {5.f, 0.f, 0.f});
-        for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);
+        for (int i = 0; i < 480; ++i) w.advance(PhysicsWorld::kStep);
         outLatDriftX = std::fabs(w.position(ch).x - x0);
     };
 
@@ -2670,4 +2676,105 @@ RA2_TEST(physics, render_pose_interpolation, Unit) {
     const int capped = w.advance(0.1f, 4);
     RA2_CHECK_LE(capped, 4);
     ctx.setNote(fmtNote("yPrev=%.5f yMid=%.5f yCur=%.5f alpha=%.2f capped=%d", pPrev.y, pMid.y, pCur.y, alpha, capped));
+}
+
+RA2_TEST(physics, ra2_physics_parity_patch, Unit) {
+    // 1. Default world gravity is -12.0 m/s^2 (retail PhysicsManager 0x004AC2E0).
+    {
+        PhysicsWorld w;
+        const BodyId box = w.addDynamicBox({0.25f, 0.25f, 0.25f}, {0.f, 10.f, 0.f}, 10.f);
+        for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);  // 0.25 s
+        const float vy = w.linearVelocity(box).y;
+        RA2_CHECK_NEAR(vy, -3.0f, 0.15f);
+    }
+
+    // 2. Havok 60 Hz effective SpinMotor speed curve.
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(10.f), 10.f, 1e-4f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(12.f), 12.f, 1e-4f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(60.f), 35.04f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(194.f), 99.36f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(300.f), 150.24f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(-194.f), -99.36f, 1e-3f);
+
+    auto makeBox = [](float cx, float cy, float cz, float hx, float hy, float hz, float mass, float fric = 0.05f) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = fric;
+        p.xyz = {
+            cx - hx, cy - hy, cz - hz,  cx + hx, cy - hy, cz - hz,
+            cx + hx, cy + hy, cz - hz,  cx - hx, cy + hy, cz - hz,
+            cx - hx, cy - hy, cz + hz,  cx + hx, cy - hy, cz + hz,
+            cx + hx, cy + hy, cz + hz,  cx - hx, cy + hy, cz + hz,
+        };
+        return p;
+    };
+
+    // 3. Airborne MagicMobility drag (-0.10 * mass * v).
+    float vAirPlain = 0.f, vAirMagic = 0.f;
+    {
+        PhysicsWorld w;
+        w.setGravity({0.f, 0.f, 0.f});
+        const BodyId plain = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.5f, 0.2f, 0.5f, 100.f)}, {0.f, 5.f, -3.f}, 1.f, 0, 0);
+        const BodyId magic = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.5f, 0.2f, 0.5f, 100.f)}, {0.f, 5.f,  3.f}, 1.f, 1, 0);
+        const BodyId wh = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.1f, 0.2f, 0.2f, 5.f)}, {0.6f, 5.f, 3.f}, 1.f, 1, 1);
+        const auto h = w.addHinge(magic, wh, {0.6f, 5.f, 3.f}, {1.f, 0.f, 0.f});
+        w.addMagicWheel(magic, wh, {0.6f, 5.f, 3.f}, {1.f, 0.f, 0.f}, h, 1.f, true);
+        w.setLinearVelocity(plain, {10.f, 0.f, 0.f});
+        w.setLinearVelocity(magic, {10.f, 0.f, 0.f});
+        w.setLinearVelocity(wh, {10.f, 0.f, 0.f});
+        for (int i = 0; i < 240; ++i) w.advance(PhysicsWorld::kStep);  // 1.0 s
+        vAirPlain = w.linearVelocity(plain).x;
+        vAirMagic = w.linearVelocity(magic).x;
+    }
+    RA2_CHECK_LT(vAirMagic, vAirPlain - 0.5f);
+    RA2_CHECK_NEAR(vAirMagic, 9.05f, 0.35f);
+
+    // 4. Mass-scaled grounded drag (-1.0 * mass * v): 600 kg reaches ~1/3 speed of 200 kg under same push force.
+    auto termSpeed = [&](float chMass) {
+        PhysicsWorld w;
+        w.addStaticBox({120.f, 0.5f, 20.f}, {0.f, -0.5f, 0.f});
+        const BodyId ch = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.6f, 0.18f, 0.5f, chMass)}, {0.f, 0.30f, 0.f}, 1.f, 0, 0);
+        const BodyId wl = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.2f, 0.20f, 0.1f, 5.f)}, {0.f, 0.20f, -0.6f}, 1.f, 0, 1);
+        const BodyId wr = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.2f, 0.20f, 0.1f, 5.f)}, {0.f, 0.20f,  0.6f}, 1.f, 0, 2);
+        const auto hl = w.addHinge(ch, wl, {0.f, 0.20f, -0.6f}, {0.f, 0.f, -1.f});
+        const auto hr = w.addHinge(ch, wr, {0.f, 0.20f,  0.6f}, {0.f, 0.f, -1.f});
+        const auto mwl = w.addMagicWheel(ch, wl, {0.f, 0.20f, -0.6f}, {0.f, 0.f, -1.f}, hl, 1.f, true, 36.f, -1, 0.61f, 0.2f);
+        const auto mwr = w.addMagicWheel(ch, wr, {0.f, 0.20f,  0.6f}, {0.f, 0.f, -1.f}, hr, 1.f, true, 36.f, -1, 0.61f, 0.2f);
+        for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);
+        w.setWheelDrive(mwl, 1500.f, 1.f);
+        w.setWheelDrive(mwr, 1500.f, 1.f);
+        for (int i = 0; i < 960; ++i) w.advance(PhysicsWorld::kStep);  // 4.0 s
+        return std::fabs(w.linearVelocity(ch).x);
+    };
+    const float v200 = termSpeed(200.f);
+    const float v600 = termSpeed(600.f);
+    RA2_CHECK_GT(v200, v600 * 2.0f);
+    RA2_CHECK_LT(v600, v200 * 0.45f);
+
+    // 5. Grounded 10 rad/s angular velocity limiter decelerates faster above 10 rad/s than below.
+    float dropHigh = 0.f, dropLow = 0.f;
+    {
+        PhysicsWorld w;
+        w.addStaticBox({60.f, 0.5f, 60.f}, {0.f, -0.5f, 0.f});
+        const BodyId ch = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.6f, 0.18f, 0.6f, 100.f)}, {0.f, 0.30f, 0.f}, 1.f, 0, 0);
+        const BodyId wl = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.2f, 0.20f, 0.1f, 5.f)}, {0.f, 0.20f, -0.65f}, 1.f, 0, 1);
+        const BodyId wr = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.2f, 0.20f, 0.1f, 5.f)}, {0.f, 0.20f,  0.65f}, 1.f, 0, 2);
+        const auto hl = w.addHinge(ch, wl, {0.f, 0.20f, -0.65f}, {0.f, 0.f, -1.f});
+        const auto hr = w.addHinge(ch, wr, {0.f, 0.20f,  0.65f}, {0.f, 0.f, -1.f});
+        w.addMagicWheel(ch, wl, {0.f, 0.20f, -0.65f}, {0.f, 0.f, -1.f}, hl, 1.f, true, 36.f, -1, 0.61f, 0.2f);
+        w.addMagicWheel(ch, wr, {0.f, 0.20f,  0.65f}, {0.f, 0.f, -1.f}, hr, 1.f, true, 36.f, -1, 0.61f, 0.2f);
+        for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);
+
+        w.setAngularVelocity(ch, {0.f, 20.f, 0.f});
+        for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);  // 0.25 s
+        dropHigh = 20.f - w.angularVelocity(ch).y;
+
+        w.setAngularVelocity(ch, {0.f, 8.f, 0.f});
+        for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);  // 0.25 s
+        dropLow = 8.f - w.angularVelocity(ch).y;
+    }
+    RA2_CHECK_GT(dropHigh, dropLow * 1.5f);
+
+    ctx.setNote(fmtNote("air=%.2f/%.2f term=%.2f/%.2f angDrop=%.2f/%.2f",
+                        vAirPlain, vAirMagic, v200, v600, dropHigh, dropLow));
 }

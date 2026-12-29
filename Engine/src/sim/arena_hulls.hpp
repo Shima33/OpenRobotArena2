@@ -267,12 +267,18 @@ inline std::vector<PhysicsWorld::HullPart> buildDynamicArenaHulls(
         }
 
         // Solid / convex component (e.g. edge bumper curbs).
+        // Flat 0-thickness horizontal plates (e.g. rwarena pitcover) extrude 5 cm downward so the top face
+        // sits flush at y = authoredY instead of triggering buildCompoundShape's centered fallback box lip.
+        const bool flatHorizSheet = ((maxY - minY) < 1e-3f && maxR > 0.05f);
         PhysicsWorld::HullPart hp;
         hp.friction = friction;
-        hp.xyz.reserve(compVerts.size() * 3);
+        hp.xyz.reserve(compVerts.size() * (flatHorizSheet ? 6 : 3));
         for (int vi : compVerts) {
             const Vec3& p = localVerts[vi];
             hp.xyz.insert(hp.xyz.end(), {p.x, p.y, p.z});
+            if (flatHorizSheet) {
+                hp.xyz.insert(hp.xyz.end(), {p.x, p.y - 0.05f, p.z});
+            }
         }
         out.push_back(std::move(hp));
     }
@@ -292,6 +298,40 @@ inline void patchRwarenaWallSeams(std::vector<float>& verts, std::vector<std::ui
         const float z = verts[i + 2];
         if (y > 0.01f && y < 0.035f && std::fabs(z) > 15.8f) {
             y = 0.0f;
+        }
+    }
+    // Flip inside-out pit shaft walls and pit bottom triangles in rwarena.gmf (Jolt Y-up space:
+    // x in [7.95, 12.05], z in [-6.05, -1.95], pit center (9.99, -2.0, -4.0)) so walls face inward
+    // and the pit floor faces +Y instead of letting bots clip straight through backfaces.
+    for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+        const std::uint32_t i0 = idx[t], i1 = idx[t + 1], i2 = idx[t + 2];
+        if (static_cast<size_t>(i0) * 3 + 2 >= verts.size() ||
+            static_cast<size_t>(i1) * 3 + 2 >= verts.size() ||
+            static_cast<size_t>(i2) * 3 + 2 >= verts.size()) continue;
+        const V3 a{verts[i0 * 3], verts[i0 * 3 + 1], verts[i0 * 3 + 2]};
+        const V3 b{verts[i1 * 3], verts[i1 * 3 + 1], verts[i1 * 3 + 2]};
+        const V3 c{verts[i2 * 3], verts[i2 * 3 + 1], verts[i2 * 3 + 2]};
+        auto inPitXZ = [](const V3& p) {
+            return p.x >= 7.95f && p.x <= 12.05f && p.z >= -6.05f && p.z <= -1.95f;
+        };
+        if (!inPitXZ(a) || !inPitXZ(b) || !inPitXZ(c)) continue;
+        const float minY = std::min({a.y, b.y, c.y});
+        if (minY >= -0.5f) continue;
+        const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+        const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+        const float nx = uy * vz - uz * vy;
+        const float ny = uz * vx - ux * vz;
+        const float nz = ux * vy - uy * vx;
+        const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl < 1e-6f) continue;
+        if (std::fabs(ny) > 0.7f * nl) {
+            if (ny < 0.f) std::swap(idx[t + 1], idx[t + 2]);
+        } else if (std::fabs(ny) < 0.3f * nl) {
+            const float mx = (a.x + b.x + c.x) / 3.f;
+            const float mz = (a.z + b.z + c.z) / 3.f;
+            if (nx * (9.99f - mx) + nz * (-4.0f - mz) < 0.f) {
+                std::swap(idx[t + 1], idx[t + 2]);
+            }
         }
     }
     auto emitQuad = [&](V3 a, V3 b, V3 c, V3 d) {

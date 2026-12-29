@@ -3381,10 +3381,10 @@ int main(int argc, char** argv) {
                     ra2::sim::PhysicsWorld::BurstId burst = -1;
                     if (a.isBurst) {
                         const float fireSpeed = a.burstSpeed > 0.f ? a.burstSpeed : std::max(a.speed, 10.f);
-                        const float fireGain = a.burstGain > 0.f ? (a.burstGain + a.burstForce * 0.25f) : std::max(a.gain, 20.f);
-                        const float fireTorque = fireGain * torqueScale * burstTorqueScale;
+                        const float fireGain = a.burstGain > 0.f ? a.burstGain : std::max(a.gain, 20.f);
+                        const float fireTorque = fireGain * (torqueScale * kMotorPowerFrac) * burstTorqueScale;
                         const float retractSpeed = a.speed > 0.f ? std::min(a.speed, fireSpeed * 0.5f) : fireSpeed * 0.5f;
-                        const float retractTorque = a.gain > 0.f ? std::min(a.gain * torqueScale * burstTorqueScale, fireTorque)
+                        const float retractTorque = a.gain > 0.f ? std::min(a.gain * (torqueScale * kMotorPowerFrac) * burstTorqueScale, fireTorque)
                                                                  : fireTorque * 0.5f;
                         burst = physics->addBurstMotor(hinge, st.simBodies[st.bodyOfComp[a.comp]], st.simBodies[st.axleIdx[a.comp]],
                                                        a.burstSweep, fireSpeed, fireTorque, retractSpeed, retractTorque,
@@ -4146,7 +4146,8 @@ int main(int argc, char** argv) {
                 if (d.hingeLimited && t == 0.f) {
                     physics->setHingeMotor(d.hinge, 0.f, 0.f, 0.f);
                 } else {
-                    physics->setHingeMotor(d.hinge, motorSign * t * d.speed, t == 0.f && d.freewheel ? power * 0.5f : power, throttleFrac);
+                    const float cmdSpeed = d.hingeLimited ? d.speed : ra2::sim::ra2EffectiveSpinSpeed(d.speed);
+                    physics->setHingeMotor(d.hinge, motorSign * t * cmdSpeed, t == 0.f && d.freewheel ? power * 0.5f : power, throttleFrac);
                 }
             }
         }
@@ -5020,9 +5021,6 @@ int main(int argc, char** argv) {
                 physics->rebuildDynamicCompound(st.simBodies[bi], remByBody[bi], 0.5f, rawRemMass[bi]);
             }
         }
-        for (int bi = 0; bi < nBodies; ++bi) {
-            if (dirtyBatchBody[bi]) rebuildBodyOpaqueBatches(botIdx, bi);
-        }
 
         // Spawn a single loose Arenium debris body preserving exact live world pose & momentum.
         ra2::sim::BodyId debrisBodyId = ra2::sim::kInvalidBody;
@@ -5141,9 +5139,21 @@ int main(int argc, char** argv) {
         }
         for (int bi = 0; bi < nBodies; ++bi) {
             auto& ob = st.opaqueByBody[bi];
+            const size_t prevSz = ob.size();
             ob.erase(std::remove_if(ob.begin(), ob.end(),
                                     [&](int gi) { return gi >= 0 && gi < static_cast<int>(st.partBodyIdx.size()) && st.partBodyIdx[gi] < 0; }),
                      ob.end());
+            if (ob.size() != prevSz) dirtyBatchBody[bi] = 1;
+        }
+        // Rebuild/clear opaque batches only after detached parts have been removed from partBodyIdx & opaqueByBody.
+        for (int bi = 0; bi < nBodies; ++bi) {
+            if (!dirtyBatchBody[bi]) continue;
+            if (st.simBodies[bi] == ra2::sim::kInvalidBody) {
+                if (bi < static_cast<int>(st.opaqueBatches.size())) st.opaqueBatches[bi].clear();
+                if (bi < static_cast<int>(st.opaqueUnmergedByBody.size())) st.opaqueUnmergedByBody[bi].clear();
+            } else {
+                rebuildBodyOpaqueBatches(botIdx, bi);
+            }
         }
         if (debrisBodyId != ra2::sim::kInvalidBody && !db.parts.empty()) {
             if (!headless) particles.emitDetachBurst(debrisOrigin.x, debrisOrigin.y, debrisOrigin.z);

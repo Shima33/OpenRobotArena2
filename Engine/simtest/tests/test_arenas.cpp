@@ -2337,3 +2337,138 @@ RA2_TEST(arena, battlebox_hammers_saws_and_hellraisers, StockAssets) {
                         hamMaxAng[0], hamMaxAng[1], hamMaxAng[2], hamMaxAng[3],
                         hellMaxAng, sawPeak, sawMaxDx, std::max(hellMaxRestDrift, sawMaxRestDrift)));
 }
+
+RA2_TEST(arena, rwarena_pit_winding_and_cover_flush, StockAssets) {
+    namespace fs = std::filesystem;
+    const fs::path gmfPath = ctx.env.dslRoot / "Arenas" / "lt_rwarena" / "rwarena.gmf";
+    std::error_code ec;
+    RA2_SKIP_IF(ctx.env.dslRoot.empty() || !fs::exists(gmfPath, ec), "DSL 2.1 rwarena.gmf not found");
+
+    ra2::GmfModel gm = ra2::loadGmfFile(gmfPath.string());
+    const ra2::GmfObject* colObj = nullptr;
+    const ra2::GmfObject* pitCoverObj = nullptr;
+    for (const auto& o : gm.objects) {
+        if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty()) {
+            if (iequals(o.name, "arena_collision")) colObj = &o;
+            else if (iequals(o.name, "pitcover")) pitCoverObj = &o;
+        }
+    }
+    RA2_REQUIRE(colObj && pitCoverObj);
+
+    const ra2::GmfBodyTm* pitCoverBody = nullptr;
+    for (const auto& b : gm.allBodies) {
+        if (iequals(b.name, "pitcover")) { pitCoverBody = &b; break; }
+    }
+    RA2_REQUIRE(pitCoverBody);
+
+    // Build Jolt RH arena_collision mesh (z negated, matching appendArenaColMesh).
+    std::vector<float> verts;
+    std::vector<uint32_t> idx;
+    verts.reserve(colObj->mesh.verts.size() * 3);
+    for (const auto& v : colObj->mesh.verts) {
+        const auto& m = colObj->tm.m;
+        const float wx = v.x * m[0][0] + v.y * m[1][0] + v.z * m[2][0] + m[3][0];
+        const float wy = v.x * m[0][1] + v.y * m[1][1] + v.z * m[2][1] + m[3][1];
+        const float wz = -(v.x * m[0][2] + v.y * m[1][2] + v.z * m[2][2] + m[3][2]);
+        verts.insert(verts.end(), {wx, wy, wz});
+    }
+    for (size_t fi = 0; fi < colObj->mesh.faces.size(); ++fi) {
+        const auto& f = colObj->mesh.faces[fi];
+        uint32_t i0 = static_cast<uint32_t>(f[0]);
+        uint32_t i1 = static_cast<uint32_t>(f[1]);
+        uint32_t i2 = static_cast<uint32_t>(f[2]);
+        if (fi < colObj->mesh.normals.size()) {
+            const auto& m = colObj->tm.m;
+            const auto& fn0 = colObj->mesh.normals[fi][0];
+            const float fnx = fn0.x * m[0][0] + fn0.y * m[1][0] + fn0.z * m[2][0];
+            const float fny = fn0.x * m[0][1] + fn0.y * m[1][1] + fn0.z * m[2][1];
+            const float fnz = -(fn0.x * m[0][2] + fn0.y * m[1][2] + fn0.z * m[2][2]);
+            const float ax = verts[i0 * 3], ay = verts[i0 * 3 + 1], az = verts[i0 * 3 + 2];
+            const float bx = verts[i1 * 3], by = verts[i1 * 3 + 1], bz = verts[i1 * 3 + 2];
+            const float cx = verts[i2 * 3], cy = verts[i2 * 3 + 1], cz = verts[i2 * 3 + 2];
+            const float ux = bx - ax, uy = by - ay, uz = bz - az;
+            const float vx = cx - ax, vy = cy - ay, vz = cz - az;
+            const float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+            if (fnx * fnx + fny * fny + fnz * fnz > 1e-12f && (nx * fnx + ny * fny + nz * fnz) < 0.f) {
+                std::swap(i1, i2);
+            }
+        }
+        idx.insert(idx.end(), {i0, i1, i2});
+    }
+
+    patchRwarenaWallSeams(verts, idx);
+
+    int pitFloorTris = 0, pitWallTris = 0;
+    for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+        const uint32_t i0 = idx[t], i1 = idx[t + 1], i2 = idx[t + 2];
+        const V3 a{verts[i0 * 3], verts[i0 * 3 + 1], verts[i0 * 3 + 2]};
+        const V3 b{verts[i1 * 3], verts[i1 * 3 + 1], verts[i1 * 3 + 2]};
+        const V3 c{verts[i2 * 3], verts[i2 * 3 + 1], verts[i2 * 3 + 2]};
+        auto inPitXZ = [](const V3& p) {
+            return p.x >= 7.95f && p.x <= 12.05f && p.z >= -6.05f && p.z <= -1.95f;
+        };
+        if (!inPitXZ(a) || !inPitXZ(b) || !inPitXZ(c)) continue;
+        if (std::min({a.y, b.y, c.y}) >= -0.5f) continue;
+        const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+        const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+        const float nx = uy * vz - uz * vy;
+        const float ny = uz * vx - ux * vz;
+        const float nz = ux * vy - uy * vx;
+        const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl < 1e-6f) continue;
+        if (std::fabs(ny) > 0.7f * nl) {
+            RA2_CHECK_GT(ny, 0.f);
+            ++pitFloorTris;
+        } else if (std::fabs(ny) < 0.3f * nl) {
+            const float mx = (a.x + b.x + c.x) / 3.f;
+            const float mz = (a.z + b.z + c.z) / 3.f;
+            RA2_CHECK_GT(nx * (9.99f - mx) + nz * (-4.0f - mz), 0.f);
+            ++pitWallTris;
+        }
+    }
+    RA2_CHECK_EQ(pitFloorTris, 2);
+    RA2_CHECK_EQ(pitWallTris, 8);
+
+    // Verify pitcover extrudes 5 cm downward so its top face stays flush at y = 0.0.
+    const V3 pitOrigin{pitCoverBody->tm.m[3][0], pitCoverBody->tm.m[3][1], -pitCoverBody->tm.m[3][2]};
+    const auto hulls = buildDynamicArenaHulls(*pitCoverObj, pitCoverBody->tm, pitOrigin, 0.4f, false);
+    RA2_REQUIRE(!hulls.empty());
+    float minY = 1e9f, maxY = -1e9f;
+    for (const auto& hp : hulls) {
+        for (size_t k = 1; k < hp.xyz.size(); k += 3) {
+            minY = std::min(minY, hp.xyz[k]);
+            maxY = std::max(maxY, hp.xyz[k]);
+        }
+    }
+    RA2_CHECK_LE(maxY, 0.001f);
+    RA2_CHECK_LE(minY, -0.045f);
+    ctx.setNote(fmtNote("pitFloor=%d pitWall=%d coverY=[%.3f,%.3f]", pitFloorTris, pitWallTris, minY, maxY));
+}
+
+RA2_TEST(arena, dsltourney_unyield_saws_stay_static, StockAssets) {
+    namespace fs = std::filesystem;
+    const fs::path gmfPath = ctx.env.dslRoot / "Arenas" / "DSLTourney" / "DSLTourney.gmf";
+    std::error_code ec;
+    RA2_SKIP_IF(ctx.env.dslRoot.empty() || !fs::exists(gmfPath, ec), "DSL 2.1 DSLTourney.gmf not found");
+
+    ra2::GmfModel gm = ra2::loadGmfFile(gmfPath.string());
+    const ra2::GmfBodyTm* sawsBody = nullptr;
+    for (const auto& b : gm.allBodies) {
+        if (iequals(b.name, "saws")) { sawsBody = &b; break; }
+    }
+    RA2_REQUIRE(sawsBody);
+    RA2_CHECK_GT(sawsBody->mass, 0.f);
+    RA2_CHECK(sawsBody->unyield);
+    bool hasConstraint = false;
+    for (const auto& hg : gm.hinges) {
+        if (iequals(hg.b1, "saws") || iequals(hg.b2, "saws")) hasConstraint = true;
+    }
+    for (const auto& pc : gm.pointConstraints) {
+        if (iequals(pc.b1, "saws") || iequals(pc.b2, "saws")) hasConstraint = true;
+    }
+    for (const auto& dp : gm.dashpots) {
+        if (iequals(dp.b1, "saws") || iequals(dp.b2, "saws")) hasConstraint = true;
+    }
+    RA2_CHECK(!hasConstraint);
+    ctx.setNote(fmtNote("saws mass=%.1f unyield=%d constrained=%d", sawsBody->mass, sawsBody->unyield ? 1 : 0, hasConstraint ? 1 : 0));
+}

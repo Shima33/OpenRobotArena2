@@ -1468,8 +1468,9 @@ bool loadArenaScene(const std::string& arenaPath, const std::string& assets, Sha
             if (ieqName(hg.b1, b.name)) isHingeParent = true;
         }
         // mass == 0 with no dynamic constraint or hinge means a static arena body, even if exported with inactive=1 (e.g. DSL Ice Arena).
-        const bool isMovable = (b.mass > 0.f) || hasDynConstraint || isHingeChild;
-        const bool wantDyn = isMovable && (!b.noCollision || hasDynConstraint || isHingeChild || (isHingeParent && b.mass > 0.f));
+        // unyield == 1 ("Unyielding") with no dynamic constraint or hinge child also stays static (e.g. DSLTourney corner saws).
+        const bool isMovable = (b.mass > 0.f && !b.unyield) || hasDynConstraint || isHingeChild;
+        const bool wantDyn = isMovable && (!b.noCollision || hasDynConstraint || isHingeChild || (isHingeParent && b.mass > 0.f && !b.unyield));
         if (!wantDyn) continue;
 
         const GmfObject* colObj = nullptr;

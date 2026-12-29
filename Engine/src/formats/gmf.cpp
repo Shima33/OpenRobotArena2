@@ -189,7 +189,7 @@ void skipBodies(BinReader& r, GmfModel& model, int depth = 0) {
         std::string bodyName = r.str();
         const float mass = r.f(), elasticity = r.f(), friction = r.f();
         r.f();  // optimizationLevel
-        r.i(); const int u2 = r.i();
+        const bool unyield = r.i() != 0; const int u2 = r.i();
         std::string geoproxy = normalizeNone(r.str());
         const bool useDisp = r.b() != 0;
         const bool noColl = r.b() != 0;
@@ -205,6 +205,7 @@ void skipBodies(BinReader& r, GmfModel& model, int depth = 0) {
         btm.useDisp = useDisp;
         btm.noCollision = noColl;
         btm.inactive = inactive;
+        btm.unyield = unyield;
         btm.isInfinitePlane = (u3 == 1);
         btm.isSubBody = (depth > 0);
         btm.shapeType = u2;
