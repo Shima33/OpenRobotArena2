@@ -2,6 +2,7 @@
 // Hardened, non-throwing Robot Arena 2 install-root discovery helpers.
 // Safe against Windows junctions/reparse points, permission errors, and non-ACP Unicode folder names
 // (including under MSVC /D_HAS_EXCEPTIONS=0 where std::filesystem::path::string() aborts on unmappable code points).
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -92,9 +93,29 @@ inline std::vector<std::filesystem::path> scanGameRootCandidates(
         }
     };
 
-    const std::filesystem::path starts[2] = {stripTrailingSeparator(exeDir), stripTrailingSeparator(cwd)};
+    auto sameDir = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+        std::error_code e;
+        if (a == b) return true;
+        return std::filesystem::equivalent(a, b, e) && !e;
+    };
+
+    auto isSkippableDirName = [](const std::filesystem::path& p) {
+        std::string n = safePathToString(p.filename());
+        for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return n == "windows" || n == "programdata" || n == "appdata" ||
+               n == "$recycle.bin" || n == "system volume information" ||
+               n == ".git" || n == "node_modules";
+    };
+
+    std::vector<std::filesystem::path> starts;
+    const std::filesystem::path exeStart = stripTrailingSeparator(exeDir);
+    if (!exeStart.empty()) starts.push_back(exeStart);
+    const std::filesystem::path cwdStart = stripTrailingSeparator(cwd);
+    if (!cwdStart.empty() && (starts.empty() || !sameDir(starts[0], cwdStart))) {
+        starts.push_back(cwdStart);
+    }
+
     for (const auto& start : starts) {
-        if (start.empty()) continue;
         std::filesystem::path d = start;
         for (int up = 0; up < 6 && !d.empty(); ++up) {
             addCandidate(d);
@@ -110,25 +131,43 @@ inline std::vector<std::filesystem::path> scanGameRootCandidates(
     }
 
     const auto opts = std::filesystem::directory_options::skip_permission_denied;
+    std::vector<std::filesystem::path> visitedParents;
     for (const auto& start : starts) {
-        if (start.empty()) continue;
         std::filesystem::path d = start;
         for (int up = 0; up < 4 && !d.empty(); ++up) {
+            bool alreadyVisited = false;
             try {
-                std::error_code dirEc;
-                std::filesystem::directory_iterator it(d, opts, dirEc);
-                std::filesystem::directory_iterator end;
-                while (!dirEc && it != end) {
-                    try {
-                        std::error_code entEc;
-                        if (it->is_directory(entEc) && !entEc) {
-                            addCandidate(it->path());
-                        }
-                    } catch (...) {
+                for (const auto& vp : visitedParents) {
+                    if (sameDir(vp, d)) {
+                        alreadyVisited = true;
+                        break;
                     }
-                    it.increment(dirEc);
                 }
             } catch (...) {
+            }
+            if (!alreadyVisited) {
+                visitedParents.push_back(d);
+                try {
+                    std::error_code dirEc;
+                    std::filesystem::directory_iterator it(d, opts, dirEc);
+                    std::filesystem::directory_iterator end;
+                    while (!dirEc && it != end) {
+                        try {
+                            std::error_code entEc;
+                            if (it->is_symlink(entEc) && !entEc) {
+                                it.increment(dirEc);
+                                continue;
+                            }
+                            entEc.clear();
+                            if (it->is_directory(entEc) && !entEc && !isSkippableDirName(it->path())) {
+                                addCandidate(it->path());
+                            }
+                        } catch (...) {
+                        }
+                        it.increment(dirEc);
+                    }
+                } catch (...) {
+                }
             }
             std::filesystem::path parent;
             try {

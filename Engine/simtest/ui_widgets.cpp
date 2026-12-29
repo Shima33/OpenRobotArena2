@@ -2,6 +2,7 @@
 #include "ui_widgets.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -9,9 +10,11 @@
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "formats/bot.hpp"
@@ -729,13 +732,13 @@ void saveInstalls(const fs::path& exeDir, const std::vector<Install>& all, const
 // Components = unique .txt definitions across Components.cfz and loose Components/**/*.txt (falling back to subfolders).
 Install describeInstall(const fs::path& root) {
     Install in;
-    in.path = root.string();
+    in.path = ra2::safePathToString(root);
     std::error_code ec;
 
     // 1. Teams
     AiData tmpAi;
     const fs::path aiTeamsTxt = root / "AI" / "Teams.txt";
-    if (fs::exists(aiTeamsTxt, ec) && tmpAi.loadTeamsTxt(aiTeamsTxt.string()) && !tmpAi.teams().empty()) {
+    if (fs::exists(aiTeamsTxt, ec) && tmpAi.loadTeamsTxt(ra2::safePathToString(aiTeamsTxt)) && !tmpAi.teams().empty()) {
         in.teams = static_cast<int>(tmpAi.teams().size());
     } else {
         auto countTeamDirs = [&](const fs::path& dir) {
@@ -809,34 +812,14 @@ Install describeInstall(const fs::path& root) {
         if (!mf.read(magic, 4) || std::memcmp(magic, "CFL3", 4) != 0) continue;
         mf.close();
         try {
-            for (const CfzEntry& ce : loadCfzFile(cfzPath.string())) addCompKey(ce.name);
+            for (const std::string& name : ra2::loadCfzIndexNames(cfzPath)) addCompKey(name);
         } catch (...) {
         }
     }
     const fs::path compDir = root / "Components";
+    int fallbackDirCount = 0;
+    fs::path stylesDir;
     if (fs::exists(compDir, ec) && !ec) {
-        try {
-            std::error_code dirEc;
-            fs::recursive_directory_iterator it(compDir, fs::directory_options::skip_permission_denied, dirEc);
-            fs::recursive_directory_iterator end;
-            while (!dirEc && it != end) {
-                try {
-                    std::error_code fe;
-                    if (it->is_regular_file(fe) && !fe) {
-                        std::error_code relEc;
-                        const fs::path relPath = fs::relative(it->path(), compDir, relEc);
-                        if (!relEc) addCompKey(ra2::safePathToString(relPath));
-                    }
-                } catch (...) {
-                }
-                it.increment(dirEc);
-            }
-        } catch (...) {
-        }
-    }
-    if (!compKeys.empty()) {
-        in.components = static_cast<int>(compKeys.size());
-    } else if (fs::exists(compDir, ec) && !ec) {
         try {
             std::error_code dirEc;
             fs::directory_iterator it(compDir, fs::directory_options::skip_permission_denied, dirEc);
@@ -844,10 +827,13 @@ Install describeInstall(const fs::path& root) {
             while (!dirEc && it != end) {
                 try {
                     std::error_code entEc;
-                    if (it->is_directory(entEc) && !entEc) {
+                    if (it->is_regular_file(entEc) && !entEc) {
+                        addCompKey(ra2::safePathToString(it->path().filename()));
+                    } else if (it->is_directory(entEc) && !entEc) {
                         std::string fn = ra2::safePathToString(it->path().filename());
                         std::transform(fn.begin(), fn.end(), fn.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                        if (fn != "styles") ++in.components;
+                        if (fn == "styles") stylesDir = it->path();
+                        else ++fallbackDirCount;
                     }
                 } catch (...) {
                 }
@@ -856,6 +842,26 @@ Install describeInstall(const fs::path& root) {
         } catch (...) {
         }
     }
+    if (!stylesDir.empty()) {
+        try {
+            std::error_code dirEc;
+            fs::directory_iterator it(stylesDir, fs::directory_options::skip_permission_denied, dirEc);
+            fs::directory_iterator end;
+            while (!dirEc && it != end) {
+                try {
+                    std::error_code entEc;
+                    if (it->is_regular_file(entEc) && !entEc) {
+                        addCompKey("styles\\" + ra2::safePathToString(it->path().filename()));
+                    }
+                } catch (...) {
+                }
+                it.increment(dirEc);
+            }
+        } catch (...) {
+        }
+    }
+    in.components = !compKeys.empty() ? static_cast<int>(compKeys.size()) : fallbackDirCount;
+    in.metadataReady = true;
     return in;
 }
 
@@ -877,16 +883,12 @@ std::vector<Install> findGameInstalls(const fs::path& exeDir, std::vector<std::s
         if (!s.empty()) autoFound.push_back(std::move(s));
     }
     std::vector<Install> out;
+    out.reserve(candidates.size());
     for (const fs::path& c : candidates) {
-        try {
-            Install in = describeInstall(c);
-            if (in.path.empty()) in.path = ra2::safePathToString(c);
-            if (!in.path.empty()) out.push_back(std::move(in));
-        } catch (...) {
-            Install in;
-            in.path = ra2::safePathToString(c);
-            if (!in.path.empty()) out.push_back(std::move(in));
-        }
+        Install in;
+        in.path = ra2::safePathToString(c);
+        in.metadataReady = false;
+        if (!in.path.empty()) out.push_back(std::move(in));
     }
     return out;
 }
@@ -902,11 +904,57 @@ std::string pickInstall(std::vector<Install>& installs, const std::vector<std::s
         return {};
     }
     SetTargetFPS(60);
+
+    std::vector<fs::path> pendingPaths;
+    pendingPaths.reserve(installs.size());
+    for (const Install& in : installs) {
+        if (!in.metadataReady && !in.path.empty()) pendingPaths.emplace_back(in.path);
+    }
+    std::atomic<bool> stopScan{false};
+    std::mutex metaMtx;
+    std::vector<Install> completed;
+    std::thread metaWorker;
+    if (!pendingPaths.empty()) {
+        metaWorker = std::thread([pending = std::move(pendingPaths), &stopScan, &metaMtx, &completed]() {
+            for (const fs::path& p : pending) {
+                if (stopScan.load(std::memory_order_relaxed)) break;
+                Install desc;
+                desc.path = ra2::safePathToString(p);
+                try {
+                    desc = describeInstall(p);
+                    if (desc.path.empty()) desc.path = ra2::safePathToString(p);
+                    desc.metadataReady = true;
+                } catch (...) {
+                    desc.metadataReady = true;
+                }
+                std::lock_guard<std::mutex> lock(metaMtx);
+                completed.push_back(std::move(desc));
+            }
+        });
+    }
+
     int sel = 0;
     float scroll = 0;
     std::string chosen;
     const int rowH = 72, top = 90, bottom = 60;
     while (!WindowShouldClose()) {
+        {
+            std::vector<Install> ready;
+            {
+                std::lock_guard<std::mutex> lock(metaMtx);
+                if (!completed.empty()) ready.swap(completed);
+            }
+            for (const Install& desc : ready) {
+                for (Install& in : installs) {
+                    if (in.path == desc.path) {
+                        in.teams = desc.teams;
+                        in.components = desc.components;
+                        in.metadataReady = true;
+                        break;
+                    }
+                }
+            }
+        }
         if (IsFileDropped()) {
             FilePathList f = LoadDroppedFiles();
             for (unsigned i = 0; i < f.count; ++i) {
@@ -978,7 +1026,11 @@ std::string pickInstall(std::vector<Install>& installs, const std::vector<std::s
             std::string name = ra2::safePathToString(p.filename());
             if (name.empty()) name = installs[i].path;
             DrawText(name.c_str(), 30, static_cast<int>(y) + 10, 22, WHITE);
-            DrawText(TextFormat("%d teams   %d components", installs[i].teams, installs[i].components), 30, static_cast<int>(y) + 40, 16, Color{140, 200, 255, 255});
+            if (installs[i].metadataReady) {
+                DrawText(TextFormat("%d teams   %d components", installs[i].teams, installs[i].components), 30, static_cast<int>(y) + 40, 16, Color{140, 200, 255, 255});
+            } else {
+                DrawText("Scanning...", 30, static_cast<int>(y) + 40, 16, Color{130, 150, 180, 255});
+            }
             const int w = MeasureText(installs[i].path.c_str(), 14);
             DrawText(installs[i].path.c_str(), std::max(300, GetScreenWidth() - 36 - w), static_cast<int>(y) + 42, 14, GRAY);
         }
@@ -988,7 +1040,9 @@ std::string pickInstall(std::vector<Install>& installs, const std::vector<std::s
         DrawText("Up/Down or click to select, double-click to load", 24, GetScreenHeight() - 40, 16, GRAY);
         EndDrawing();
     }
+    stopScan.store(true, std::memory_order_relaxed);
     CloseWindow();
+    if (metaWorker.joinable()) metaWorker.join();
     return chosen;
 }
 

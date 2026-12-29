@@ -135,7 +135,7 @@ JoltRuntime* gRuntime = nullptr;
 // Safety ceilings strictly above every Stock RA2 value to prevent solver impulse overflow in large DSL rumbles.
 constexpr float kMaxHullFriction = 5.0f;
 constexpr float kMaxUnlimitedSpinVel = 600.f;
-constexpr float kMaxLimitedHingeVel = 24.f;
+constexpr float kMaxLimitedHingeVel = 16.f;
 constexpr float kMaxLimitedHingeTorque = 4000.f;
 constexpr float kMaxLimitedHingeHoldTorque = 4000.f;
 constexpr float kMaxServoVel = 100.f;
@@ -505,6 +505,7 @@ struct PhysicsWorld::Impl {
         int allWheelCount = 0;
         int groundedCount = 0;
         float mass = 1.f;
+        float invIy = 0.f;
         bool isCar = false;
         bool hasSteered = false;
         bool anyDrive = false;
@@ -916,6 +917,7 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             ag.com = Vec3(cb.GetCenterOfMassPosition());
             ag.pv = cb.GetLinearVelocity();
             ag.av = cb.GetAngularVelocity();
+            ag.invIy = cb.GetMotionProperties()->GetInverseInertiaDiagonal().GetY();
         }
     }
     for (int wi = 0; wi < nWheels; ++wi) {
@@ -1039,6 +1041,19 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         // 1) Turn torque deadzone (0x00485C32, 145 N*m) + grounded quadratic angular brake (0x00485CB5 -> 0x00485EC0, 0.05 * 60 = 3.0).
         if (gc.driveTorqueSum.Length() > 145.f) {
             bi.AddTorque(cid, gc.driveTorqueSum);
+            const float driveYaw = gc.driveTorqueSum.GetY();
+            const float wy = gc.av.GetY();
+            if (gc.groundedCount > 0 && gc.allWheelCount > 0 &&
+                std::fabs(driveYaw) > 145.f && wy * driveYaw < 0.f && std::fabs(wy) > 1e-4f) {
+                const float wMag = gc.av.Length();
+                const float gFrac = static_cast<float>(gc.groundedCount) / static_cast<float>(gc.allWheelCount);
+                float rawYaw = (wMag * 3.0f + 4.0f) * gc.mass * gFrac * surfGrip * std::fabs(wy);
+                if (gc.invIy > 0.f) {
+                    const float maxYaw = 0.5f * std::fabs(wy) / (gc.invIy * kStep);
+                    rawYaw = std::min(rawYaw, maxYaw);
+                }
+                bi.AddTorque(cid, Vec3(0.f, -std::copysign(rawYaw, wy), 0.f));
+            }
         } else if (gc.groundedCount > 0) {
             const float wMag = gc.av.Length();
             if (wMag > 1e-4f && gc.allWheelCount > 0) {

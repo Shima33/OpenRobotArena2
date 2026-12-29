@@ -808,6 +808,12 @@ RA2_TEST(workshop, component_mirroring, StockAssets) {
     ctx.setNote(fmtNote("ctrX=%.2f motors=%zu wheels=%zu", ctr.x, motGrp.items.size(), whlGrp.items.size()));
 }
 
+RA2_TEST(workshop, spin_motor_torque_matches_arena, Unit) {
+    // Bot Lab Test Drive SpinMotor torque per gain must match Arena (FUN_004810e0: gain * 40.0 N*m).
+    RA2_CHECK_NEAR(ra2::wiring::kTorqueScale * ra2::wiring::kMotorPowerFrac, 40.f, 1e-4f);
+    RA2_CHECK_NEAR(68.f * ra2::wiring::kTorqueScale * ra2::wiring::kMotorPowerFrac, 2720.f, 1e-2f);
+}
+
 RA2_TEST(workshop, wiring_editor_and_io, StockAssets) {
     using namespace ra2::wiring;
     using namespace ra2::placer;

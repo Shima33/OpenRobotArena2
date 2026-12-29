@@ -113,6 +113,7 @@ struct BotSimState {
     ra2::combat::BotCombatState combat;
     std::vector<int> hullBodyIdx;
     float minChildMass = 1.f;
+    std::vector<float> minBodyMass;
     bool prevWhipping = false;
     float prevTurn = 0.f;
     bool prevInZone = false;

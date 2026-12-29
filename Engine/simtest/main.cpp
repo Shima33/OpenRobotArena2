@@ -3219,11 +3219,22 @@ int main(int argc, char** argv) {
             }
             const float chassisMass = rawGroupMass[0];
             st.minChildMass = std::max(1.0f, chassisMass * 0.05f);
+            st.minBodyMass.assign(next, st.minChildMass);
+            if (!st.minBodyMass.empty()) st.minBodyMass[0] = 0.f;
+            for (const AxleDef& a : axleDefs) {
+                if (a.isSteering || a.comp < 0 || a.comp >= n) continue;
+                const int bi = st.axleIdx[a.comp];
+                if (bi <= 0 || bi >= next) continue;
+                if (!a.isWheel && !a.isBurst && !a.isServo && !a.isSlider && a.gain <= 0.f) {
+                    st.minBodyMass[bi] = 1.0f;
+                }
+            }
             for (int k = 1; k < next; ++k) {
                 if (groups[k].empty()) continue;
                 const float m = rawGroupMass[k];
-                if (m > 0.f && m < st.minChildMass) {
-                    const float scale = st.minChildMass / m;
+                const float minM = st.minBodyMass[k];
+                if (m > 0.f && m < minM) {
+                    const float scale = minM / m;
                     for (auto& h : groups[k]) if (h.mass > 0.f) h.mass *= scale;
                 }
             }
@@ -3408,7 +3419,8 @@ int main(int argc, char** argv) {
                     if (wheel >= 0 && !a.gripHulls.empty()) physics->setWheelGripShape(wheel, a.gripHulls);
                     ra2::sim::PhysicsWorld::BurstId burst = -1;
                     if (a.isBurst) {
-                        const float fireSpeed = a.burstSpeed > 0.f ? a.burstSpeed : std::max(a.speed, 10.f);
+                        const float rawFireSpeed = a.burstSpeed > 0.f ? a.burstSpeed : std::max(a.speed, 10.f);
+                        const float fireSpeed = ra2::sim::ra2EffectiveSpinSpeed(rawFireSpeed);
                         const float fireGain = a.burstGain > 0.f ? a.burstGain : std::max(a.gain, 20.f);
                         const float fireTorque = fireGain * (torqueScale * kMotorPowerFrac) * burstTorqueScale;
                         const float retractSpeed = a.speed > 0.f ? std::min(a.speed, fireSpeed * 0.5f) : fireSpeed * 0.5f;
@@ -3856,6 +3868,19 @@ int main(int argc, char** argv) {
             }
             bp.hasFlipper = (aiName == "Flipper") || (prof && prof->isFlipper) || ((aiName == "Rammer" || (prof && prof->useCharge && !prof->useEngage)) && hasBurst);
             bp.carSteering = gAi.isCarSteering(s.path, s.bot.name) || hasSteering;
+            if (!b) {
+                const std::string lowSpinCheck = lower(st.spinTrigger);
+                bool hasSpinCtrl = false;
+                for (const BotControl& ctl : s.bot.controls) {
+                    if (lower(ctl.name) == lowSpinCheck) { hasSpinCtrl = true; break; }
+                }
+                if (hasSpinCtrl) {
+                    bp.useProfile = true;
+                    bp.profCharge = true;
+                    bp.profSpinner = true;
+                    bp.spinRange = std::max(bp.spinRange, 40.f);
+                }
+            }
             st.brain = std::make_unique<botai::Brain>(aiName, bp);
             st.brain->setTickPhase(static_cast<float>(i % 8) * (botai::Brain::kTickInterval / 8.f));
             const std::string lowSpinTrig = lower(st.spinTrigger);
@@ -4926,8 +4951,9 @@ int main(int argc, char** argv) {
                     st.simBodies[bi] = ra2::sim::kInvalidBody;
                     if (bi < static_cast<int>(st.bodyValid.size())) st.bodyValid[bi] = false;
                 } else if (!remByBody[bi].empty()) {
-                    if (bi > 0 && rawRemMass[bi] > 0.f && rawRemMass[bi] < st.minChildMass) {
-                        const float sc = st.minChildMass / rawRemMass[bi];
+                    const float minM = (bi < static_cast<int>(st.minBodyMass.size())) ? st.minBodyMass[bi] : st.minChildMass;
+                    if (bi > 0 && rawRemMass[bi] > 0.f && rawRemMass[bi] < minM) {
+                        const float sc = minM / rawRemMass[bi];
                         for (auto& h : remByBody[bi]) if (h.mass > 0.f) h.mass *= sc;
                     }
                     physics->rebuildDynamicCompound(st.simBodies[bi], remByBody[bi], 0.5f, rawRemMass[bi]);

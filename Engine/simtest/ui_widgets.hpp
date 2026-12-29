@@ -21,6 +21,7 @@ struct UiTexBg {
 struct Install {
     std::string path;
     int teams = 0, components = 0;
+    bool metadataReady = false;
 };
 
 void playUiClick(float vol = 0.60f, float pitch = 1.0f);

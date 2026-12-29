@@ -18,9 +18,9 @@ inline constexpr int kGridCols = 3;
 inline constexpr int kGridRows = 3;
 inline constexpr int kMaxCtrlNameLen = 24;
 
-// Match live simulation physics tuning constants (simtest/main.cpp).
+// Match live simulation physics tuning constants (simtest/main.cpp & simtest/scene_types.hpp).
 inline constexpr float kTorqueScale = 70.f;
-inline constexpr float kMotorPowerFrac = 0.44f;
+inline constexpr float kMotorPowerFrac = 40.f / 70.f;
 inline constexpr float kWheelDriveScale = 2.f;
 inline constexpr float kPistonForceScale = 50.f;
 

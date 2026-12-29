@@ -2693,6 +2693,8 @@ RA2_TEST(physics, ra2_physics_parity_patch, Unit) {
     RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(35.f), 35.f, 1e-4f);
     RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(60.f), 45.25f, 1e-3f);
     RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(194.f), 100.19f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(100.f), 61.65f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(150.f), 82.15f, 1e-3f);
     RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(300.f), 143.65f, 1e-3f);
     RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(-194.f), -100.19f, 1e-3f);
 
@@ -2777,4 +2779,69 @@ RA2_TEST(physics, ra2_physics_parity_patch, Unit) {
 
     ctx.setNote(fmtNote("air=%.2f/%.2f term=%.2f/%.2f angDrop=%.2f/%.2f",
                         vAirPlain, vAirMagic, v200, v600, dropHigh, dropLow));
+}
+
+RA2_TEST(physics, horizontal_flail_spinner_stability, Unit) {
+    auto makeBox = [](float cx, float cy, float cz, float hx, float hy, float hz, float mass, float fric = 0.5f) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = fric;
+        p.xyz = {
+            cx - hx, cy - hy, cz - hz,  cx + hx, cy - hy, cz - hz,
+            cx + hx, cy + hy, cz - hz,  cx - hx, cy + hy, cz - hz,
+            cx - hx, cy - hy, cz + hz,  cx + hx, cy - hy, cz + hz,
+            cx + hx, cy + hy, cz + hz,  cx - hx, cy + hy, cz + hz,
+        };
+        return p;
+    };
+
+    PhysicsWorld w;
+    w.addStaticBox({60.f, 0.5f, 60.f}, {0.f, -0.5f, 0.f});
+
+    // Grounded 200 kg 2WD chassis + wheels at z = +/-0.55 m.
+    const BodyId ch = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.55f, 0.18f, 0.5f, 200.f)}, {0.f, 0.30f, 0.f}, 1.f, 0, 0);
+    const BodyId wl = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.2f, 0.20f, 0.1f, 5.f)}, {0.f, 0.20f, -0.55f}, 1.f, 0, 1);
+    const BodyId wr = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.2f, 0.20f, 0.1f, 5.f)}, {0.f, 0.20f,  0.55f}, 1.f, 0, 2);
+    const auto hl = w.addHinge(ch, wl, {0.f, 0.20f, -0.55f}, {0.f, 0.f, -1.f});
+    const auto hr = w.addHinge(ch, wr, {0.f, 0.20f,  0.55f}, {0.f, 0.f, -1.f});
+    w.addMagicWheel(ch, wl, {0.f, 0.20f, -0.55f}, {0.f, 0.f, -1.f}, hl, 1.f, true, 36.f, -1, 0.61f, 0.2f);
+    w.addMagicWheel(ch, wr, {0.f, 0.20f,  0.55f}, {0.f, 0.f, -1.f}, hr, 1.f, true, 36.f, -1, 0.61f, 0.2f);
+
+    // Horizontal Y-axis spinner bar (30 kg) driven at Dual Perm stats (200 speed, 68 gain -> 2720 N*m).
+    const BodyId sp = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.9f, 0.05f, 0.15f, 30.f)}, {0.f, 0.55f, 0.f}, 1.f, 0, 3);
+    const auto hSpin = w.addHinge(ch, sp, {0.f, 0.55f, 0.f}, {0.f, 1.f, 0.f});
+    RA2_REQUIRE(hSpin >= 0);
+
+    // Four passive hinged flails (4 kg each at r = 1.1 m, free hinge with 0 torque).
+    const float fx[4] = { 1.1f, -1.1f,  0.0f,  0.0f};
+    const float fz[4] = { 0.0f,  0.0f,  1.1f, -1.1f};
+    BodyId flails[4]{};
+    for (int k = 0; k < 4; ++k) {
+        flails[k] = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.12f, 0.08f, 0.12f, 4.f)},
+                                         {fx[k], 0.55f, fz[k]}, 1.f, 0, 4 + k);
+        const auto hf = w.addHinge(sp, flails[k], {fx[k], 0.55f, fz[k]}, {0.f, 1.f, 0.f});
+        RA2_REQUIRE(hf >= 0);
+        w.setHingeMotor(hf, 0.f, 0.f, 0.f);
+    }
+
+    // Settle for 0.25s, then spin up for 2.0s.
+    for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);
+    w.setHingeMotor(hSpin, ra2EffectiveSpinSpeed(200.f), 68.f * 40.f, 1.f);
+    for (int i = 0; i < 480; ++i) w.advance(PhysicsWorld::kStep);
+
+    const float wSpin = std::fabs(w.angularVelocity(sp).y);
+    const float wCh = std::fabs(w.angularVelocity(ch).y);
+    const V3 chPos = w.position(ch);
+    const Quat4 chQ = w.orientation(ch);
+    const float upY = 1.f - 2.f * (chQ.x * chQ.x + chQ.z * chQ.z);
+
+    RA2_CHECK(std::isfinite(chPos.x) && std::isfinite(chPos.y) && std::isfinite(chPos.z));
+    for (int k = 0; k < 4; ++k) {
+        const V3 fp = w.position(flails[k]);
+        RA2_CHECK(std::isfinite(fp.x) && std::isfinite(fp.y) && std::isfinite(fp.z));
+    }
+    RA2_CHECK_GT(upY, 0.85f);
+    RA2_CHECK_GT(wSpin, 40.f);
+    RA2_CHECK_LT(wCh, wSpin * 0.15f);
+    ctx.setNote(fmtNote("wSpin=%.2f wCh=%.2f upY=%.3f", wSpin, wCh, upY));
 }

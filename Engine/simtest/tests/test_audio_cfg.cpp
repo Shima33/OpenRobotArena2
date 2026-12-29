@@ -519,4 +519,26 @@ RA2_TEST(config, install_scan_unicode_and_safety, Unit) {
     // Calling safePathToString on the Unicode sibling must never throw.
     const std::string uniStr = ra2::safePathToString(unicodeSibling);
     RA2_CHECK(!uniStr.empty());
+
+    // Passing exeDir as a child of cwd must deduplicate overlapping ancestor/sibling scans cleanly.
+    std::vector<fs::path> autoDedup;
+    const auto foundDedup = ra2::scanGameRootCandidates(exeDirWithSlash, mockRa2, {}, &autoDedup);
+    RA2_REQUIRE_EQ(foundDedup.size(), size_t{1});
+    RA2_REQUIRE_EQ(autoDedup.size(), size_t{1});
+    RA2_CHECK(fs::equivalent(foundDedup[0], mockRa2, eqEc) && !eqEc);
+}
+
+RA2_TEST(config, cfz_index_names_matches_full_load, Unit) {
+    if (!ctx.env.hasStock()) {
+        ctx.skip("stock Components.cfz not present");
+        return;
+    }
+    const std::filesystem::path cfzPath = ctx.env.stockRoot / "Components.cfz";
+    const auto fullEntries = ra2::loadCfzFile(cfzPath.string());
+    const auto indexNames = ra2::loadCfzIndexNames(cfzPath);
+    RA2_CHECK_GE(static_cast<int>(indexNames.size()), 135);
+    RA2_REQUIRE_EQ(indexNames.size(), fullEntries.size());
+    for (size_t i = 0; i < indexNames.size(); ++i) {
+        RA2_REQUIRE_EQ(indexNames[i], fullEntries[i].name);
+    }
 }

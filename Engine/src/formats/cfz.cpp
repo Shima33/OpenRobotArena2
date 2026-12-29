@@ -117,4 +117,73 @@ std::vector<CfzEntry> loadCfzFile(const std::string& path) {
     return loadCfz(bytes);
 }
 
+std::vector<std::string> loadCfzIndexNames(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        throw std::runtime_error("cfz: cannot open");
+    }
+    const std::streamsize sz = f.tellg();
+    if (sz < 16) {
+        throw std::runtime_error("cfz: file too small");
+    }
+    const std::uint64_t fileSize = static_cast<std::uint64_t>(sz);
+
+    std::uint8_t header[12] = {};
+    f.seekg(0, std::ios::beg);
+    if (!f.read(reinterpret_cast<char*>(header), sizeof(header))) {
+        throw std::runtime_error("cfz: read failed");
+    }
+    std::uint8_t trailer[4] = {};
+    f.seekg(static_cast<std::streamoff>(fileSize - 4), std::ios::beg);
+    if (!f.read(reinterpret_cast<char*>(trailer), sizeof(trailer))) {
+        throw std::runtime_error("cfz: read failed");
+    }
+    if (std::memcmp(header, "CFL3", 4) != 0 || std::memcmp(trailer, "3CFL", 4) != 0) {
+        throw std::runtime_error("cfz: invalid CFL3 magic/trailer");
+    }
+
+    const std::uint32_t indexOffset = readU32(header + 4);
+    const std::uint32_t indexUsize = readU32(header + 8);
+    if (static_cast<std::uint64_t>(indexOffset) + 12 > fileSize) {
+        throw std::runtime_error("cfz: index header out of bounds");
+    }
+
+    std::uint8_t idxHdr[12] = {};
+    f.seekg(static_cast<std::streamoff>(indexOffset), std::ios::beg);
+    if (!f.read(reinterpret_cast<char*>(idxHdr), sizeof(idxHdr))) {
+        throw std::runtime_error("cfz: index read failed");
+    }
+    const std::uint32_t indexCsize = readU32(idxHdr + 4);
+    const std::uint32_t indexUs = readU32(idxHdr + 8);
+    if (indexUs != indexUsize) {
+        throw std::runtime_error("cfz: index uncompressed size mismatch");
+    }
+    if (indexCsize < 6 || static_cast<std::uint64_t>(indexOffset) + 8 + indexCsize > fileSize) {
+        throw std::runtime_error("cfz: index stream out of bounds");
+    }
+
+    const std::size_t compLen = static_cast<std::size_t>(indexCsize) - 4;
+    std::vector<std::uint8_t> compBuf(compLen);
+    if (!f.read(reinterpret_cast<char*>(compBuf.data()), static_cast<std::streamsize>(compLen))) {
+        throw std::runtime_error("cfz: index stream read failed");
+    }
+
+    const std::vector<std::uint8_t> idxBuf = inflateZlibNoAdler(compBuf.data(), compLen, indexUsize);
+    std::vector<std::string> names;
+    std::size_t p = 0;
+    while (p < idxBuf.size()) {
+        if (p + 14 > idxBuf.size()) {
+            throw std::runtime_error("cfz: truncated index record");
+        }
+        const std::uint16_t nameLen = readU16(idxBuf.data() + p + 12);
+        p += 14;
+        if (p + nameLen > idxBuf.size()) {
+            throw std::runtime_error("cfz: truncated entry filename");
+        }
+        names.emplace_back(reinterpret_cast<const char*>(idxBuf.data() + p), nameLen);
+        p += nameLen;
+    }
+    return names;
+}
+
 }  // namespace ra2

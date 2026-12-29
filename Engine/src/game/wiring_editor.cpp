@@ -558,7 +558,7 @@ void WiringPreviewPose::step(const Bot& bot, const AssembledBot& assembled,
                         angVel[i] *= std::exp(-1.5f * h);
                     }
                 } else if (hingeLimited[i]) {
-                    ratedSpeed = std::min(ratedSpeed, 24.f);
+                    ratedSpeed = std::min(ratedSpeed, 16.f);
                     const float power = std::min(gain * kTorqueScale * kMotorPowerFrac, 4000.f);
                     if (std::fabs(t) > 0.01f) {
                         angVel[i] = slewToward(angVel[i], t * ratedSpeed, (power * invI) * h);
@@ -567,7 +567,7 @@ void WiringPreviewPose::step(const Bot& bot, const AssembledBot& assembled,
                     }
                 } else {
                     ratedSpeed = ra2::sim::ra2EffectiveSpinSpeed(ratedSpeed);
-                    const float power = std::min(gain * kTorqueScale * kMotorPowerFrac, 25000.f);
+                    const float power = std::min(gain * kTorqueScale * kMotorPowerFrac, 100000.f);
                     const float tau = (std::fabs(t) > 0.01f) ? power : (power * 0.5f);
                     angVel[i] = slewToward(angVel[i], t * ratedSpeed, (tau * invI) * h);
                 }
@@ -595,9 +595,10 @@ void WiringPreviewPose::step(const Bot& bot, const AssembledBot& assembled,
                 const float target = c.hasBurstLimits ? c.burstEnd : 0.f;
                 const float absTarget = std::fabs(target);
                 const float dir = target >= 0.f ? 1.f : -1.f;
-                const float fireSpeed = (st && st->burstSpeed > 0.f)
+                const float rawFireSpeed = (st && st->burstSpeed > 0.f)
                     ? st->burstSpeed
                     : std::max(st ? st->speed : 0.f, 10.f);
+                const float fireSpeed = ra2::sim::ra2EffectiveSpinSpeed(rawFireSpeed);
                 const float fireGain = (st && st->burstGain > 0.f)
                     ? st->burstGain
                     : std::max(st ? st->gain : 0.f, 20.f);
