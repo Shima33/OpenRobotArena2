@@ -1864,7 +1864,14 @@ int main(int argc, char** argv) {
     enum class TeamModalMode { None, NewTeam, EditTeam, DeleteTeam, ScrapBot, ImportBot } teamModal = TeamModalMode::None;
     std::string modalTeamName, modalTeamMotto, modalTeamLogo;
     float modalLogoScroll = 0.f;
-    struct ImportBotCandidate { std::string label; std::string source; std::string path; };
+    struct ImportBotCandidate {
+        std::string label;
+        std::string source;
+        std::string path;
+        std::string fileName;
+        std::string fileStem;
+        bool showFileSuffix = false;
+    };
     std::vector<ImportBotCandidate> importCandidates;
     int importSelIdx = 0;
     float importListScroll = 0.f;
@@ -2024,17 +2031,24 @@ int main(int argc, char** argv) {
     refreshTeamHqBots();
     auto scanImportCandidates = [&]() {
         importCandidates.clear();
+        auto toLowerAscii = [](const std::string& s) {
+            std::string out = s;
+            std::transform(out.begin(), out.end(), out.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return out;
+        };
         auto scanDir = [&](const fs::path& dir, const char* srcTag, bool recursive) {
             std::error_code ec;
             if (dir.empty() || !fs::is_directory(dir, ec)) return;
             auto addFile = [&](const fs::path& p) {
-                std::string ext = p.extension().string();
-                std::transform(ext.begin(), ext.end(), ext.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                std::string ext = toLowerAscii(ra2::safePathToString(p.extension()));
                 if (ext != ".bot") return;
-                std::string bn = readBotName(p.string());
-                if (bn.empty()) bn = p.stem().string();
-                importCandidates.push_back({bn, srcTag, p.string()});
+                const std::string fullStr = ra2::safePathToString(p);
+                const std::string fname = ra2::safePathToString(p.filename());
+                const std::string stem = ra2::safePathToString(p.stem());
+                std::string bn = readBotName(fullStr);
+                if (bn.empty()) bn = stem;
+                importCandidates.push_back({bn, srcTag, fullStr, fname, stem, false});
             };
             if (recursive) {
                 for (const auto& e : fs::recursive_directory_iterator(dir, ec)) {
@@ -2049,12 +2063,17 @@ int main(int argc, char** argv) {
         scanDir(exeDir / "OpenRA2_Designs", "Exported", false);
         scanDir(fs::path(assets) / "Robot Designs", "Designs", true);
         std::sort(importCandidates.begin(), importCandidates.end(),
-                  [](const ImportBotCandidate& a, const ImportBotCandidate& b) {
-                      std::string la = a.label, lb = b.label;
-                      std::transform(la.begin(), la.end(), la.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                      std::transform(lb.begin(), lb.end(), lb.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                      return la < lb;
+                  [&](const ImportBotCandidate& a, const ImportBotCandidate& b) {
+                      const std::string la = toLowerAscii(a.label), lb = toLowerAscii(b.label);
+                      if (la != lb) return la < lb;
+                      return toLowerAscii(a.fileName) < toLowerAscii(b.fileName);
                   });
+        std::map<std::string, int> labelCounts;
+        for (const auto& c : importCandidates) ++labelCounts[toLowerAscii(c.label)];
+        for (auto& c : importCandidates) {
+            const std::string ll = toLowerAscii(c.label);
+            c.showFileSuffix = !c.fileName.empty() && (ll != toLowerAscii(c.fileStem) || labelCounts[ll] > 1);
+        }
         importSelIdx = 0;
         importListScroll = 0.f;
         clearImportPreview();
@@ -14192,8 +14211,23 @@ int main(int argc, char** argv) {
                     const auto& cand = importCandidates[ii];
                     const bool isExp = (cand.source == "Exported");
                     const int srcW = isExp ? (MeasureText(cand.source.c_str(), 11) + 10) : 0;
-                    DrawText(fitText(cand.label, static_cast<int>(ir.width) - srcW - 12, 14).c_str(),
-                             static_cast<int>(ir.x + 6.f), static_cast<int>(ir.y + 5.f), 14, WHITE);
+                    const int maxRowW = static_cast<int>(ir.width) - srcW - 12;
+                    if (cand.showFileSuffix) {
+                        const std::string suffix = " (" + cand.fileName + ")";
+                        const int maxLabelW = std::max(60, maxRowW / 2);
+                        const std::string lbl = fitText(cand.label, maxLabelW, 14);
+                        const int lblW = MeasureText(lbl.c_str(), 14);
+                        DrawText(lbl.c_str(), static_cast<int>(ir.x + 6.f), static_cast<int>(ir.y + 5.f), 14, WHITE);
+                        const int remW = maxRowW - lblW;
+                        if (remW > 30) {
+                            DrawText(fitText(suffix, remW, 12).c_str(),
+                                     static_cast<int>(ir.x + 6.f) + lblW, static_cast<int>(ir.y + 6.f), 12,
+                                     Color{150, 165, 188, 255});
+                        }
+                    } else {
+                        DrawText(fitText(cand.label, maxRowW, 14).c_str(),
+                                 static_cast<int>(ir.x + 6.f), static_cast<int>(ir.y + 5.f), 14, WHITE);
+                    }
                     if (isExp) {
                         DrawText(cand.source.c_str(), static_cast<int>(ir.x + ir.width - srcW), static_cast<int>(ir.y + 6.f), 11, SKYBLUE);
                     }

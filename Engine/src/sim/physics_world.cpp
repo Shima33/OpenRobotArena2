@@ -446,6 +446,7 @@ struct PhysicsWorld::Impl {
         bool anyDrive = false;
     };
     std::vector<ChassisAgg> chassisAggs;
+    std::vector<float> botMassScratch;
     float maxSpeed = 24.f;
     float surfaceGripScale = 1.f;
     struct Zone {
@@ -810,9 +811,26 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         }
     });
 
-    // Phase 2: O(W) + O(C) chassis centroid & state gather (reads current mass per step for M3 detachment safety).
+    // Phase 2: O(W) + O(C) chassis centroid & total attached robot mass gather
+    // (sums all currently-attached bodies per botSlot; detached debris has botSlot == -1).
     const size_t nChassis = im.chassisIds.size();
     im.chassisAggs.resize(nChassis);
+    im.botMassScratch.assign(im.botMassScratch.size(), 0.f);
+    for (const BodyID& bid : im.flatDragBodies) {
+        const uint32_t idx = bid.GetIndex();
+        if (idx >= im.bodyMeta.size()) continue;
+        const int slot = im.bodyMeta[idx].botSlot;
+        if (slot < 0 || slot >= 1024) continue;
+        BodyLockRead bl(bli, bid);
+        if (!bl.Succeeded()) continue;
+        const float invM = bl.GetBody().GetMotionProperties()->GetInverseMass();
+        if (invM > 0.f) {
+            if (static_cast<size_t>(slot) >= im.botMassScratch.size()) {
+                im.botMassScratch.resize(static_cast<size_t>(slot) + 1, 0.f);
+            }
+            im.botMassScratch[slot] += 1.f / invM;
+        }
+    }
     for (size_t c = 0; c < nChassis; ++c) {
         ChassisAgg& ag = im.chassisAggs[c];
         ag = ChassisAgg{};
@@ -823,6 +841,14 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             const Body& cb = cl.GetBody();
             if (cb.GetMotionProperties()->GetInverseMass() > 0.f)
                 ag.mass = 1.f / cb.GetMotionProperties()->GetInverseMass();
+            const uint32_t cIdx = BodyID(ag.id).GetIndex();
+            if (cIdx < im.bodyMeta.size()) {
+                const int slot = im.bodyMeta[cIdx].botSlot;
+                if (slot >= 0 && static_cast<size_t>(slot) < im.botMassScratch.size() &&
+                    im.botMassScratch[slot] > ag.mass) {
+                    ag.mass = im.botMassScratch[slot];
+                }
+            }
             ag.com = Vec3(cb.GetCenterOfMassPosition());
             ag.pv = cb.GetLinearVelocity();
             ag.av = cb.GetAngularVelocity();
@@ -897,15 +923,23 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         const float maxF = w.grip * gMag * wheelLoad;
         const float eScale = ((w.botSlot >= 0 && w.elecRate > 0.f) ? im.botElecScale(w.botSlot) : 1.f) * w.hpScale;
         const float latMaxF = maxF * surfGrip;
-        const Vec3& latRef = isCar ? contactV : relCenV;
-        // Retail RA2 MagicMobility (0x00485A10 -> 0x004B0A10 applyImpulseAtPoint at 60 Hz):
-        // Wheel lateral traction cancels sideways slip quickly (tau ~ 0.07s) so bots do not drift on normal floors,
-        // while scaling smoothly by surfGrip on Ice Arena.
-        const float latRate = isCar ? (12.5f * w.grip) : std::min(15.0f * w.gripRaw, 60.0f);
-        float latF = std::clamp(-latRef.Dot(side) * wheelLoad * latRate * surfGrip, -latMaxF, latMaxF);
-        Vec3 force = side * latF;
+        Vec3 force = Vec3::sZero();
         if (isCar) {
+            const float latRate = 12.5f * w.grip;
+            const float latF = std::clamp(-contactV.Dot(side) * wheelLoad * latRate * surfGrip, -latMaxF, latMaxF);
+            force = side * latF;
             bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(force).GetY(), 0.f));
+        } else {
+            // Retail RA2 MagicMobility (0x00485A06 -> 0x004B0A10 applyImpulseAtPoint at 60 Hz):
+            // 1) Centroid sideways drift cancellation kills mecanum/tail-out sliding.
+            const float latRate = std::min(20.0f * w.gripRaw, 80.0f);
+            const float latF = std::clamp(-relCenV.Dot(side) * wheelLoad * latRate * surfGrip, -latMaxF, latMaxF);
+            force = side * latF;
+            // 2) Per-wheel rotational yaw-scrub torque keeps 4WD/6WD tails planted during turns.
+            const float scrubVel = (contactV - relCenV).Dot(side);
+            const float scrubRate = std::clamp(w.resistance * 25.0f, 3.0f, 12.0f);
+            const float scrubF = std::clamp(-scrubVel * wheelLoad * scrubRate * surfGrip, -latMaxF, latMaxF);
+            bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(side * scrubF).GetY(), 0.f));
         }
         // Retail RA2 velocity-proportional rolling resistance (0x00485AA1) along wheel forward axis,
         // using wheel contact velocity and applying arm x F torque (0x00485AF4 - 0x00485B26).
@@ -1211,7 +1245,7 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
         }
         if (pts.size() < 4) continue;
 
-        const float partFriction = std::clamp(part.friction > 0.f ? part.friction : 0.3f, 0.01f, kMaxHullFriction);
+        const float partFriction = std::clamp(part.friction > 0.f ? part.friction : 0.5f, 0.01f, kMaxHullFriction);
         auto make = [&](float density) -> RefConst<Shape> {
             ConvexHullShapeSettings hull(pts.data(), static_cast<int>(pts.size()), 0.005f);
             hull.mDensity = density;
@@ -1289,8 +1323,8 @@ BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 o
     BodyInterface& bi = m->system.GetBodyInterface();
     BodyCreationSettings s(shape, RVec3(origin.x, origin.y, origin.z), Quat::sIdentity(), EMotionType::Dynamic,
                            Layers::kMoving);
-    s.mFriction = friction > 0.f ? friction : 0.8f;
-    s.mRestitution = 0.1f;
+    s.mFriction = friction > 0.f ? friction : 0.5f;
+    s.mRestitution = 0.2f;
     s.mLinearDamping = 0.f;
     s.mAngularDamping = 0.f;
     s.mAllowSleeping = false;
@@ -1555,7 +1589,7 @@ BodyId PhysicsWorld::addDynamicArenaBody(const std::vector<HullPart>& parts, V3 
             s.mMassPropertiesOverride.mMass = totalMassKg;
         }
     }
-    s.mFriction = opts.friction > 0.f ? opts.friction : (shapeFric > 0.f ? shapeFric : 0.4f);
+    s.mFriction = opts.friction > 0.f ? opts.friction : (shapeFric > 0.f ? shapeFric : 0.5f);
     s.mRestitution = std::clamp(opts.restitution, 0.f, 0.9f);
     s.mAllowSleeping = opts.allowSleeping || opts.startInactive;
     s.mLinearDamping = 0.02f;

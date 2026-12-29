@@ -103,7 +103,7 @@ struct BotZoneDef {
     std::vector<float> xyz;  // body-local points (draw/physics space, z negated)
     int gpuIdx = -1;
 };
-constexpr float kRolledWheelFriction = 0.05f;
+constexpr float kRolledWheelFriction = 0.15f;
 // Stock RA2 HingeController::SetPower (0x004810e0, _DAT_006a69f8 = 40.0f):
 // SpinMotor torque limit = gain * 40.0 N*m (40 / 70 of default torqueScale = 70).
 constexpr float kMotorPowerFrac = 40.f / 70.f;
