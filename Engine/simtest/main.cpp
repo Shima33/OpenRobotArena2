@@ -580,7 +580,7 @@ int main(int argc, char** argv) {
     int weightFilter = -1;
     bool useWeight7 = true;
     bool hazardsEnabled = true;
-    bool allowCheatbot2 = false;
+    bool allowCheatbot2 = true;
     int rumbleCount = 8;
     int maxRumbleSpawns = 8;
     static constexpr int kMinRumbleClearanceTenths = 5;    // 0.5m
