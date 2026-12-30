@@ -46,6 +46,22 @@ void main(){
   gl_Position = mvp * vec4(vertexPosition, 1.0);
 })";
 
+const char* const kOpaqueVs = R"(#version 330
+in vec3 vertexPosition; in vec2 vertexTexCoord; in vec2 vertexTexCoord2; in vec3 vertexNormal; in vec4 vertexColor;
+uniform mat4 matViewProj; uniform mat4 matModel; uniform mat4 matView;
+out vec2 uv; out vec2 uv2; out vec3 n; out vec3 vPos; out vec3 vNorm; out vec4 vCol;
+void main(){
+  uv = vertexTexCoord;
+  uv2 = vertexTexCoord2;
+  vCol = vertexColor;
+  n = normalize(mat3(matModel) * vertexNormal);
+  vec4 wp = matModel * vec4(vertexPosition, 1.0);
+  vec4 vp = matView * wp;
+  vPos = vp.xyz;
+  vNorm = normalize(mat3(matView) * n);
+  gl_Position = matViewProj * wp;
+})";
+
 const char* const kFs = R"(#version 330
 in vec2 uv; in vec2 uv2; in vec3 n; in vec3 vPos; in vec3 vNorm; in vec4 vCol; out vec4 outColor;
 uniform sampler2D texture0; uniform sampler2D textureLm; uniform vec4 colDiffuse;
@@ -223,14 +239,31 @@ Mesh newMesh(int triangles) {
     return m;
 }
 
+static std::unordered_map<std::string, std::string> gTexPathCache;
+
 std::string findTexture(const std::string& bitmap, const std::string& modelDir, const std::string& assets) {
     std::string base = bitmap;
     size_t s = base.find_last_of("/\\");
     if (s != std::string::npos) base = base.substr(s + 1);
+    std::string key;
+    key.reserve(modelDir.size() + assets.size() + base.size() + 2);
+    key.append(modelDir).push_back('\n');
+    key.append(assets).push_back('\n');
+    key.append(base);
+    if (auto it = gTexPathCache.find(key); it != gTexPathCache.end()) return it->second;
+    std::string found;
+    std::error_code ec;
     for (const fs::path& p : {fs::path(modelDir) / "maps" / base, fs::path(modelDir) / base,
-                              fs::path(assets) / "Texture Library" / base})
-        if (fs::exists(p)) return p.string();
-    return {};
+                              fs::path(assets) / "Texture Library" / base}) {
+        if (fs::exists(p, ec) && !ec) {
+            found = p.string();
+            break;
+        }
+        ec.clear();
+    }
+    if (gTexPathCache.size() >= 8192) gTexPathCache.clear();
+    gTexPathCache.emplace(std::move(key), found);
+    return found;
 }
 
 

@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -206,13 +207,21 @@ static float estMaxContactDmg(bool isBall, int botAtk, float arenaScaleAtk, floa
     return -1.f;
 }
 
+int resolvePhysWorkerCount() {
+    const int defWorkers = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()) - 1);
+    if (const char* env = std::getenv("RA2_PHYS_WORKERS")) {
+        const int parsed = std::atoi(env);
+        if (parsed >= 0) return std::clamp(parsed, 0, 64);
+    }
+    return defWorkers;
+}
+
 struct PhysicsWorld::Impl {
     BroadPhaseLayerInterfaceImpl broadPhase;
     ObjectVsBroadPhaseLayerFilterImpl objVsBroad;
     ObjectLayerPairFilterImpl objPair;
     TempAllocatorImplWithMallocFallback temp{128 * 1024 * 1024};
-    JobSystemThreadPool jobs{cMaxPhysicsJobs, cMaxPhysicsBarriers,
-                             static_cast<int>(std::max(1u, std::thread::hardware_concurrency()) - 1)};
+    JobSystemThreadPool jobs{cMaxPhysicsJobs, cMaxPhysicsBarriers, resolvePhysWorkerCount()};
     JobSystem::Barrier* parallelBarrier = nullptr;
     PhysicsSystem system;
     float accumulator = 0.f;
@@ -1231,6 +1240,8 @@ void PhysicsWorld::interpolatedPose(BodyId id, float alpha, V3& outOrigin, Quat4
 std::uint64_t PhysicsWorld::stepCount() const { return m->steps; }
 
 void PhysicsWorld::setGravity(V3 g) { m->system.SetGravity(toJ(g)); }
+
+void PhysicsWorld::optimizeBroadPhase() { m->system.OptimizeBroadPhase(); }
 
 namespace {
 void logBodyAllocFailure(const char* fn, int currentBodies) {

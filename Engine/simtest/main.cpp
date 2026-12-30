@@ -276,6 +276,8 @@ int main(int argc, char** argv) {
 
     Shader shader{};
     int envLoc = -1, lmLoc = -1, vcLoc = -1, alphaCutLoc = -1;
+    Shader opaqueShader{};
+    int opVpLoc = -1, opEnvLoc = -1, opLmLoc = -1, opVcLoc = -1, opAlphaCutLoc = -1;
     Texture2D texSplash{};
     bool splashActive = !headless;
     if (!headless) {
@@ -311,6 +313,17 @@ int main(int argc, char** argv) {
         lmLoc = GetShaderLocation(shader, "useLightmap");
         vcLoc = GetShaderLocation(shader, "useVertexColor");
         alphaCutLoc = GetShaderLocation(shader, "alphaCutoff");
+        opaqueShader = LoadShaderFromMemory(kOpaqueVs, kFs);
+        opaqueShader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(opaqueShader, "matModel");
+        opaqueShader.locs[SHADER_LOC_MATRIX_VIEW] = GetShaderLocation(opaqueShader, "matView");
+        opaqueShader.locs[SHADER_LOC_COLOR_DIFFUSE] = GetShaderLocation(opaqueShader, "colDiffuse");
+        opaqueShader.locs[SHADER_LOC_MAP_DIFFUSE] = GetShaderLocation(opaqueShader, "texture0");
+        opaqueShader.locs[SHADER_LOC_MAP_OCCLUSION] = GetShaderLocation(opaqueShader, "textureLm");
+        opVpLoc = GetShaderLocation(opaqueShader, "matViewProj");
+        opEnvLoc = GetShaderLocation(opaqueShader, "useEnvMap");
+        opLmLoc = GetShaderLocation(opaqueShader, "useLightmap");
+        opVcLoc = GetShaderLocation(opaqueShader, "useVertexColor");
+        opAlphaCutLoc = GetShaderLocation(opaqueShader, "alphaCutoff");
         SetExitKey(KEY_NULL);
         texSplash = uiTex(exeDir, assets, "splash.bmp");
         if (!texSplash.id) {
@@ -4165,6 +4178,7 @@ int main(int argc, char** argv) {
         } else if (!(headless || !shot.empty() || dropShot || benchSecs > 0.f)) {
             beginMatchCountdown(false);
         }
+        physics->optimizeBroadPhase();
         if (benchProf.enabled) benchProf.startDropMs = benchDeltaMs(tDrop0, std::chrono::steady_clock::now());
     };
     auto loadAnnihilatorRoundSlots = [&]() {
@@ -7708,7 +7722,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!opaqueQueue.empty()) {
-                    frameDrawCalls += submitOpaqueQueue(shader, envLoc, lmLoc, vcLoc, alphaCutLoc, opaqueQueue);
+                    frameDrawCalls += submitOpaqueQueue(opaqueShader, opVpLoc, opEnvLoc, opLmLoc, opVcLoc, opAlphaCutLoc, opaqueQueue);
                     curEv = curLm = curVc = curTwoSided = -1;
                     curAlphaCut = -1.f;
                 }

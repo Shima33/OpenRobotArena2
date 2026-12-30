@@ -48,6 +48,7 @@ public:
     std::uint64_t stepCount() const;
 
     void setGravity(V3 g);
+    void optimizeBroadPhase();
 
     BodyId addStaticBox(V3 halfExtents, V3 position);
     // Triangle soup (xyz triples + 3 indices per triangle) as an immovable body. Returns kInvalidBody if Jolt rejects it.

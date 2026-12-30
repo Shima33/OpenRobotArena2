@@ -163,7 +163,7 @@ void rebuildBodyOpaqueBatches(Slot& s, BotSimState& st, int bi, bool headless) {
     }
 }
 
-int submitOpaqueQueue(const Shader& shader, int envLoc, int lmLoc, int vcLoc, int alphaCutLoc,
+int submitOpaqueQueue(const Shader& shader, int vpLoc, int envLoc, int lmLoc, int vcLoc, int alphaCutLoc,
                       std::vector<OpaqueDrawCmd>& opaqueQueue) {
     if (opaqueQueue.empty()) return 0;
     int drawCalls = 0;
@@ -179,13 +179,14 @@ int submitOpaqueQueue(const Shader& shader, int envLoc, int lmLoc, int vcLoc, in
     rlEnableShader(shader.id);
     if (shader.locs[SHADER_LOC_MATRIX_VIEW] != -1)
         rlSetUniformMatrix(shader.locs[SHADER_LOC_MATRIX_VIEW], matView);
+    if (vpLoc != -1)
+        rlSetUniformMatrix(vpLoc, matViewProj);
     const int slot0 = 0, slot1 = 1;
     if (shader.locs[SHADER_LOC_MAP_DIFFUSE] != -1)
         rlSetUniform(shader.locs[SHADER_LOC_MAP_DIFFUSE], &slot0, SHADER_UNIFORM_INT, 1);
     if (shader.locs[SHADER_LOC_MAP_OCCLUSION] != -1)
         rlSetUniform(shader.locs[SHADER_LOC_MAP_OCCLUSION], &slot1, SHADER_UNIFORM_INT, 1);
     const int modelLoc = shader.locs[SHADER_LOC_MATRIX_MODEL];
-    const int mvpLoc = shader.locs[SHADER_LOC_MATRIX_MVP];
     const int colLoc = shader.locs[SHADER_LOC_COLOR_DIFFUSE];
     unsigned int curTex0 = 0, curTex1 = 0, curVao = 0;
     std::uint32_t curColPacked = 0u;
@@ -232,7 +233,6 @@ int submitOpaqueQueue(const Shader& shader, int envLoc, int lmLoc, int vcLoc, in
             hasCol = true;
         }
         if (modelLoc != -1) rlSetUniformMatrix(modelLoc, cmd.matModel);
-        if (mvpLoc != -1) rlSetUniformMatrix(mvpLoc, MatrixMultiply(cmd.matModel, matViewProj));
         if (cmd.mesh->vaoId != curVao) {
             rlEnableVertexArray(cmd.mesh->vaoId);
             curVao = cmd.mesh->vaoId;

@@ -21,6 +21,7 @@
 #include "chassis_deform.hpp"
 
 extern const char* const kVs;
+extern const char* const kOpaqueVs;
 extern const char* const kFs;
 
 struct GpuPart {
