@@ -44,7 +44,6 @@ struct CrowdAudioPlayer {
     float prevBedVol = 0.f;
     float prevBedFade = 0.f;
     float chantFade = 0.f;
-    int lastCountdownSec = -1;
     bool prevKothScoring = false;
     float lastImmobileBeepT = -1.f;
     std::vector<ra2::audio::OneShotCmd> tmpOneShots;

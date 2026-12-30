@@ -19,7 +19,7 @@ inline Vec operator+(Vec a, Vec b) { return {a.x + b.x, a.z + b.z}; }
 inline Vec operator*(Vec a, float s) { return {a.x * s, a.z * s}; }
 inline float length(Vec a) { return std::hypot(a.x, a.z); }
 
-struct Enemy { int id = 0; Vec pos; bool human = false; float y = 0.f; };
+struct Enemy { int id = 0; Vec pos; bool human = false; float y = 0.f; Vec vel{0.f, 0.f}; };
 struct HazardZone { Vec lo, hi; };
 
 // What the bot can sense this tick. fwd is the unit vector the bot drives along for positive throttle.
@@ -98,7 +98,10 @@ public:
         if (!weaponClass) tactics_.push_back({kCharge});
     }
 
-    void setTickPhase(float phaseSecs) { acc_ = phaseSecs; }
+    void setTickPhase(float phaseSecs) {
+        acc_ = phaseSecs;
+        orbitBreakStagger_ = std::fmod(std::fabs(phaseSecs) * 6.0f, 0.75f);
+    }
 
     // Advances by dt; call every frame / physics step.
     Output step(float dt, const Self& self, const std::vector<Enemy>& enemies,
@@ -139,6 +142,9 @@ public:
             }
             wallSnagT_ = 0.f;
             wallUnhookT_ = 0.f;
+            orbitT_ = 0.f;
+            orbitBreakUntil_ = -1.f;
+            prevOrbitDist_ = -1.f;
             countdown_ = 0;
             lastKind_ = -1;
             timeOfLastGoodHit_ = self.time;
@@ -191,6 +197,9 @@ public:
                     wallUnhookT_ = 0.70f;
                     wallUnhookCooldownUntil_ = self.time + 2.5f;
                     wallSnagT_ = 0.f;
+                    orbitT_ = 0.f;
+                    orbitBreakUntil_ = -1.f;
+                    prevOrbitDist_ = -1.f;
                     wallEscapeVec_ = {ex, ez};
                     path_.clear();
                     pathIdx_ = 0;
@@ -357,6 +366,14 @@ private:
     float wallUnhookCooldownUntil_ = -1.f;
     Vec wallEscapeVec_{0.f, 0.f};
 
+    float orbitT_ = 0.f;
+    float prevOrbitDist_ = -1.f;
+    int prevOrbitTargetId_ = -1;
+    float orbitBreakUntil_ = -1.f;
+    float orbitBreakStart_ = -1.f;
+    float orbitBreakCooldownUntil_ = -1.f;
+    float orbitBreakStagger_ = 0.f;
+
     int desiredClearanceCells() const {
         if (!nav_ || nav_->empty() || p_.bodyRadius <= 1.25f) return 1;
         return std::clamp(static_cast<int>(std::ceil(p_.bodyRadius / std::max(0.25f, nav_->cellSize))), 1, 3);
@@ -412,28 +429,57 @@ private:
             return true;
         }
         const float kThreshold = 0.05f;
-        float t = 0;
-        if (heading < -kThreshold || heading > kThreshold) {
-            const float dir = heading < 0 ? -1.f : 1.f;
+        const float absH = std::abs(heading);
+        if (absH > kThreshold) {
+            const float dir = heading < 0.f ? -1.f : 1.f;
             if (std::abs(s_.yawRate) < p_.maxTurnSpeed) {
-                const float h = std::min(std::abs(heading), 1.75f);
-                const float rps = dir * static_cast<float>(static_cast<int>((h / 1.5f) * p_.maxTurnSpeed));
-                if ((heading > 0 && s_.yawRate * kTickInterval > heading) || (heading < 0 && s_.yawRate * kTickInterval < heading)) {
-                    t = 0;
+                const float h = std::min(absH, 1.5f);
+                const float targetRps = dir * std::min(1.f, h / 0.9f) * p_.maxTurnSpeed;
+                if ((heading > 0.f && s_.yawRate * kTickInterval > heading) ||
+                    (heading < 0.f && s_.yawRate * kTickInterval < heading)) {
                     boostTurn_ = p_.maxTurn;
+                    turn(0.f);
+                    return true;
                 }
-                if ((dir > 0 && s_.yawRate < rps) || (dir < 0 && s_.yawRate > rps)) boostTurn_ = std::min(100.f, boostTurn_ + p_.maxTurn);
-                t = dir * static_cast<float>(static_cast<int>((h / 1.5f) * boostTurn_));
+                if ((dir > 0.f && s_.yawRate < targetRps) || (dir < 0.f && s_.yawRate > targetRps)) {
+                    boostTurn_ = std::min(100.f, boostTurn_ + std::max(15.f, p_.maxTurn * 0.35f));
+                }
+                const float rawTurn = (h / 0.85f) * boostTurn_;
+                const float mag = std::clamp(rawTurn, 18.f, 100.f);
+                turn(dir * mag);
             } else {
                 boostTurn_ = p_.maxTurn;
-                t = 0;
+                turn(0.f);
             }
-            turn(t);
             return true;
         }
         boostTurn_ = p_.maxTurn;
-        turn(0);
+        turn(0.f);
         return false;
+    }
+
+    // Predictive intercept point cutting across orbital motion, rejected if it crosses hazards or walls.
+    Vec interceptPoint(const Enemy& e) const {
+        const float dist = distanceTo(e.pos);
+        if (dist <= 1.35f || length(e.vel) < 0.3f) return e.pos;
+        const float approachSpd = std::max(4.5f, std::fabs(s_.speed) + 3.0f);
+        const float closeFade = std::clamp((dist - 1.35f) / 1.5f, 0.f, 1.f);
+        const float leadT = std::clamp((dist / approachSpd) * 0.65f, 0.f, 0.45f) * closeFade;
+        const Vec lead = e.pos + e.vel * leadT;
+        const float pad = hazardPad();
+        if (hazards_ && !hazards_->empty()) {
+            if (pointInAnyHazard(lead, pad) >= 0 || segmentHitsAnyHazard(s_.pos, lead, pad) >= 0) {
+                return e.pos;
+            }
+        }
+        if (nav_ && !nav_->empty()) {
+            const int eIdx = nav_->findNearestNode(e.pos.x, e.y, e.pos.z);
+            const int lIdx = nav_->findNearestNode(lead.x, e.y, lead.z);
+            if (lIdx < 0 || eIdx < 0 || !nav_->isStraightClear(eIdx, lIdx, 1)) {
+                return e.pos;
+            }
+        }
+        return lead;
     }
 
     float hazardPad() const { return std::max(0.75f, p_.radius * 0.85f); }
@@ -532,14 +578,26 @@ private:
         aimToHeading(h);
         float th = 0;
         const float speed = s_.speed;
-        if (dist < std::abs(speed) && (h > 0.4f || h < -0.4f)) {
+        boostThrottle_ = std::min(boostThrottle_, 100.f);
+        if (!p_.carSteering && !reverse && std::abs(h) > 0.85f && dist < 9.0f) {
+            // Pivot in place rather than driving forward into a wide circle.
+            th = 0.f;
+            boostThrottle_ = p_.maxThrottle;
+        } else if (dist < std::abs(speed) && (h > 0.4f || h < -0.4f)) {
             th = 0;
             boostThrottle_ = p_.maxThrottle;
         } else if (speed * dir < p_.topSpeed) {
-            h = std::max(std::min(h, 0.4f), -0.4f);
-            const float align = std::clamp(1.0f - std::abs(h) * 2.0f, 0.2f, 1.0f);
+            float align = 1.f;
+            if (!p_.carSteering) {
+                align = std::clamp(1.0f - std::max(0.f, std::abs(h) - 0.15f) * 1.15f, 0.15f, 1.0f);
+            } else {
+                const float ch = std::clamp(h, -0.4f, 0.4f);
+                align = std::clamp(1.0f - std::abs(ch) * 2.0f, 0.35f, 1.0f);
+            }
             const float mps = dir * align * p_.topSpeed;
-            if ((dir > 0 && speed < mps) || (dir < 0 && speed > mps)) boostThrottle_ += p_.maxThrottle * 0.1f;
+            if ((dir > 0 && speed < mps) || (dir < 0 && speed > mps)) {
+                boostThrottle_ = std::min(100.f, boostThrottle_ + p_.maxThrottle * 0.1f);
+            }
             th = dir * align * boostThrottle_;
         } else {
             th = 0;
@@ -549,7 +607,7 @@ private:
         return true;
     }
 
-    bool driveToLocation(Vec dest, bool reverse = false, float destY = 1e9f) {
+    bool driveToLocation(Vec dest, bool reverse = false, float destY = 1e9f, float stopDist = 1.0f) {
         if (destY > 1e8f) destY = s_.y;
         const float pad = hazardPad();
         if (!reverse && nav_ && !nav_->empty()) {
@@ -585,7 +643,7 @@ private:
                             pathGoal_ = dest;
                             pathGoalY_ = destY;
                         } else if (pathIdx_ >= path_.size()) {
-                            return driveToLocationRaw(dest, false);
+                            return driveToLocationRaw(dest, false, stopDist);
                         }
                     }
                     while (pathIdx_ + 1 < path_.size() &&
@@ -594,7 +652,7 @@ private:
                         ++pathIdx_;
                     }
                     if (pathIdx_ < path_.size()) {
-                        const float stopD = (pathIdx_ + 1 < path_.size()) ? 0.25f : 1.0f;
+                        const float stopD = (pathIdx_ + 1 < path_.size()) ? 0.25f : stopDist;
                         return driveToLocationRaw({path_[pathIdx_].x, path_[pathIdx_].z}, false, stopD);
                     }
                     throttle(0);
@@ -603,7 +661,7 @@ private:
                 }
                 path_.clear();
                 pathIdx_ = 0;
-                return driveToLocationRaw(dest, false);
+                return driveToLocationRaw(dest, false, stopDist);
             }
         }
         if (!reverse && hazards_ && !hazards_->empty()) {
@@ -659,7 +717,7 @@ private:
                 return false;
             }
         }
-        return driveToLocationRaw(dest, reverse);
+        return driveToLocationRaw(dest, reverse, stopDist);
     }
 
     void evaluate(Tactic& t) {
@@ -705,7 +763,9 @@ private:
         if (!e) return false;
         throttle(0);
         turn(0);
+        const Vec aimPt = interceptPoint(*e);
         const float heading = headingTo(e->pos, false);
+        const float aimH = headingTo(aimPt, false);
         const float distance = distanceTo(e->pos);
         const float speed = s_.speed;
         if (t.hasRegroup && s_.time >= t.regroupUntil) {
@@ -713,7 +773,7 @@ private:
             t.regroupCooldownUntil = s_.time + 2.5f;
         }
         if (!t.hasRegroup && s_.time >= t.regroupCooldownUntil &&
-            ((distance < 3.f && speed < 2.0f) || (distance < 5.f && speed < 0.f))) {
+            ((distance < 2.2f && speed < 0.6f && std::abs(heading) < 0.6f) || (distance < 4.0f && speed < -0.5f))) {
             const float angle = bearing();
             t.regroupPos = e->pos - Vec{std::sin(angle), std::cos(angle)} * 5.f;
             t.regroupDir = true;
@@ -747,12 +807,15 @@ private:
             } else {
                 driveToLocation(t.regroupPos, t.regroupDir);
             }
-        } else if (navBlocked || (distance > 3 && std::abs(heading) > 0.35f) ||
+        } else if (!navBlocked && !p_.carSteering && distance < 5.0f && std::abs(aimH) > 0.85f) {
+            throttle(0.f);
+            aimToHeading(aimH);
+        } else if (navBlocked || (distance > 3 && std::abs(aimH) > 0.35f) ||
                    ((!nav_ || nav_->empty()) && hazards_ && !hazards_->empty() &&
                     (pointInAnyHazard(e->pos, hazardPad()) >= 0 || segmentHitsAnyHazard(s_.pos, e->pos, hazardPad()) >= 0))) {
-            driveToLocation(e->pos, false, e->y);
+            driveToLocation(navBlocked ? e->pos : aimPt, false, e->y, 0.35f);
         } else {
-            aimToHeading(heading);
+            aimToHeading(aimH);
             throttle(100);
         }
         return true;
@@ -764,10 +827,19 @@ private:
         throttle(0);
         turn(0);
         const auto range = inRange(*e);
-        if (range.first && s_.speed > p_.topSpeed / 2) throttle(-p_.maxThrottle);
-        if (range.second) timeOfLastGoodHit_ = s_.time;
-        if (distanceTo(e->pos) > p_.radius && !range.second) driveToLocation(e->pos, false, e->y);
-        else aimToHeading(headingTo(e->pos, false));
+        const Vec aimPt = interceptPoint(*e);
+        const float d = distanceTo(e->pos);
+        const float h = headingTo(aimPt, false);
+        if (s_.inSmartZone || range.second) timeOfLastGoodHit_ = s_.time;
+        if (d <= 0.45f) {
+            aimToHeading(headingTo(e->pos, false));
+            throttle(60.f);
+        } else if (!p_.carSteering && d < 4.5f && std::abs(h) > 0.85f) {
+            throttle(0.f);
+            aimToHeading(h);
+        } else {
+            driveToLocation(aimPt, false, e->y, 0.25f);
+        }
         return true;
     }
 
@@ -784,8 +856,8 @@ private:
                 if (len > 1e-4f) dir = dir * (1.f / len);
                 std::swap(dir.x, dir.z);
                 dir.x = -dir.x;
-                const Vec c1 = e->pos + dir * 5.f;
-                const Vec c2 = e->pos - dir * 5.f;
+                const Vec c1 = e->pos + dir * 3.0f;
+                const Vec c2 = e->pos - dir * 3.0f;
                 // Prefer flanks outside arena hazards before breaking ties by distance to arena center.
                 const float pad = hazardPad();
                 const bool h1 = hazards_ && !hazards_->empty() && pointInAnyHazard(c1, pad) >= 0;
@@ -796,6 +868,7 @@ private:
             }
         }
         if (t.hasDest) {
+            if (s_.time - t.timeStarted > 1.8f || distanceTo(t.dest) <= 1.2f) return false;
             driveToLocation(t.dest, t.inReverse);
             return true;
         }
@@ -806,16 +879,22 @@ private:
         for (Tactic& t : tactics_) evaluate(t);
         std::stable_sort(tactics_.begin(), tactics_.end(), [](const Tactic& a, const Tactic& b) { return a.priority > b.priority; });
         countdown_ = 8;
-        throttle(0);
-        turn(0);
     }
 
     void tick(const Self& self, const std::vector<Enemy>& enemies) {
         s_ = self;
         enemies_ = &enemies;
         if (tactics_.empty()) return;
-        if (escapeHazard()) return;
+        if (escapeHazard()) {
+            orbitT_ = 0.f;
+            orbitBreakUntil_ = -1.f;
+            prevOrbitDist_ = -1.f;
+            return;
+        }
         if (koth_ && koth_->active) {
+            orbitT_ = 0.f;
+            orbitBreakUntil_ = -1.f;
+            prevOrbitDist_ = -1.f;
             const Enemy* zoneThreat = nullptr;
             float bestThreatD = 1e9f;
             for (const Enemy& e : *enemies_) {
@@ -866,10 +945,69 @@ private:
             }
             return;
         }
-        if (countdown_ <= 0) {
-            think();
-            return;
+        // Orbit / circle-dance stalemate breaker: if moving around an enemy for ~2 s without closing,
+        // pivot cleanly toward its intercept point and commit to a straight ram.
+        if (!fbs_ && whipTimer_ <= 0) {
+            float ed = 0.f;
+            const Enemy* ne = nearestEnemy(ed);
+            const bool orbiting = ne && !s_.inSmartZone && ed >= 1.35f && ed <= 8.5f &&
+                                  std::fabs(ne->y - s_.y) < 0.85f &&
+                                  (std::fabs(s_.speed) > 0.35f || std::fabs(s_.yawRate) > 0.3f);
+            if (orbiting && ne->id == prevOrbitTargetId_ && prevOrbitDist_ > 0.f) {
+                const float closingRate = (prevOrbitDist_ - ed) / kTickInterval;
+                if (closingRate < 0.35f) orbitT_ += kTickInterval;
+                else if (closingRate > 1.2f) orbitT_ = std::max(0.f, orbitT_ - kTickInterval * 2.f);
+            } else if (!ne || s_.inSmartZone || ed < 1.35f) {
+                orbitT_ = 0.f;
+                orbitBreakUntil_ = -1.f;
+            }
+            prevOrbitDist_ = ne ? ed : -1.f;
+            prevOrbitTargetId_ = ne ? ne->id : -1;
+
+            auto directPathClear = [&](const Enemy& tgt) -> bool {
+                if (hazards_ && !hazards_->empty()) {
+                    if (pointInAnyHazard(tgt.pos, hazardPad()) >= 0 ||
+                        segmentHitsAnyHazard(s_.pos, tgt.pos, hazardPad()) >= 0) {
+                        return false;
+                    }
+                }
+                if (nav_ && !nav_->empty()) {
+                    const int sIdx = nav_->findNearestNode(s_.pos.x, s_.y, s_.pos.z);
+                    const int gIdx = nav_->findNearestNode(tgt.pos.x, tgt.y, tgt.pos.z);
+                    if (sIdx < 0 || gIdx < 0 || !nav_->isStraightClear(sIdx, gIdx, 1)) return false;
+                }
+                return true;
+            };
+
+            if (ne && s_.time >= orbitBreakCooldownUntil_ && orbitBreakUntil_ < s_.time &&
+                orbitT_ >= (2.0f + orbitBreakStagger_) && directPathClear(*ne)) {
+                orbitBreakStart_ = s_.time;
+                orbitBreakUntil_ = s_.time + 2.2f;
+                orbitT_ = 0.f;
+            }
+            if (ne && s_.time < orbitBreakUntil_) {
+                if (ed < 1.15f || !directPathClear(*ne)) {
+                    orbitBreakUntil_ = -1.f;
+                    orbitBreakCooldownUntil_ = s_.time + 2.5f;
+                } else {
+                    const Vec tgt = interceptPoint(*ne);
+                    const float h = headingTo(tgt, false);
+                    const float elapsed = s_.time - orbitBreakStart_;
+                    if (!p_.carSteering && std::abs(h) > 0.25f && elapsed < 0.9f) {
+                        throttle(0.f);
+                        turn(h < 0.f ? -100.f : 100.f);
+                    } else {
+                        aimToHeading(h);
+                        throttle(100.f);
+                    }
+                    if (s_.time + kTickInterval >= orbitBreakUntil_) {
+                        orbitBreakCooldownUntil_ = s_.time + 2.5f;
+                    }
+                    return;
+                }
+            }
         }
+        if (countdown_ <= 0) think();
         --countdown_;
         const bool running = execute(tactics_[0]);
         lastKind_ = tactics_[0].kind;

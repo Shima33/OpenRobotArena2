@@ -2638,7 +2638,9 @@ RA2_TEST(workshop, moving_body_attach_mount_resolution, Unit) {
         ++realChecks;
     }
 
-    // 3. Synthetic & real DSL 2.1 inverted-mount hinged motors (flatmotor.gmf / Hypno-Disc).
+    // 3. Synthetic & real DSL 2.1 hinged motors (flatmotor.gmf / Hypno-Disc).
+    // Retail FUN_0045ebd0 always welds `master =` (FUN_0045d680) to the parent, never flipping
+    // based on child.mount's Host=. Unhosted child mounts fall back to `attaching =`.
     {
         ra2::GmfModel fm;
         ra2::GmfHinge hg;
@@ -2655,14 +2657,14 @@ RA2_TEST(workshop, moving_body_attach_mount_resolution, Unit) {
         };
         addAp(1, "axle", "Base_F, Base_M, Generic_F, Generic_M");
         addAp(2, "", "Base_F, Base_M, Generic_F, Generic_M");
-        // Mounted via ID=1 (on hg.b2): hg.b1 (ID=2) is the free/spinning body.
-        RA2_CHECK(ra2::isHingedComponentMountedOnB2(fm, 1, fm.hinges[0]));
-        RA2_CHECK(!ra2::isAttachPointOnFreeHingeBody(fm, 1, 1, fm.hinges[0]));
-        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, 1, 2, fm.hinges[0]));
-        // Mounted via ID=2 (on hg.b1): hg.b2 (ID=1) is the free/spinning body.
-        RA2_CHECK(!ra2::isHingedComponentMountedOnB2(fm, 2, fm.hinges[0]));
-        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, 2, 1, fm.hinges[0]));
-        RA2_CHECK(!ra2::isAttachPointOnFreeHingeBody(fm, 2, 2, fm.hinges[0]));
+        // master = "base" (hg.b1): hg.b2 ("axle") is free; both ID=1 (Host=axle) and unhosted ID=2 (attaching=axle) spin.
+        RA2_CHECK(!ra2::isHingedComponentMountedOnB2(fm, "base", fm.hinges[0]));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, "base", 1, fm.hinges[0], "axle"));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, "base", 2, fm.hinges[0], "axle"));
+        // Explicit master = "axle" (hg.b2): hg.b1 is the free/spinning body.
+        RA2_CHECK(ra2::isHingedComponentMountedOnB2(fm, "axle", fm.hinges[0]));
+        RA2_CHECK(!ra2::isAttachPointOnFreeHingeBody(fm, "axle", 1, fm.hinges[0]));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, "axle", 2, fm.hinges[0]));
     }
     const fs::path dsl21Dir = ctx.env.repoRoot / "DSL 2.1";
     const fs::path flatMotorPath = dsl21Dir / "Components" / "flatmotor" / "flatmotor.gmf";
@@ -2670,9 +2672,9 @@ RA2_TEST(workshop, moving_body_attach_mount_resolution, Unit) {
     if (fs::is_regular_file(flatMotorPath)) {
         const ra2::GmfModel fm = ra2::loadGmfFile(flatMotorPath.string());
         RA2_REQUIRE(!fm.hinges.empty());
-        RA2_CHECK(ra2::isHingedComponentMountedOnB2(fm, 1, fm.hinges[0]));
-        RA2_CHECK(!ra2::isAttachPointOnFreeHingeBody(fm, 1, 1, fm.hinges[0]));
-        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, 1, 2, fm.hinges[0]));
+        RA2_CHECK(!ra2::isHingedComponentMountedOnB2(fm, "base", fm.hinges[0]));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, "base", 1, fm.hinges[0], "axle"));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(fm, "base", 2, fm.hinges[0], "axle"));
         ++realChecks;
     }
     if (fs::is_regular_file(hypnoBotPath)) {
@@ -2689,9 +2691,15 @@ RA2_TEST(workshop, moving_body_attach_mount_resolution, Unit) {
             if (p.componentIndex == 6) { motorPart = &p; break; }
         }
         RA2_REQUIRE(motorPart != nullptr && motorPart->model && !motorPart->model->hinges.empty());
-        RA2_CHECK(ra2::isHingedComponentMountedOnB2(*motorPart->model, hypno.components[6].mount, motorPart->model->hinges[0]));
-        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(*motorPart->model, hypno.components[6].mount,
-                                                    hypno.components[7].parentMount, motorPart->model->hinges[0]));
+        const auto* motorSt = cat.statsFor(hypno.components[6].file);
+        const std::string motorMaster = (motorSt && !motorSt->masterBody.empty())
+            ? motorSt->masterBody
+            : cat.masterFor(hypno.components[6].file);
+        const std::string motorAttach = motorSt ? motorSt->attachingMesh : std::string{};
+        RA2_CHECK(!ra2::isHingedComponentMountedOnB2(*motorPart->model, motorMaster, motorPart->model->hinges[0]));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(*motorPart->model, motorMaster,
+                                                    hypno.components[7].parentMount, motorPart->model->hinges[0],
+                                                    motorAttach));
 
         ra2::wiring::WiringPreviewPose pose;
         pose.angle.assign(hypno.components.size(), 0.f);
@@ -2705,11 +2713,153 @@ RA2_TEST(workshop, moving_body_attach_mount_resolution, Unit) {
                     if (std::fabs(mat.m[r][c] - ((r == c) ? 1.f : 0.f)) > 1e-4f) return false;
             return true;
         };
-        RA2_CHECK_MSG(!isIdentity(bodyDelta[7]), "Hypno-Disc comp 7 (hypodisc.TXT) must spin with inverted flatmotor");
+        RA2_CHECK_MSG(isIdentity(bodyDelta[6]), "Hypno-Disc comp 6 (flatmotor housing) must stay stationary");
+        RA2_CHECK_MSG(!isIdentity(bodyDelta[7]), "Hypno-Disc comp 7 (hypodisc.TXT) must spin with flatmotor axle");
         ++realChecks;
     }
 
     ctx.setNote(fmtNote("synthetic ok; real DSL2.2 checks=%d", realChecks));
+}
+
+RA2_TEST(integration, arnold_unhosted_attaching_body_resolution, StockAssets) {
+    namespace fs = std::filesystem;
+
+    // 1. Synthetic 2-body motor matching smburstnm.gmf (Point01 ID=3 has no Host=, attaching=axle).
+    {
+        ra2::GmfModel m;
+        ra2::GmfBodyTm housing; housing.name = "mount_display"; housing.isSubBody = false;
+        ra2::GmfBodyTm axle; axle.name = "axle"; axle.isSubBody = false;
+        m.allBodies = {housing, axle};
+        ra2::GmfHinge hg; hg.b1 = "mount_display"; hg.b2 = "axle";
+        m.hinges.push_back(hg);
+
+        ra2::GmfObject p1; p1.type = 21; p1.attachId = 1; p1.name = "BasePoint2"; p1.attachKind = "Base_F, generic_F";
+        ra2::GmfObject p2; p2.type = 21; p2.attachId = 2; p2.name = "Point02"; p2.attachKind = "Axle_M"; p2.attachHost = "Axle";
+        ra2::GmfObject p3; p3.type = 21; p3.attachId = 3; p3.name = "Point01"; p3.attachKind = "Base_F, generic_F";
+        m.objects = {p1, p2, p3};
+
+        // Without defaultAttachingBody, unhosted ID=3 stays stationary.
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(m, "mount_display", 2, hg));
+        RA2_CHECK(!ra2::isAttachPointOnFreeHingeBody(m, "mount_display", 3, hg));
+        // With retail `attaching = axle`, unhosted ID=3 welds onto the moving axle body.
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(m, "mount_display", 2, hg, "axle"));
+        RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(m, "mount_display", 3, hg, "axle"));
+        // Master body is mount_display (b1), so it is never treated as mountedOnB2.
+        RA2_CHECK(!ra2::isHingedComponentMountedOnB2(m, "mount_display", hg));
+        RA2_CHECK(ra2::isHingedComponentMountedOnB2(m, "axle", hg));
+    }
+
+    // 2. Live RA2 RW2004 Arnold A. Terminegger.bot check.
+    std::error_code ec;
+    const fs::path rwRoot = ctx.env.repoRoot / "RA2 RW2004";
+    const fs::path botPath = rwRoot / "Robot Designs" / "Arnold A. Terminegger.bot";
+    const fs::path dataDir = ctx.env.repoRoot / "Robot Arena 2 Decompiled" / "Engine" / "simtest" / "data";
+    RA2_SKIP_IF(!fs::is_regular_file(botPath, ec), "RA2 RW2004/Robot Designs/Arnold A. Terminegger.bot not present");
+
+    ra2::ComponentCatalog cat;
+    cat.loadTsv((dataDir / "component_models.tsv").string());
+    cat.loadStatsTsv((dataDir / "component_stats.tsv").string());
+    cat.loadAllCfz(rwRoot.string());
+    cat.loadStatsDir((rwRoot / "Components").string());
+
+    const ra2::Bot arnold = ra2::loadBotFile(botPath.string());
+    const ra2::AssembledBot ab = ra2::assembleBot(arnold, cat, (rwRoot / "Components").string());
+    RA2_REQUIRE_GT(static_cast<int>(arnold.components.size()), 22);
+
+    const auto* st11 = cat.statsFor(arnold.components[11].file);
+    const auto* st17 = cat.statsFor(arnold.components[17].file);
+    RA2_REQUIRE(st11 != nullptr && st17 != nullptr);
+    RA2_CHECK_EQ(st11->attachingMesh, std::string("axle"));
+    RA2_CHECK_EQ(st17->attachingMesh, std::string("axle"));
+
+    const ra2::PlacedPart* p11 = nullptr;
+    const ra2::PlacedPart* p17 = nullptr;
+    for (const auto& pp : ab.parts) {
+        if (pp.componentIndex == 11) p11 = &pp;
+        if (pp.componentIndex == 17) p17 = &pp;
+    }
+    RA2_REQUIRE(p11 && p11->model && !p11->model->hinges.empty());
+    RA2_REQUIRE(p17 && p17->model && !p17->model->hinges.empty());
+    const std::string m11 = !st11->masterBody.empty() ? st11->masterBody : cat.masterFor(arnold.components[11].file);
+    const std::string m17 = !st17->masterBody.empty() ? st17->masterBody : cat.masterFor(arnold.components[17].file);
+    RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(*p11->model, m11, 3,
+                                                p11->model->hinges[0], st11->attachingMesh));
+    RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(*p17->model, m17, 3,
+                                                p17->model->hinges[0], st17->attachingMesh));
+
+    ra2::wiring::WiringPreviewPose pose;
+    pose.angle.assign(arnold.components.size(), 0.f);
+    pose.angle[11] = 0.85f;
+    pose.angle[17] = -0.85f;
+    std::vector<ra2::Mat4> bodyDelta, movingDelta;
+    std::vector<std::vector<ra2::Mat4>> hubDelta;
+    pose.computePartDeltas(arnold, ab, cat, bodyDelta, movingDelta, hubDelta);
+    auto isIdentity = [](const ra2::Mat4& mat) {
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                if (std::fabs(mat.m[r][c] - ((r == c) ? 1.f : 0.f)) > 1e-4f) return false;
+        return true;
+    };
+    for (int movingComp : {15, 16, 18, 19, 20}) {
+        RA2_CHECK_MSG(!isIdentity(bodyDelta[movingComp]), "Arnold comp " << movingComp << " must move with its BurstMotor");
+    }
+    for (int staticComp : {8, 22}) {
+        RA2_CHECK_MSG(isIdentity(bodyDelta[staticComp]), "Arnold comp " << staticComp << " must stay stationary on chassis");
+    }
+}
+
+RA2_TEST(integration, de_bunker_self_mount_on_axle_keeps_master_welded, StockAssets) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path rwRoot = ctx.env.repoRoot / "RA2 RW2004";
+    const fs::path botPath = rwRoot / "Robot Designs" / "De Bunker.bot";
+    const fs::path dataDir = ctx.env.repoRoot / "Robot Arena 2 Decompiled" / "Engine" / "simtest" / "data";
+    RA2_SKIP_IF(!fs::is_regular_file(botPath, ec), "RA2 RW2004/Robot Designs/De Bunker.bot not present");
+
+    ra2::ComponentCatalog cat;
+    cat.loadTsv((dataDir / "component_models.tsv").string());
+    cat.loadStatsTsv((dataDir / "component_stats.tsv").string());
+    cat.loadAllCfz(rwRoot.string());
+    cat.loadStatsDir((rwRoot / "Components").string());
+
+    const ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    const ra2::AssembledBot ab = ra2::assembleBot(bot, cat, (rwRoot / "Components").string());
+    RA2_REQUIRE_GT(static_cast<int>(bot.components.size()), 12);
+
+    const auto* st7 = cat.statsFor(bot.components[7].file);
+    RA2_REQUIRE(st7 != nullptr);
+    const std::string master7 = !st7->masterBody.empty() ? st7->masterBody : cat.masterFor(bot.components[7].file);
+    RA2_CHECK_EQ(bot.components[7].mount, 3);
+    RA2_CHECK_EQ(master7, std::string("motor"));
+    RA2_CHECK_EQ(st7->attachingMesh, std::string("axle"));
+
+    const ra2::PlacedPart* p7 = nullptr;
+    for (const auto& pp : ab.parts) {
+        if (pp.componentIndex == 7) { p7 = &pp; break; }
+    }
+    RA2_REQUIRE(p7 && p7->model && !p7->model->hinges.empty());
+    const auto& hg7 = p7->model->hinges[0];
+    RA2_CHECK(!ra2::isHingedComponentMountedOnB2(*p7->model, master7, hg7));
+    RA2_CHECK(ra2::isAttachPointOnFreeHingeBody(*p7->model, master7, bot.components[8].parentMount, hg7,
+                                                st7->attachingMesh));
+
+    ra2::wiring::WiringPreviewPose pose;
+    pose.angle.assign(bot.components.size(), 0.f);
+    pose.angle[7] = 1.25f;
+    std::vector<ra2::Mat4> bodyDelta, movingDelta;
+    std::vector<std::vector<ra2::Mat4>> hubDelta;
+    pose.computePartDeltas(bot, ab, cat, bodyDelta, movingDelta, hubDelta);
+    auto isIdentity = [](const ra2::Mat4& mat) {
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                if (std::fabs(mat.m[r][c] - ((r == c) ? 1.f : 0.f)) > 1e-4f) return false;
+        return true;
+    };
+    RA2_CHECK_MSG(isIdentity(bodyDelta[7]), "De Bunker comp 7 (miniperm6 housing) must stay fixed on chassis");
+    RA2_CHECK_MSG(!isIdentity(movingDelta[7]), "De Bunker comp 7 (miniperm6 axle) must spin");
+    for (int wepComp : {8, 9, 10, 11, 12}) {
+        RA2_CHECK_MSG(!isIdentity(bodyDelta[wepComp]), "De Bunker comp " << wepComp << " must spin with miniperm6 axle");
+    }
 }
 
 RA2_TEST(workshop, base_class_canonicalization_and_dsl22_audit, Unit) {

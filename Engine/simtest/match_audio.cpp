@@ -246,9 +246,10 @@ void MotorAudioPool::update(float dt, float timeScale, ra2::audio::AudioEngine& 
 void CrowdAudioPlayer::emitOneShots(ra2::audio::AudioEngine& audio, const std::vector<ra2::audio::OneShotCmd>& cmds) {
     if (!audio.isEnabled()) return;
     for (const auto& cmd : cmds) {
-        if (cmd.clip && cmd.volume > 1e-3f) {
-            audio.play2D(cmd.clip, cmd.volume, 1.0f, ra2::audio::AudioBus::Crowd);
-        }
+        if (!cmd.clip || cmd.volume <= 1e-3f) continue;
+        // Skip music-replaced crowd files (e.g. RW2004/RWRA2's 119.8s stompstompclap.wav).
+        if (audio.clipDurationSec(cmd.clip) > ra2::audio::kLongSoundMusicThresholdSec) continue;
+        audio.play2D(cmd.clip, cmd.volume, 1.0f, ra2::audio::AudioBus::Crowd);
     }
 }
 
@@ -284,7 +285,6 @@ void CrowdAudioPlayer::destroyAll(ra2::audio::AudioEngine& audio) {
     prevBedVol = 0.f;
     prevBedFade = 0.f;
     chantFade = 0.f;
-    lastCountdownSec = -1;
     prevKothScoring = false;
     lastImmobileBeepT = -1.f;
     director.reset();
@@ -342,7 +342,11 @@ void CrowdAudioPlayer::update(float dt, ra2::audio::AudioEngine& audio, bool act
     }
 
     // chant.wav / stompstompclap.wav loop ONLY while director allows it in LoudCheer_Loop.
-    const std::string wantChant = out.chantLoopClip ? out.chantLoopClip : "";
+    std::string wantChant = out.chantLoopClip ? out.chantLoopClip : "";
+    if (!wantChant.empty() && audio.clipDurationSec(wantChant) > ra2::audio::kLongSoundMusicThresholdSec) {
+        const char* fallback = "sounds\\crowd\\chant.wav";
+        wantChant = (audio.clipDurationSec(fallback) <= ra2::audio::kLongSoundMusicThresholdSec) ? fallback : "";
+    }
     if (!wantChant.empty()) {
         if (wantChant != curChantClip) {
             if (chantLoop != ra2::audio::AudioEngine::kInvalidLoop) {

@@ -1659,8 +1659,14 @@ bool ArenaScriptRuntime::loadModule(ArenaScriptHost* host, const std::string& mo
         return m_->recordExc("snapshot Arenas.arenas");
     }
 
+    // Import directly via C API so arena filenames with spaces (e.g. "Honey I Shrunk the Bots.py")
+    // work without producing invalid `import ...` syntax.
+    if (py_import(moduleName.c_str()) < 0) {
+        const std::string what = "import " + moduleName;
+        return m_->recordExc(what.c_str());
+    }
+
     const std::string importSrc = "import Arenas\n"
-                                  "import " + moduleName + "\n"
                                   "if len(Arenas.arenas) > _ra2_prev_n:\n"
                                   "    _ra2_arena_cls = Arenas.arenas[-1]\n"
                                   "elif len(Arenas.arenas) > 0:\n"

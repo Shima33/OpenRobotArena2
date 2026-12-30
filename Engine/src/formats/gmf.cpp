@@ -443,18 +443,28 @@ const GmfObject* GmfModel::attachPoint(int id) const {
 }
 
 Vec3 GmfModel::canonicalMotorAxis(const GmfHinge& hg) const {
-    for (const auto& o : objects) {
-        if (o.type != 21 || o.attachKind.empty()) continue;
-        std::string lk;
-        lk.reserve(o.attachKind.size());
-        for (char c : o.attachKind) lk += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (lk.find("axle_m") != std::string::npos) {
-            const float dot = hg.axis.x * o.tm.m[2][0] + hg.axis.y * o.tm.m[2][1] + hg.axis.z * o.tm.m[2][2];
-            if (dot < -1e-4f) return {-hg.axis.x, -hg.axis.y, -hg.axis.z};
-            return hg.axis;
-        }
+    // Retail HingeController::Tick() (0x00481450) checks the hinge axis in Body2's local frame
+    // and negates motor velocity when any component < -0.5f. Retail never inspects Axle_M attach points.
+    if (hg.axis.x < -0.5f || hg.axis.y < -0.5f || hg.axis.z < -0.5f) {
+        return {-hg.axis.x, -hg.axis.y, -hg.axis.z};
     }
     return hg.axis;
+}
+
+Vec3 GmfModel::canonicalMotorAxis(const GmfHinge& hg, bool mountedOnB2, const Mat4& partWorld) const {
+    if (!mountedOnB2) return canonicalMotorAxis(hg);
+    // When mountedOnB2, Body2 is welded into the chassis rigid body, so retail 0x00481450 checks
+    // m_axisB = partWorld rotation * hg.axis (in chassis/robot-model space).
+    // Body1 (free) relative to Body2 (fixed) also negates once:
+    //   retailFlip == true  => (-1) * (-1) = +hg.axis
+    //   retailFlip == false => (-1) * (+1) = -hg.axis
+    const Vec3 axisB{
+        hg.axis.x * partWorld.m[0][0] + hg.axis.y * partWorld.m[1][0] + hg.axis.z * partWorld.m[2][0],
+        hg.axis.x * partWorld.m[0][1] + hg.axis.y * partWorld.m[1][1] + hg.axis.z * partWorld.m[2][1],
+        hg.axis.x * partWorld.m[0][2] + hg.axis.y * partWorld.m[1][2] + hg.axis.z * partWorld.m[2][2],
+    };
+    const bool retailFlip = (axisB.x < -0.5f || axisB.y < -0.5f || axisB.z < -0.5f);
+    return retailFlip ? hg.axis : Vec3{-hg.axis.x, -hg.axis.y, -hg.axis.z};
 }
 
 namespace {

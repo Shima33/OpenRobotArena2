@@ -100,18 +100,17 @@ std::vector<int> normalizeKeys(int ctrlType, const std::vector<int>& keys) {
     return out;
 }
 
-bool isChildAttachedToMovingBody(const Bot& bot, const PlacedPart* pPart,
+bool isChildAttachedToMovingBody(const Bot& /*bot*/, const PlacedPart* pPart,
                                  const ComponentStats* pst, const BotComponent& child) {
     if (!pPart || !pPart->model) return false;
+    const std::string defaultAttaching = pst ? pst->attachingMesh : std::string{};
     if (!pPart->model->hinges.empty()) {
-        const int parentMountSelf =
-            (pPart->componentIndex >= 0 && pPart->componentIndex < static_cast<int>(bot.components.size()))
-                ? bot.components[pPart->componentIndex].mount
-                : 1;
-        return isAttachPointOnFreeHingeBody(*pPart->model, parentMountSelf, child.parentMount, pPart->model->hinges[0]);
+        const std::string masterBody = pst ? pst->masterBody : std::string{};
+        return isAttachPointOnFreeHingeBody(*pPart->model, masterBody, child.parentMount,
+                                            pPart->model->hinges[0], defaultAttaching);
     }
     const std::string movingBody = pst ? pst->prismaticBody : std::string{};
-    return isAttachPointOnMovingBody(*pPart->model, child.parentMount, movingBody);
+    return isAttachPointOnMovingBody(*pPart->model, child.parentMount, movingBody, defaultAttaching);
 }
 
 float estimateCompMass(const GmfModel* model, const ComponentStats* st) {
@@ -431,11 +430,13 @@ void WiringPreviewPose::prepare(const Bot& bot, const AssembledBot& assembled,
         if (pPart && pPart->model && !pPart->model->hinges.empty()) {
             const GmfHinge& hg = pPart->model->hinges[0];
             hasHinge = true;
-            const bool flipMoving = isHingedComponentMountedOnB2(*pPart->model, c.mount, hg);
+            const std::string masterBody = (st && !st->masterBody.empty()) ? st->masterBody : catalog.masterFor(c.file);
+            const bool flipMoving = isHingedComponentMountedOnB2(*pPart->model, masterBody, hg);
             movingBody = flipMoving ? hg.b1 : hg.b2;
             axisPt = transformPtLocal(pPart->world, hg.point);
-            Vec3 localAx = (c.type == "BurstMotor") ? hg.axis : pPart->model->canonicalMotorAxis(hg);
-            if (flipMoving) localAx = {-localAx.x, -localAx.y, -localAx.z};
+            Vec3 localAx = (c.type == "BurstMotor")
+                ? (flipMoving ? Vec3{-hg.axis.x, -hg.axis.y, -hg.axis.z} : hg.axis)
+                : pPart->model->canonicalMotorAxis(hg, flipMoving, pPart->world);
             axisDir = normalizeLocal(transformDirLocal(pPart->world, localAx));
             if (c.type == "SpinMotor" || c.type == "ServoMotor") {
                 const bool locked = hg.isLimited && std::fabs(hg.maxLimit - hg.minLimit) < 0.02f;
@@ -766,10 +767,9 @@ void WiringPreviewPose::computePartDeltas(const Bot& bot, const AssembledBot& as
             if (std::fabs(a) > 1e-6f) {
                 const GmfHinge& hg = part->model->hinges[0];
                 const Vec3 pt = transformPtLocal(part->world, hg.point);
-                Vec3 localAx = part->model->canonicalMotorAxis(hg);
-                if (isHingedComponentMountedOnB2(*part->model, c.mount, hg)) {
-                    localAx = {-localAx.x, -localAx.y, -localAx.z};
-                }
+                const std::string masterBody = (st && !st->masterBody.empty()) ? st->masterBody : catalog.masterFor(c.file);
+                const bool flipMoving = isHingedComponentMountedOnB2(*part->model, masterBody, hg);
+                const Vec3 localAx = part->model->canonicalMotorAxis(hg, flipMoving, part->world);
                 const Vec3 ax = normalizeLocal(transformDirLocal(part->world, localAx));
                 localMove[i] = translation({-pt.x, -pt.y, -pt.z}) *
                                rotationAxisAngle(ax, a) *
@@ -781,7 +781,8 @@ void WiringPreviewPose::computePartDeltas(const Bot& bot, const AssembledBot& as
                 const GmfHinge& hg = part->model->hinges[0];
                 const Vec3 pt = transformPtLocal(part->world, hg.point);
                 Vec3 localAx = hg.axis;
-                if (isHingedComponentMountedOnB2(*part->model, c.mount, hg)) {
+                const std::string masterBody = (st && !st->masterBody.empty()) ? st->masterBody : catalog.masterFor(c.file);
+                if (isHingedComponentMountedOnB2(*part->model, masterBody, hg)) {
                     localAx = {-localAx.x, -localAx.y, -localAx.z};
                 }
                 const Vec3 ax = normalizeLocal(transformDirLocal(part->world, localAx));
@@ -943,7 +944,10 @@ AutoWireResult autoWireBot(Bot& bot,
                 const PlacedPart* pPart = partByComp[i];
                 if (pPart && pPart->model && !pPart->model->hinges.empty()) {
                     const GmfHinge& hg = pPart->model->hinges[0];
-                    const Vec3 localAx = pPart->model->canonicalMotorAxis(hg);
+                    const ComponentStats* st = catalog.statsFor(c.file);
+                    const std::string masterBody = (st && !st->masterBody.empty()) ? st->masterBody : catalog.masterFor(c.file);
+                    const bool flipMoving = isHingedComponentMountedOnB2(*pPart->model, masterBody, hg);
+                    const Vec3 localAx = pPart->model->canonicalMotorAxis(hg, flipMoving, pPart->world);
                     const Vec3 pModel = transformPtLocal(pPart->world, hg.point);
                     const Vec3 dModel = normalizeLocal(transformDirLocal(pPart->world, localAx));
                     const Vec3 pRot = transformPtLocal(noseTm, pModel);

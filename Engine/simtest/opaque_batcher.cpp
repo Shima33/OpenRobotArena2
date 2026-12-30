@@ -196,11 +196,11 @@ int submitOpaqueQueue(const Shader& shader, int envLoc, int lmLoc, int vcLoc, in
         const int vc = cmd.useVertexColor ? 1 : 0;
         const int ts = cmd.twoSided ? 1 : 0;
         const float ac = cmd.alphaCutout ? 0.45f : 0.01f;
-        if (ev != curEv) { SetShaderValue(shader, envLoc, &ev, SHADER_UNIFORM_INT); curEv = ev; }
-        if (lm != curLm) { SetShaderValue(shader, lmLoc, &lm, SHADER_UNIFORM_INT); curLm = lm; }
-        if (vc != curVc) { SetShaderValue(shader, vcLoc, &vc, SHADER_UNIFORM_INT); curVc = vc; }
+        if (ev != curEv) { if (envLoc >= 0) rlSetUniform(envLoc, &ev, SHADER_UNIFORM_INT, 1); curEv = ev; }
+        if (lm != curLm) { if (lmLoc >= 0) rlSetUniform(lmLoc, &lm, SHADER_UNIFORM_INT, 1); curLm = lm; }
+        if (vc != curVc) { if (vcLoc >= 0) rlSetUniform(vcLoc, &vc, SHADER_UNIFORM_INT, 1); curVc = vc; }
         if (ac != curAlphaCut && alphaCutLoc >= 0) {
-            SetShaderValue(shader, alphaCutLoc, &ac, SHADER_UNIFORM_FLOAT);
+            rlSetUniform(alphaCutLoc, &ac, SHADER_UNIFORM_FLOAT, 1);
             curAlphaCut = ac;
         }
         if (ts != curTwoSided) {

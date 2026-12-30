@@ -15,6 +15,7 @@
 
 #include "audio/announcer.hpp"
 #include "audio/audio_dsp.hpp"
+#include "audio/audio_engine.hpp"
 #include "audio/crowd_director.hpp"
 #include "audio/music_playlist.hpp"
 #include "formats/cfz.hpp"
@@ -540,5 +541,111 @@ RA2_TEST(config, cfz_index_names_matches_full_load, Unit) {
     RA2_REQUIRE_EQ(indexNames.size(), fullEntries.size());
     for (size_t i = 0; i < indexNames.size(); ++i) {
         RA2_REQUIRE_EQ(indexNames[i], fullEntries[i].name);
+    }
+}
+
+RA2_TEST(config, cfz_uncompressed_index, Unit) {
+    // Minimal synthetic CFL3 archive with flag == 0 (uncompressed index) and 1 empty entry ("readme.txt").
+    const std::string entryName = "readme.txt";
+    std::vector<std::uint8_t> bytes;
+    auto pushU16 = [&](std::uint16_t v) {
+        bytes.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        bytes.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    };
+    auto pushU32 = [&](std::uint32_t v) {
+        bytes.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        bytes.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        bytes.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+        bytes.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    };
+    const std::uint32_t entryOffset = 12u;
+    const std::uint32_t indexOffset = 20u;  // 12-byte header + 8-byte empty entry header
+    const std::uint32_t indexUsize = static_cast<std::uint32_t>(14u + entryName.size());
+    bytes.insert(bytes.end(), {'C', 'F', 'L', '3'});
+    pushU32(indexOffset);
+    pushU32(indexUsize);
+    // Entry at offset 12: csize=0, usize=0 (empty file)
+    pushU32(0u);
+    pushU32(0u);
+    // Uncompressed index at offset 20: flag=0, usize=indexUsize, record
+    pushU32(0u);
+    pushU32(indexUsize);
+    pushU32(0u);            // entry usize
+    pushU32(entryOffset);   // entry offset
+    pushU32(0u);            // entry flag
+    pushU16(static_cast<std::uint16_t>(entryName.size()));
+    bytes.insert(bytes.end(), entryName.begin(), entryName.end());
+    pushU32(indexOffset);   // footer offset (matches real CFZ layout)
+    bytes.insert(bytes.end(), {'3', 'C', 'F', 'L'});
+
+    const auto synthEntries = ra2::loadCfz(bytes);
+    RA2_REQUIRE_EQ(synthEntries.size(), size_t{1});
+    RA2_REQUIRE_EQ(synthEntries[0].name, entryName);
+    RA2_CHECK(synthEntries[0].data.empty());
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path rwCfz = ctx.env.repoRoot / "RA2 RW2004" / "Components.cfz";
+    if (fs::is_regular_file(rwCfz, ec)) {
+        const auto entries = ra2::loadCfzFile(rwCfz.string());
+        const auto names = ra2::loadCfzIndexNames(rwCfz);
+        RA2_REQUIRE_EQ(entries.size(), size_t{1});
+        RA2_REQUIRE_EQ(names.size(), size_t{1});
+        RA2_REQUIRE_EQ(entries[0].name, std::string("readme.txt"));
+        RA2_REQUIRE_EQ(names[0], std::string("readme.txt"));
+        RA2_CHECK(!entries[0].data.empty());
+    }
+}
+
+RA2_TEST(audio, long_sound_routes_to_music_bus, Unit) {
+    using ra2::audio::AudioBus;
+    using ra2::audio::resolveAudioBusForDuration;
+
+    RA2_CHECK(resolveAudioBusForDuration(AudioBus::Sfx, 19.9f) == AudioBus::Sfx);
+    RA2_CHECK(resolveAudioBusForDuration(AudioBus::Sfx, 20.0f) == AudioBus::Sfx);
+    RA2_CHECK(resolveAudioBusForDuration(AudioBus::Sfx, 20.1f) == AudioBus::Music);
+    RA2_CHECK(resolveAudioBusForDuration(AudioBus::Sfx, 185.0f) == AudioBus::Music);
+    RA2_CHECK(resolveAudioBusForDuration(AudioBus::Crowd, 18.6f) == AudioBus::Crowd);
+    RA2_CHECK(resolveAudioBusForDuration(AudioBus::Crowd, 119.8f) == AudioBus::Music);
+    RA2_CHECK(resolveAudioBusForDuration(AudioBus::Music, 5.0f) == AudioBus::Music);
+
+    // Synthetic RIFF/WAVE header: 44100 Hz, 2ch, 16-bit PCM (byteRate = 176400), 25s data payload.
+    unsigned char hdr[44]{};
+    auto wr16 = [&](size_t o, std::uint16_t v) {
+        hdr[o + 0] = static_cast<unsigned char>(v & 0xFFu);
+        hdr[o + 1] = static_cast<unsigned char>((v >> 8) & 0xFFu);
+    };
+    auto wr32 = [&](size_t o, std::uint32_t v) {
+        hdr[o + 0] = static_cast<unsigned char>(v & 0xFFu);
+        hdr[o + 1] = static_cast<unsigned char>((v >> 8) & 0xFFu);
+        hdr[o + 2] = static_cast<unsigned char>((v >> 16) & 0xFFu);
+        hdr[o + 3] = static_cast<unsigned char>((v >> 24) & 0xFFu);
+    };
+    std::memcpy(hdr + 0, "RIFF", 4);
+    wr32(4, 36u + 4410000u);
+    std::memcpy(hdr + 8, "WAVE", 4);
+    std::memcpy(hdr + 12, "fmt ", 4);
+    wr32(16, 16u);
+    wr16(20, 1u);
+    wr16(22, 2u);
+    wr32(24, 44100u);
+    wr32(28, 176400u);
+    wr16(32, 4u);
+    wr16(34, 16u);
+    std::memcpy(hdr + 36, "data", 4);
+    wr32(40, 4410000u);
+    RA2_CHECK_NEAR(ra2::audio::probeWavDurationFromHeader(hdr, sizeof(hdr)), 25.0f, 1e-3f);
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path rwStomp = ctx.env.repoRoot / "RA2 RW2004" / "Sounds" / "crowd" / "stompstompclap.wav";
+    const fs::path rwNormal = ctx.env.repoRoot / "RA2 RW2004" / "Sounds" / "crowd" / "normal_loop.wav";
+    if (fs::is_regular_file(rwStomp, ec)) {
+        RA2_CHECK_GT(ra2::audio::probeWavFileDurationSec(rwStomp.string()), 20.0f);
+    }
+    if (fs::is_regular_file(rwNormal, ec)) {
+        const float normalDur = ra2::audio::probeWavFileDurationSec(rwNormal.string());
+        RA2_CHECK_GT(normalDur, 1.0f);
+        RA2_CHECK_LT(normalDur, 20.0f);
     }
 }

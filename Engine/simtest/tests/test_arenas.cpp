@@ -2472,3 +2472,547 @@ RA2_TEST(arena, dsltourney_unyield_saws_stay_static, StockAssets) {
     RA2_CHECK(!hasConstraint);
     ctx.setNote(fmtNote("saws mass=%.1f unyield=%d constrained=%d", sawsBody->mass, sawsBody->unyield ? 1 : 0, hasConstraint ? 1 : 0));
 }
+
+RA2_TEST(arena, closed_solid_slab_and_room_winding, Unit) {
+    using ra2::Mat4;
+    using ra2::Vec3;
+    using ra2::sim::shouldFlipArenaShellInward;
+
+    struct MeshTmp {
+        std::vector<Vec3> pv;
+        std::vector<std::array<std::uint32_t, 3>> tris;
+        void addOutwardBox(float x0, float y0, float z0, float x1, float y1, float z1) {
+            const std::uint32_t base = static_cast<std::uint32_t>(pv.size());
+            const Vec3 c{(x0 + x1) * 0.5f, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f};
+            pv.insert(pv.end(), {
+                {x0, y0, z0}, {x1, y0, z0}, {x1, y1, z0}, {x0, y1, z0},
+                {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1},
+            });
+            const std::array<std::array<std::uint32_t, 3>, 12> faces = {{
+                {0, 1, 2}, {0, 2, 3}, {4, 6, 5}, {4, 7, 6},
+                {0, 4, 5}, {0, 5, 1}, {2, 6, 7}, {2, 7, 3},
+                {0, 3, 7}, {0, 7, 4}, {1, 5, 6}, {1, 6, 2},
+            }};
+            for (auto f : faces) {
+                const Vec3 &a = pv[base + f[0]], &b = pv[base + f[1]], &d = pv[base + f[2]];
+                const Vec3 e1{b.x - a.x, b.y - a.y, b.z - a.z};
+                const Vec3 e2{d.x - a.x, d.y - a.y, d.z - a.z};
+                const Vec3 n{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+                const Vec3 toF{(a.x + b.x + d.x) / 3.f - c.x, (a.y + b.y + d.y) / 3.f - c.y, (a.z + b.z + d.z) / 3.f - c.z};
+                if (n.x * toF.x + n.y * toF.y + n.z * toF.z < 0.f) std::swap(f[1], f[2]);
+                tris.push_back({base + f[0], base + f[1], base + f[2]});
+            }
+        }
+        void boundsAndVol(Vec3& lo, Vec3& hi, double& vol6) const {
+            lo = {1e9f, 1e9f, 1e9f};
+            hi = {-1e9f, -1e9f, -1e9f};
+            for (const Vec3& p : pv) {
+                lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+                hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+            }
+            const Vec3 ctr{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+            vol6 = 0.0;
+            for (const auto& t : tris) {
+                const Vec3 &pa = pv[t[0]], &pb = pv[t[1]], &pc = pv[t[2]];
+                const double ax = pa.x - ctr.x, ay = pa.y - ctr.y, az = pa.z - ctr.z;
+                const double bx = pb.x - ctr.x, by = pb.y - ctr.y, bz = pb.z - ctr.z;
+                const double cx = pc.x - ctr.x, cy = pc.y - ctr.y, cz = pc.z - ctr.z;
+                vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+            }
+        }
+    };
+
+    auto makeSpawn = [](float x, float y, float zJolt) {
+        Mat4 m{};
+        m.m[3][0] = x; m.m[3][1] = y; m.m[3][2] = -zJolt;
+        return m;
+    };
+
+    // 1) Synthetic outward-wound hollow room box -> MUST flip inward.
+    {
+        MeshTmp room;
+        room.addOutwardBox(-10.f, 0.f, -10.f, 10.f, 10.f, 10.f);
+        Vec3 lo, hi; double vol6 = 0.0;
+        room.boundsAndVol(lo, hi, vol6);
+        RA2_CHECK_GT(vol6, 0.0);
+        const std::vector<Mat4> spawns = {makeSpawn(0.f, 2.f, 0.f)};
+        RA2_CHECK(shouldFlipArenaShellInward(room.pv, room.tris, lo, hi, vol6, &spawns));
+    }
+    // 2) Synthetic solid floor slab + solid raised perimeter wall -> MUST NOT flip.
+    {
+        MeshTmp slab;
+        slab.addOutwardBox(-10.f, 0.f, -10.f, 10.f, 4.f, 10.f);
+        slab.addOutwardBox(8.f, 4.f, -10.f, 10.f, 12.f, 10.f);
+        Vec3 lo, hi; double vol6 = 0.0;
+        slab.boundsAndVol(lo, hi, vol6);
+        RA2_CHECK_GT(vol6, 0.0);
+        const std::vector<Mat4> spawns = {makeSpawn(0.f, 6.f, 0.f)};
+        RA2_CHECK(!shouldFlipArenaShellInward(slab.pv, slab.tris, lo, hi, vol6, &spawns));
+    }
+    // 3) Synthetic wall-only ring of 4 solid closed boxes (no floor under spawn) -> MUST NOT flip.
+    {
+        MeshTmp ring;
+        ring.addOutwardBox(-10.f, 4.f, -10.f, -8.f, 12.f, 10.f);
+        ring.addOutwardBox( 8.f, 4.f, -10.f, 10.f, 12.f, 10.f);
+        ring.addOutwardBox(-8.f, 4.f, -10.f,  8.f, 12.f, -8.f);
+        ring.addOutwardBox(-8.f, 4.f,   8.f,  8.f, 12.f, 10.f);
+        Vec3 lo, hi; double vol6 = 0.0;
+        ring.boundsAndVol(lo, hi, vol6);
+        RA2_CHECK_GT(vol6, 0.0);
+        const std::vector<Mat4> spawns = {makeSpawn(0.f, 6.f, 0.f)};
+        RA2_CHECK(!shouldFlipArenaShellInward(ring.pv, ring.tris, lo, hi, vol6, &spawns));
+    }
+
+    // 4) Real arena checks (skipped gracefully if pack is absent on disk).
+    auto checkRealArena = [&](const std::filesystem::path& gmfPath, const char* colName, bool expectedFlip) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(gmfPath, ec)) return;
+        const ra2::GmfModel gm = ra2::loadGmfFile(gmfPath.string());
+        std::vector<Mat4> spawns;
+        for (const ra2::GmfObject& o : gm.objects) {
+            if (o.type == 21 && iequals(o.attachType, "startpoint")) spawns.push_back(o.tm);
+        }
+        RA2_REQUIRE(!spawns.empty());
+        const ra2::GmfBodyTm* body = nullptr;
+        for (const auto& b : gm.allBodies) {
+            if ((!b.geoproxy.empty() && iequals(b.geoproxy, colName)) || iequals(b.name, colName)) {
+                body = &b;
+                break;
+            }
+        }
+        const ra2::GmfObject* col = nullptr;
+        for (const auto& o : gm.objects) {
+            if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && iequals(o.name, colName)) {
+                col = &o;
+                break;
+            }
+        }
+        RA2_REQUIRE(body != nullptr && col != nullptr);
+        const Mat4 w = body->tm;
+        std::vector<Vec3> pv;
+        pv.reserve(col->mesh.verts.size());
+        Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+        for (const Vec3& v : col->mesh.verts) {
+            Vec3 p{
+                v.x * w.m[0][0] + v.y * w.m[1][0] + v.z * w.m[2][0] + w.m[3][0],
+                v.x * w.m[0][1] + v.y * w.m[1][1] + v.z * w.m[2][1] + w.m[3][1],
+                -(v.x * w.m[0][2] + v.y * w.m[1][2] + v.z * w.m[2][2] + w.m[3][2]),
+            };
+            pv.push_back(p);
+            lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+            hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+        }
+        const bool trustNormals = ra2::sim::meshFaceNormalsCollinear(*col, w, pv);
+        std::vector<std::array<std::uint32_t, 3>> tris;
+        tris.reserve(col->mesh.faces.size());
+        for (size_t fi = 0; fi < col->mesh.faces.size(); ++fi) {
+            const auto& f = col->mesh.faces[fi];
+            std::uint32_t i0 = static_cast<std::uint32_t>(f[0]);
+            std::uint32_t i1 = static_cast<std::uint32_t>(f[1]);
+            std::uint32_t i2 = static_cast<std::uint32_t>(f[2]);
+            const Vec3 &a = pv[i0], &b = pv[i1], &c = pv[i2];
+            const float cx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+            const float cy = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+            const float cz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            if (cx * cx + cy * cy + cz * cz < 1e-12f) continue;
+            if (trustNormals && fi < col->mesh.normals.size()) {
+                const Vec3& fn0 = col->mesh.normals[fi][0];
+                const Vec3 fn{
+                    fn0.x * w.m[0][0] + fn0.y * w.m[1][0] + fn0.z * w.m[2][0],
+                    fn0.x * w.m[0][1] + fn0.y * w.m[1][1] + fn0.z * w.m[2][1],
+                    -(fn0.x * w.m[0][2] + fn0.y * w.m[1][2] + fn0.z * w.m[2][2]),
+                };
+                const float cLen = std::sqrt(cx * cx + cy * cy + cz * cz);
+                const float fLen = std::sqrt(fn.x * fn.x + fn.y * fn.y + fn.z * fn.z);
+                if (fLen > 1e-6f && (cx * fn.x + cy * fn.y + cz * fn.z) < -0.9f * cLen * fLen)
+                    std::swap(i1, i2);
+            }
+            tris.push_back({i0, i1, i2});
+        }
+        const Vec3 ctr{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+        double vol6 = 0.0;
+        for (const auto& t : tris) {
+            const Vec3 &pa = pv[t[0]], &pb = pv[t[1]], &pc = pv[t[2]];
+            const double ax = pa.x - ctr.x, ay = pa.y - ctr.y, az = pa.z - ctr.z;
+            const double bx = pb.x - ctr.x, by = pb.y - ctr.y, bz = pb.z - ctr.z;
+            const double cx = pc.x - ctr.x, cy = pc.y - ctr.y, cz = pc.z - ctr.z;
+            vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        }
+        RA2_CHECK_EQ(shouldFlipArenaShellInward(pv, tris, lo, hi, vol6, &spawns), expectedFlip);
+    };
+
+    checkRealArena(ctx.env.stockRoot / "Arenas" / "box" / "boxarena.gmf", "arena_collision", true);
+    checkRealArena(ctx.env.stockRoot / "Arenas" / "compressor" / "compressor.gmf", "Collision Box", true);
+    const std::filesystem::path rwRoot = ctx.env.repoRoot / "Robot Wars RA2 Mod+";
+    checkRealArena(rwRoot / "Arenas" / "subway" / "sub.gmf", "ring_collision", false);
+    checkRealArena(rwRoot / "Arenas" / "rwstudio7" / "rwstudio7.gmf", "ring_collision", false);
+    checkRealArena(rwRoot / "Arenas" / "rwstudio7" / "rwstudio7.gmf", "arena_collision", false);
+    checkRealArena(rwRoot / "Arenas" / "tokyo" / "tokyorooftoparena.gmf", "ring_collision", false);
+    checkRealArena(rwRoot / "Arenas" / "tokyo" / "tokyorooftoparena.gmf", "arena_collision", false);
+    ctx.setNote("synthetic + Stock/RWRA2 shell winding checks passed");
+}
+
+RA2_TEST(arena, reject_zup_rotated_gmf_normals, Unit) {
+    using ra2::GmfBodyTm;
+    using ra2::GmfModel;
+    using ra2::GmfObject;
+    using ra2::Mat4;
+    using ra2::Vec3;
+    using ra2::sim::meshFaceNormalsCollinear;
+
+    auto makeBoxObj = [](bool rotateNormalsZUp) {
+        GmfObject o;
+        o.type = 2;
+        o.mesh.verts = {
+            {-1.f, -1.f, -1.f}, {1.f, -1.f, -1.f}, {1.f, 1.f, -1.f}, {-1.f, 1.f, -1.f},
+            {-1.f, -1.f,  1.f}, {1.f, -1.f,  1.f}, {1.f, 1.f,  1.f}, {-1.f, 1.f,  1.f},
+        };
+        const std::array<std::array<int, 3>, 12> faces = {{
+            {0, 1, 2}, {0, 2, 3}, {4, 6, 5}, {4, 7, 6},
+            {0, 4, 5}, {0, 5, 1}, {2, 6, 7}, {2, 7, 3},
+            {0, 3, 7}, {0, 7, 4}, {1, 5, 6}, {1, 6, 2},
+        }};
+        for (auto f : faces) {
+            const Vec3 &a = o.mesh.verts[f[0]], &b = o.mesh.verts[f[1]], &c = o.mesh.verts[f[2]];
+            const Vec3 e1{b.x - a.x, b.y - a.y, b.z - a.z};
+            const Vec3 e2{c.x - a.x, c.y - a.y, c.z - a.z};
+            Vec3 n{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+            const Vec3 fc{(a.x + b.x + c.x) / 3.f, (a.y + b.y + c.y) / 3.f, (a.z + b.z + c.z) / 3.f};
+            if (n.x * fc.x + n.y * fc.y + n.z * fc.z < 0.f) {
+                std::swap(f[1], f[2]);
+                n = {-n.x, -n.y, -n.z};
+            }
+            const float L = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+            n = {n.x / L, n.y / L, n.z / L};
+            if (rotateNormalsZUp) {
+                // Simulate 3ds Max Z-up normal export rotated 90 deg around X.
+                n = {n.x, -n.z, n.y};
+            } else {
+                // Valid Y-up face normals pointing strictly opposite (triggers valid flip).
+                n = {-n.x, -n.y, -n.z};
+            }
+            o.mesh.faces.push_back({f[0], f[1], f[2], 0});
+            o.mesh.normals.push_back({n, n, n, n});
+        }
+        return o;
+    };
+    auto toJoltVerts = [](const GmfObject& o, const Mat4& w) {
+        std::vector<Vec3> pv;
+        pv.reserve(o.mesh.verts.size());
+        for (const Vec3& v : o.mesh.verts) {
+            pv.push_back({
+                v.x * w.m[0][0] + v.y * w.m[1][0] + v.z * w.m[2][0] + w.m[3][0],
+                v.x * w.m[0][1] + v.y * w.m[1][1] + v.z * w.m[2][1] + w.m[3][1],
+                -(v.x * w.m[0][2] + v.y * w.m[1][2] + v.z * w.m[2][2] + w.m[3][2]),
+            });
+        }
+        return pv;
+    };
+
+    const Mat4 id{};
+    const GmfObject validBox = makeBoxObj(false);
+    RA2_CHECK(meshFaceNormalsCollinear(validBox, id, toJoltVerts(validBox, id)));
+    const GmfObject zupBox = makeBoxObj(true);
+    RA2_CHECK(!meshFaceNormalsCollinear(zupBox, id, toJoltVerts(zupBox, id)));
+
+    auto findBodyCol = [](const GmfModel& gm, const char* colName, const GmfBodyTm*& outB, const GmfObject*& outO) {
+        outB = nullptr; outO = nullptr;
+        for (const auto& b : gm.allBodies) {
+            if ((!b.geoproxy.empty() && iequals(b.geoproxy, colName)) || iequals(b.name, colName)) { outB = &b; break; }
+        }
+        for (const auto& o : gm.objects) {
+            if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && iequals(o.name, colName)) { outO = &o; break; }
+        }
+    };
+
+    std::error_code ec;
+    const std::filesystem::path rw2016 = ctx.env.repoRoot / "RA2 RW2004" / "Arenas" / "robotwars2016" / "robotwars2016.gmf";
+    if (std::filesystem::is_regular_file(rw2016, ec)) {
+        const GmfModel gm = ra2::loadGmfFile(rw2016.string());
+        const GmfBodyTm* b = nullptr;
+        const GmfObject* o = nullptr;
+        findBodyCol(gm, "arena_collision", b, o);
+        RA2_REQUIRE(b != nullptr && o != nullptr);
+        RA2_CHECK(!meshFaceNormalsCollinear(*o, b->tm, toJoltVerts(*o, b->tm)));
+
+        findBodyCol(gm, "ring_collision", b, o);
+        RA2_REQUIRE(b != nullptr && o != nullptr);
+        const std::vector<Vec3> pv = toJoltVerts(*o, b->tm);
+        RA2_CHECK(!meshFaceNormalsCollinear(*o, b->tm, pv));
+
+        // Every connected component of ring_collision must keep positive outward volume with raw winding.
+        std::vector<int> uf(pv.size());
+        for (size_t i = 0; i < pv.size(); ++i) uf[i] = static_cast<int>(i);
+        auto find = [&](int x) { while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x]; } return x; };
+        for (const auto& f : o->mesh.faces) {
+            const int r0 = find(f[0]), r1 = find(f[1]), r2 = find(f[2]);
+            uf[r1] = r0; uf[r2] = r0;
+        }
+        std::map<int, std::vector<std::array<int, 3>>> comps;
+        for (const auto& f : o->mesh.faces) comps[find(f[0])].push_back({f[0], f[1], f[2]});
+        RA2_CHECK_EQ(comps.size(), size_t{28});
+        for (const auto& kv : comps) {
+            const Vec3& ref = pv[kv.second[0][0]];
+            double vol6 = 0.0;
+            for (const auto& t : kv.second) {
+                const Vec3 &pa = pv[t[0]], &pb = pv[t[1]], &pc = pv[t[2]];
+                const double ax = pa.x - ref.x, ay = pa.y - ref.y, az = pa.z - ref.z;
+                const double bx = pb.x - ref.x, by = pb.y - ref.y, bz = pb.z - ref.z;
+                const double cx = pc.x - ref.x, cy = pc.y - ref.y, cz = pc.z - ref.z;
+                vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+            }
+            RA2_CHECK_GT(vol6, 0.0);
+        }
+    }
+
+    const std::filesystem::path cave = ctx.env.dslRoot / "Arenas" / "DSLCaveArena" / "DSLCaveArena.gmf";
+    if (!ctx.env.dslRoot.empty() && std::filesystem::is_regular_file(cave, ec)) {
+        const GmfModel gm = ra2::loadGmfFile(cave.string());
+        const GmfBodyTm* b = nullptr;
+        const GmfObject* o = nullptr;
+        findBodyCol(gm, "arena_collision", b, o);
+        RA2_REQUIRE(b != nullptr && o != nullptr);
+        RA2_CHECK(meshFaceNormalsCollinear(*o, b->tm, toJoltVerts(*o, b->tm)));
+    }
+    ctx.setNote("synthetic + RW2016 Z-up rejection + DSLCaveArena Y-up trust passed");
+}
+
+RA2_TEST(arena, catalog_top_level_py_and_no_cross_dir_hijack, ModAssets) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path rw2004Root = ctx.env.repoRoot / "RA2 RW2004";
+    const fs::path stockRoot = ctx.env.decompOrStockRoot();
+    const bool hasRw2004 = fs::is_directory(rw2004Root / "Arenas", ec);
+    const bool hasStock = !stockRoot.empty() && fs::is_directory(stockRoot / "Arenas", ec);
+    RA2_SKIP_IF(!hasRw2004 && !hasStock, "Neither RA2 RW2004 nor Stock Arenas directory found");
+
+    size_t rwCount = 0;
+    size_t stockCount = 0;
+
+    if (hasRw2004) {
+        const auto entries = ra2::scanArenaEntries("", rw2004Root.string());
+        rwCount = entries.size();
+        RA2_CHECK_GT(entries.size(), size_t{0});
+
+        int ebDirCount = 0;
+        int awTourneyCount = 0;
+        int rwSeries1Count = 0;
+        for (const auto& ae : entries) {
+            const std::string relLow = toLowerAscii(ae.rel);
+            if (relLow.rfind("eb_games_australia/", 0) == 0) {
+                ++ebDirCount;
+                RA2_CHECK_EQ(relLow, std::string("eb_games_australia/ebgames.gmf"));
+                RA2_CHECK_EQ(ae.name, std::string("Robot Wars at EB Games"));
+            }
+            const std::string ebTail = "eb_games_australia.gmf";
+            const std::string rwEbTail = "rw_ebgames.gmf";
+            RA2_CHECK(relLow.size() < ebTail.size() || relLow.compare(relLow.size() - ebTail.size(), ebTail.size(), ebTail) != 0);
+            RA2_CHECK(relLow.size() < rwEbTail.size() || relLow.compare(relLow.size() - rwEbTail.size(), rwEbTail.size(), rwEbTail) != 0);
+            RA2_CHECK_NE(ae.name, std::string("EB Games Australia"));
+            RA2_CHECK(relLow.find("/backup/") == std::string::npos);
+
+            if (ae.name == "AW Tournament Arena") {
+                ++awTourneyCount;
+                RA2_CHECK_EQ(relLow, std::string("tourney_aw/tourneyaw.gmf"));
+            }
+            if (ae.name == "Robot Wars Series 1") {
+                ++rwSeries1Count;
+                RA2_CHECK(relLow.rfind("urlclassic/", 0) != 0);
+            }
+        }
+        RA2_CHECK_EQ(ebDirCount, 1);
+        RA2_CHECK_EQ(awTourneyCount, 1);
+        RA2_CHECK_LE(rwSeries1Count, 1);
+    }
+
+    if (hasStock) {
+        const auto stockEntries = ra2::scanArenaEntries("", stockRoot.string());
+        stockCount = stockEntries.size();
+        RA2_CHECK_GT(stockEntries.size(), size_t{0});
+    }
+
+    ctx.setNote(fmtNote("rw2004=", rwCount, " stock=", stockCount));
+}
+
+RA2_TEST(arena, search_filter_matching, Unit) {
+    ra2::ArenaEntry a;
+    a.name = "Robot Wars at EB Games";
+    a.rel = "eb_games_australia/ebgames.gmf";
+    ra2::ArenaEntry b;
+    b.name = "Abandoned Subway";
+    b.rel = "subway/sub.gmf";
+
+    RA2_CHECK(ra2::matchesArenaSearch(a, ""));
+    RA2_CHECK(ra2::matchesArenaSearch(a, "eb games"));
+    RA2_CHECK(ra2::matchesArenaSearch(a, "AUSTRALIA robot"));
+    RA2_CHECK(ra2::matchesArenaSearch(a, "ebgames.gmf"));
+    RA2_CHECK(!ra2::matchesArenaSearch(a, "subway"));
+    RA2_CHECK(ra2::matchesArenaSearch(b, "sub"));
+    RA2_CHECK(!ra2::matchesArenaSearch(b, "eb games"));
+}
+
+RA2_TEST(arena, rwarena3_wall_normals_and_containment, ModAssets) {
+    using namespace ra2;
+    using namespace ra2::sim;
+
+    auto makeBoxWithMode = [](int mode) {
+        // mode 0: all matching (+1), mode 1: Z inverted only (mixed sign), mode 2: all inverted (-1)
+        GmfObject o;
+        o.type = 2;
+        o.mesh.verts = {
+            {-1, -1, -1}, { 1, -1, -1}, { 1,  1, -1}, {-1,  1, -1},
+            {-1, -1,  1}, { 1, -1,  1}, { 1,  1,  1}, {-1,  1,  1},
+        };
+        o.mesh.faces = {
+            {0, 2, 1, 0}, {0, 3, 2, 0}, // -Z
+            {4, 5, 6, 0}, {4, 6, 7, 0}, // +Z
+            {0, 1, 5, 0}, {0, 5, 4, 0}, // -Y
+            {3, 6, 2, 0}, {3, 7, 6, 0}, // +Y
+            {0, 4, 7, 0}, {0, 7, 3, 0}, // -X
+            {1, 2, 6, 0}, {1, 6, 5, 0}, // +X
+        };
+        const Vec3 fn[6] = {
+            {0, 0, -1}, {0, 0, 1}, {0, -1, 0}, {0, 1, 0}, {-1, 0, 0}, {1, 0, 0},
+        };
+        for (size_t fi = 0; fi < o.mesh.faces.size(); ++fi) {
+            const Vec3 base = fn[fi / 2];
+            Vec3 n = base;
+            if (mode == 1 && (fi / 2) < 2) n = {-base.x, -base.y, -base.z};
+            else if (mode == 2) n = {-base.x, -base.y, -base.z};
+            o.mesh.normals.push_back({n, n, n});
+        }
+        return o;
+    };
+    auto toJoltVerts = [](const GmfObject& o, const Mat4& w) {
+        std::vector<Vec3> pv;
+        pv.reserve(o.mesh.verts.size());
+        for (const Vec3& v : o.mesh.verts) {
+            pv.push_back({
+                v.x * w.m[0][0] + v.y * w.m[1][0] + v.z * w.m[2][0] + w.m[3][0],
+                v.x * w.m[0][1] + v.y * w.m[1][1] + v.z * w.m[2][1] + w.m[3][1],
+                -(v.x * w.m[0][2] + v.y * w.m[1][2] + v.z * w.m[2][2] + w.m[3][2]),
+            });
+        }
+        return pv;
+    };
+    auto findBodyCol = [](const GmfModel& gm, const char* colName, const GmfBodyTm*& outB, const GmfObject*& outO) {
+        outB = nullptr; outO = nullptr;
+        for (const auto& b : gm.allBodies) {
+            if ((!b.geoproxy.empty() && iequals(b.geoproxy, colName)) || iequals(b.name, colName)) { outB = &b; break; }
+        }
+        for (const auto& o : gm.objects) {
+            if ((o.type == 2 || o.type == 24) && !o.mesh.faces.empty() && iequals(o.name, colName)) { outO = &o; break; }
+        }
+    };
+
+    const Mat4 id{};
+    const GmfObject goodBox = makeBoxWithMode(0);
+    const GmfObject mixedZBox = makeBoxWithMode(1);
+    const GmfObject allNegBox = makeBoxWithMode(2);
+    RA2_CHECK(meshFaceNormalsCollinear(goodBox, id, toJoltVerts(goodBox, id)));
+    RA2_CHECK(!meshFaceNormalsCollinear(mixedZBox, id, toJoltVerts(mixedZBox, id)));
+    RA2_CHECK(meshFaceNormalsCollinear(allNegBox, id, toJoltVerts(allNegBox, id)));
+
+    std::error_code ec;
+    const std::filesystem::path rw3Path = ctx.env.repoRoot / "RA2 RW2004" / "Arenas" / "lt_rwarena" / "rwarena3.gmf";
+    const std::filesystem::path rw1Path = ctx.env.dslRoot / "Arenas" / "lt_rwarena" / "rwarena.gmf";
+    RA2_SKIP_IF(!std::filesystem::is_regular_file(rw3Path, ec), "RA2 RW2004 rwarena3.gmf not found");
+
+    const GmfModel gm3 = ra2::loadGmfFile(rw3Path.string());
+    const GmfBodyTm* b3 = nullptr;
+    const GmfObject* o3 = nullptr;
+    findBodyCol(gm3, "arena_collision", b3, o3);
+    RA2_REQUIRE(b3 != nullptr && o3 != nullptr);
+
+    const std::vector<Vec3> pv3 = toJoltVerts(*o3, b3->tm);
+    RA2_CHECK(!meshFaceNormalsCollinear(*o3, b3->tm, pv3));
+
+    if (!ctx.env.dslRoot.empty() && std::filesystem::is_regular_file(rw1Path, ec)) {
+        const GmfModel gm1 = ra2::loadGmfFile(rw1Path.string());
+        const GmfBodyTm* b1 = nullptr;
+        const GmfObject* o1 = nullptr;
+        findBodyCol(gm1, "arena_collision", b1, o1);
+        RA2_REQUIRE(b1 != nullptr && o1 != nullptr);
+        RA2_CHECK(meshFaceNormalsCollinear(*o1, b1->tm, toJoltVerts(*o1, b1->tm)));
+    }
+
+    // Build Jolt static mesh with raw winding (since trustFaceNormals == false) + patchRwarenaWallSeams.
+    std::vector<float> colVerts;
+    std::vector<std::uint32_t> colIdx;
+    Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+    colVerts.reserve(pv3.size() * 3);
+    for (const Vec3& p : pv3) {
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+        colVerts.insert(colVerts.end(), {p.x, p.y, p.z});
+    }
+    std::vector<std::array<std::uint32_t, 3>> proxyTris;
+    for (const auto& f : o3->mesh.faces) {
+        const std::uint32_t i0 = static_cast<std::uint32_t>(f[0]);
+        const std::uint32_t i1 = static_cast<std::uint32_t>(f[1]);
+        const std::uint32_t i2 = static_cast<std::uint32_t>(f[2]);
+        if (i0 >= pv3.size() || i1 >= pv3.size() || i2 >= pv3.size()) continue;
+        proxyTris.push_back({i0, i1, i2});
+    }
+    const Vec3 ctr{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    double vol6 = 0.0;
+    for (const auto& t : proxyTris) {
+        const Vec3 &pa = pv3[t[0]], &pb = pv3[t[1]], &pc = pv3[t[2]];
+        const double ax = pa.x - ctr.x, ay = pa.y - ctr.y, az = pa.z - ctr.z;
+        const double bx = pb.x - ctr.x, by = pb.y - ctr.y, bz = pb.z - ctr.z;
+        const double cx = pc.x - ctr.x, cy = pc.y - ctr.y, cz = pc.z - ctr.z;
+        vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+    }
+    std::vector<Mat4> spawns;
+    for (const GmfObject& o : gm3.objects) {
+        if (o.type == 21 && iequals(o.attachType, "startpoint")) {
+            spawns.push_back(o.tm);
+        }
+    }
+    if (spawns.empty()) {
+        Mat4 sp{};
+        sp.m[3][1] = 0.5f;
+        spawns.push_back(sp);
+    }
+    RA2_CHECK(!shouldFlipArenaShellInward(pv3, proxyTris, lo, hi, vol6, &spawns));
+    for (const auto& t : proxyTris) {
+        colIdx.insert(colIdx.end(), {t[0], t[1], t[2]});
+    }
+    patchRwarenaWallSeams(colVerts, colIdx);
+
+    PhysicsWorld world;
+    world.addStaticMesh(colVerts, colIdx);
+
+    auto testWallPush = [&](V3 start, V3 vel) -> V3 {
+        const BodyId bid = world.addDynamicBox({0.4f, 0.35f, 0.4f}, start, 80.f);
+        for (int i = 0; i < 120; ++i) {
+            world.setLinearVelocity(bid, vel);
+            world.advance(PhysicsWorld::kStep);
+        }
+        return world.position(bid);
+    };
+
+    const V3 northEnd = testWallPush({ 3.0f, 0.5f,  13.0f}, {  0.f, 0.f,  18.f});
+    const V3 southEnd = testWallPush({ 3.0f, 0.5f, -13.0f}, {  0.f, 0.f, -18.f});
+    const V3 eastEnd  = testWallPush({ 17.0f, 0.5f,  0.0f}, { 18.f, 0.f,   0.f});
+    const V3 westEnd  = testWallPush({-17.0f, 0.5f,  0.0f}, {-18.f, 0.f,   0.f});
+    RA2_CHECK_LT(northEnd.z,  16.0f);
+    RA2_CHECK_GT(southEnd.z, -16.0f);
+    RA2_CHECK_LT(eastEnd.x,   20.0f);
+    RA2_CHECK_GT(westEnd.x,  -20.0f);
+
+    // Pit floor & shaft containment (Z-mirrored pit at x in [7.99, 11.99], z in [2.00, 5.99]).
+    const BodyId pitBox = world.addDynamicBox({0.4f, 0.35f, 0.4f}, {10.0f, -0.5f, 4.0f}, 80.f);
+    for (int i = 0; i < 240; ++i) {
+        world.advance(PhysicsWorld::kStep);
+    }
+    const V3 pitEnd = world.position(pitBox);
+    RA2_CHECK_GT(pitEnd.y, -4.1f);
+    RA2_CHECK_LT(pitEnd.y, -3.0f);
+    RA2_CHECK_GT(pitEnd.x,  7.9f);
+    RA2_CHECK_LT(pitEnd.x, 12.1f);
+    RA2_CHECK_GT(pitEnd.z,  1.9f);
+    RA2_CHECK_LT(pitEnd.z,  6.1f);
+
+    ctx.setNote("mixed-sign rejected + rwarena3 N/S/E/W walls & pit contained");
+}

@@ -2675,7 +2675,49 @@ RA2_TEST(physics, render_pose_interpolation, Unit) {
     // Verify adaptive maxSteps cap limits steps per frame cleanly.
     const int capped = w.advance(0.1f, 4);
     RA2_CHECK_LE(capped, 4);
-    ctx.setNote(fmtNote("yPrev=%.5f yMid=%.5f yCur=%.5f alpha=%.2f capped=%d", pPrev.y, pMid.y, pCur.y, alpha, capped));
+
+    // Offset high-RPM spinner (S3-like, pivot 1.78 m from shape origin at 127.25 rad/s):
+    // interpolating in COM space must avoid the ~6.2 cm origin-lerp chord wobble.
+    float maxMidAnchorErr = 0.f;
+    {
+        PhysicsWorld sw;
+        const BodyId chassis = sw.addStaticBox({0.6f, 0.5f, 0.8f}, {0.f, 1.0f, 0.f});
+        const V3 pivot{-0.10f, 0.705f, 1.63f};
+        std::vector<float> pts;
+        for (int sx : {-1, 1})
+            for (int sy : {-1, 1})
+                for (int sz : {-1, 1})
+                    pts.insert(pts.end(), {pivot.x + sx * 0.03f, pivot.y + sy * 0.45f, pivot.z + sz * 0.45f});
+        PhysicsWorld::HullPart part;
+        part.xyz = std::move(pts);
+        part.mass = 45.f;
+        part.friction = 0.5f;
+        const BodyId disc = sw.addDynamicCompound({part}, {0.f, 0.f, 0.f}, 0.5f, 0, 1, 45.f);
+        const auto h = sw.addHinge(chassis, disc, pivot, {1.f, 0.f, 0.f}, -1, 0.f, false, 0.f, 0.f, 0.f);
+        sw.setHingeMotor(h, 127.25f, 4900.f, 1.f);
+        auto quatRot = [](Quat4 q, V3 v) -> V3 {
+            const float tx = 2.f * (q.y * v.z - q.z * v.y);
+            const float ty = 2.f * (q.z * v.x - q.x * v.z);
+            const float tz = 2.f * (q.x * v.y - q.y * v.x);
+            return {v.x + q.w * tx + (q.y * tz - q.z * ty),
+                    v.y + q.w * ty + (q.z * tx - q.x * tz),
+                    v.z + q.w * tz + (q.x * ty - q.y * tx)};
+        };
+        for (int i = 0; i < 240; ++i) {
+            sw.advance(PhysicsWorld::kStep);
+            if (i < 180) continue;
+            V3 dp{}; Quat4 dq{};
+            sw.interpolatedPose(disc, 0.5f, dp, dq);
+            const V3 rp = quatRot(dq, pivot);
+            const float dx = (dp.x + rp.x) - pivot.x;
+            const float dy = (dp.y + rp.y) - pivot.y;
+            const float dz = (dp.z + rp.z) - pivot.z;
+            maxMidAnchorErr = std::max(maxMidAnchorErr, std::sqrt(dx * dx + dy * dy + dz * dz));
+        }
+        RA2_CHECK_LT(maxMidAnchorErr, 0.001f);
+    }
+    ctx.setNote(fmtNote("yPrev=%.5f yMid=%.5f yCur=%.5f alpha=%.2f capped=%d spinnerMidErr=%.5fm",
+                        pPrev.y, pMid.y, pCur.y, alpha, capped, maxMidAnchorErr));
 }
 
 RA2_TEST(physics, ra2_physics_parity_patch, Unit) {
@@ -2844,4 +2886,251 @@ RA2_TEST(physics, horizontal_flail_spinner_stability, Unit) {
     RA2_CHECK_GT(wSpin, 40.f);
     RA2_CHECK_LT(wCh, wSpin * 0.15f);
     ctx.setNote(fmtNote("wSpin=%.2f wCh=%.2f upY=%.3f", wSpin, wCh, upY));
+}
+
+RA2_TEST(physics, razercrusher_hinge_polarity_and_limits, ModAssets) {
+    namespace fs = std::filesystem;
+    const fs::path rw2004 = fs::path(ctx.env.stockRoot).parent_path() / "RA2 RW2004";
+    const fs::path gmfPath = rw2004 / "Components" / "razer" / "razercrusher.gmf";
+    if (!fs::is_regular_file(gmfPath)) {
+        ctx.skip("RA2 RW2004 razercrusher.gmf not installed");
+        return;
+    }
+    const ra2::GmfModel m = ra2::loadGmfFile(gmfPath.string());
+    RA2_REQUIRE(!m.hinges.empty());
+    const ra2::GmfHinge& hg = m.hinges[0];
+    const ra2::Vec3 canon = m.canonicalMotorAxis(hg);
+    const float axDot = canon.x * hg.axis.x + canon.y * hg.axis.y + canon.z * hg.axis.z;
+    const bool axisFlipped = axDot < 0.f;
+    // Retail HingeController::Tick() (0x00481450) negates motor vel when any axis component < -0.5.
+    RA2_CHECK(axisFlipped);
+    RA2_CHECK_GT(canon.z, 0.9f);
+    const float joltMin = axisFlipped ? -hg.maxLimit : hg.minLimit;
+    const float joltMax = axisFlipped ? -hg.minLimit : hg.maxLimit;
+    RA2_CHECK_NEAR(joltMin, -1.2f, 0.01f);
+    RA2_CHECK_NEAR(joltMax, 0.0f, 0.01f);
+
+    // Measure actual claw movement for Ming 3 (mount=1) and Razer (mount=2) under Lefthook = -1 vs +1.
+    ra2::ComponentCatalog cat;
+    cat.loadStatsDir((rw2004 / "Components").string());
+    auto testBot = [&](const std::string& file, int servoComp) -> std::string {
+        const fs::path bp = rw2004 / "Robot Designs" / file;
+        if (!fs::is_regular_file(bp)) return file + ":missing";
+        const ra2::Bot bot = ra2::loadBotFile(bp.string());
+        const ra2::AssembledBot ab = ra2::assembleBot(bot, cat, (rw2004 / "Components").string());
+        const ra2::PlacedPart* sp = nullptr;
+        for (const auto& p : ab.parts) if (p.componentIndex == servoComp) { sp = &p; break; }
+        if (!sp || !sp->model || sp->model->hinges.empty()) return file + ":no-servo";
+
+        // Compute claw subtree centroid in RA2 model space, then map to Jolt (z negated, nose = 0 for both? check bindings).
+        const auto& sh = sp->model->hinges[0];
+        auto xformPt = [](const ra2::Mat4& tm, ra2::Vec3 v) {
+            return ra2::Vec3{
+                v.x * tm.m[0][0] + v.y * tm.m[1][0] + v.z * tm.m[2][0] + tm.m[3][0],
+                v.x * tm.m[0][1] + v.y * tm.m[1][1] + v.z * tm.m[2][1] + tm.m[3][1],
+                v.x * tm.m[0][2] + v.y * tm.m[1][2] + v.z * tm.m[2][2] + tm.m[3][2],
+            };
+        };
+        auto xformDir = [](const ra2::Mat4& tm, ra2::Vec3 v) {
+            return ra2::Vec3{
+                v.x * tm.m[0][0] + v.y * tm.m[1][0] + v.z * tm.m[2][0],
+                v.x * tm.m[0][1] + v.y * tm.m[1][1] + v.z * tm.m[2][1],
+                v.x * tm.m[0][2] + v.y * tm.m[1][2] + v.z * tm.m[2][2],
+            };
+        };
+        // Find child subtree of servoComp.
+        std::vector<uint8_t> inSub(bot.components.size(), 0);
+        inSub[servoComp] = 1;
+        bool chg = true;
+        while (chg) {
+            chg = false;
+            for (size_t i = 0; i < bot.components.size(); ++i) {
+                const int par = bot.components[i].parent;
+                if (!inSub[i] && par >= 0 && inSub[par]) { inSub[i] = 1; chg = true; }
+            }
+        }
+        inSub[servoComp] = 0;
+        // Build simple centroid of claw tip (farthest child from pivot).
+        const ra2::Vec3 pivRa2 = xformPt(sp->world, sh.point);
+        ra2::Vec3 tipRa2 = pivRa2;
+        float bestD2 = 0.f;
+        for (const auto& p : ab.parts) {
+            if (!inSub[p.componentIndex]) continue;
+            const ra2::Vec3 pt{p.world.m[3][0], p.world.m[3][1], p.world.m[3][2]};
+            const float d2 = (pt.x - pivRa2.x) * (pt.x - pivRa2.x) +
+                             (pt.y - pivRa2.y) * (pt.y - pivRa2.y) +
+                             (pt.z - pivRa2.z) * (pt.z - pivRa2.z);
+            if (d2 > bestD2) { bestD2 = d2; tipRa2 = pt; }
+        }
+        // Build raw Jolt axis (with nose=0, matching RW2004 Bindings nose=2*pi).
+        const auto* stServo = cat.statsFor(bot.components[servoComp].file);
+        const std::string masterServo = (stServo && !stServo->masterBody.empty())
+            ? stServo->masterBody
+            : cat.masterFor(bot.components[servoComp].file);
+        const bool mountedOnB2 = ra2::isHingedComponentMountedOnB2(*sp->model, masterServo, sh);
+        const ra2::Vec3 localAx = sp->model->canonicalMotorAxis(sh, mountedOnB2, sp->world);
+        const bool flipped = (localAx.x * sh.axis.x + localAx.y * sh.axis.y + localAx.z * sh.axis.z) < 0.f;
+        ra2::Vec3 axRa2 = xformDir(sp->world, localAx);
+        // Z-reflection to Jolt space (matching scene_loader.cpp).
+        const V3 pivJ{pivRa2.x, pivRa2.y, -pivRa2.z};
+        const V3 tipJ{tipRa2.x, tipRa2.y, -tipRa2.z};
+        const V3 axJ{axRa2.x, axRa2.y, -axRa2.z};
+        const float loL = flipped ? -sh.maxLimit : sh.minLimit;
+        const float hiL = flipped ? -sh.minLimit : sh.maxLimit;
+
+        // Simulate full LittleMetalFriend sequence: open (+1.0) -> close (-1.0) -> re-open (+1.0).
+        int leftIdx = -1;
+        for (const auto& c : bot.controls) if (c.name == "Lefthook") leftIdx = (c.kind[0] << 4) | (c.kind[1] & 0xF);
+        auto evalVel = [&](float lh) {
+            std::vector<float> sig(65, 0.f);
+            if (leftIdx >= 0) sig[leftIdx] = lh;
+            return -1.0f * evalLinksRectified(bot.links, servoComp, sig) * 2.0f;
+        };
+
+        PhysicsWorld w;
+        const BodyId base = w.addStaticBox({0.2f, 0.2f, 0.2f}, pivJ);
+        const BodyId arm = w.addDynamicBox({0.1f, 0.1f, 0.1f}, tipJ, 15.0f);
+        const auto h = w.addHinge(base, arm, pivJ, axJ, -1, 0.f, true, loL, hiL, 0.f);
+
+        const float velOpen = evalVel(+1.0f);
+        const float velClose = evalVel(-1.0f);
+        w.setHingeServo(h, velOpen, 5000.f, 8000.f, 1.f);
+        for (int s = 0; s < 240; ++s) w.advance(PhysicsWorld::kStep);
+        const float angOpen = w.hingeAngle(h);
+        const V3 tipOpen = w.position(arm);
+
+        w.setHingeServo(h, velClose, 5000.f, 8000.f, 1.f);
+        for (int s = 0; s < 240; ++s) w.advance(PhysicsWorld::kStep);
+        const float angClose = w.hingeAngle(h);
+        const V3 tipClose = w.position(arm);
+
+        w.setHingeServo(h, velOpen, 5000.f, 8000.f, 1.f);
+        for (int s = 0; s < 240; ++s) w.advance(PhysicsWorld::kStep);
+        const float angReopen = w.hingeAngle(h);
+
+        RA2_CHECK(std::isfinite(angOpen) && std::isfinite(angClose) && std::isfinite(angReopen));
+        if (file == "Ming 3.bot") {
+            RA2_CHECK_LT(std::fabs(angOpen), 0.15f);
+            RA2_CHECK_LE(angClose, -0.9f);
+            RA2_CHECK_LT(tipClose.y, tipOpen.y - 0.5f);
+            RA2_CHECK_GT(angReopen, -0.15f);
+        } else if (file == "Razer.bot") {
+            RA2_CHECK_LE(angOpen, -0.9f);
+            RA2_CHECK_GT(tipOpen.y, tipJ.y + 0.3f);
+            RA2_CHECK_GT(angClose, -0.15f);
+            RA2_CHECK_LT(tipClose.y, tipOpen.y - 0.3f);
+            RA2_CHECK_LE(angReopen, -0.9f);
+        }
+        return fmtNote("%s(open=%.2f close=%.2f reopen=%.2f y0=%.2f yOpen=%.2f yClose=%.2f)",
+                       file.c_str(), angOpen, angClose, angReopen, tipJ.y, tipOpen.y, tipClose.y);
+    };
+
+    const std::string mingNote = testBot("Ming 3.bot", 8);
+    const std::string razerNote = testBot("Razer.bot", 30);
+    ctx.setNote(mingNote + " | " + razerNote);
+}
+
+RA2_TEST(physics, tank_turn_agility_and_no_drift, Unit) {
+    auto makeBox = [](float hx, float hy, float hz, float mass, float fric) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = fric;
+        p.xyz = {
+            -hx, -hy, -hz,   hx, -hy, -hz,
+             hx,  hy, -hz,  -hx,  hy, -hz,
+            -hx, -hy,  hz,   hx, -hy,  hz,
+             hx,  hy,  hz,  -hx,  hy,  hz,
+        };
+        return p;
+    };
+    auto makeWheel = [](float radius, float halfW, float mass, float fric) {
+        PhysicsWorld::HullPart whp;
+        whp.mass = mass;
+        whp.friction = fric;
+        for (int k = 0; k < 12; ++k) {
+            const float a = static_cast<float>(k) * (2.f * 3.14159265f / 12.f);
+            const float wx = radius * std::cos(a);
+            const float wy = radius * std::sin(a);
+            whp.xyz.insert(whp.xyz.end(), {wx, wy, -halfW, wx, wy, halfW});
+        }
+        return whp;
+    };
+
+    // 4WD heavy tank-drive bot matching modest 4x TWM3Rdrive parameters (300 kg, wheelbase 1.30 m,
+    // track 1.02 m, resistance 0.30, grip 0.80, wheel hull friction 0.01 on 0.5 floor).
+    PhysicsWorld w;
+    w.addStaticBox({60.f, 0.5f, 60.f}, {0.f, -0.5f, 0.f});
+    const BodyId ch = w.addDynamicCompound({makeBox(0.65f, 0.16f, 0.42f, 280.f, 0.5f)}, {0.f, 0.28f, 0.f}, 1.f, 0, 0);
+    const float wxOff[4] = {-0.65f, 0.65f, -0.65f, 0.65f};
+    const float wzOff[4] = {-0.51f, -0.51f, 0.51f, 0.51f};
+    PhysicsWorld::WheelId mw[4] = {-1, -1, -1, -1};
+    for (int i = 0; i < 4; ++i) {
+        const float axisSign = (wzOff[i] < 0.f) ? -1.f : 1.f;
+        const BodyId wb = w.addDynamicCompound({makeWheel(0.20f, 0.08f, 5.f, 0.01f)},
+                                               {wxOff[i], 0.20f, wzOff[i]}, 1.f, 0, i + 1);
+        const auto h = w.addHinge(ch, wb, {wxOff[i], 0.20f, wzOff[i]}, {0.f, 0.f, axisSign});
+        mw[i] = w.addMagicWheel(ch, wb, {wxOff[i], 0.20f, wzOff[i]}, {0.f, 0.f, axisSign},
+                                h, 0.80f, true, 26.f, -1, 0.61f, 0.30f);
+    }
+    for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);
+
+    auto yawFromQuat = [](const Quat4& q) {
+        const float siny = 2.f * (q.w * q.y + q.x * q.z);
+        const float cosy = 1.f - 2.f * (q.y * q.y + q.z * q.z);
+        return std::atan2(siny, cosy);
+    };
+
+    // 1. Modest turning drive (1000 N per wheel) must turn smoothly without a static-friction wall.
+    const float yaw0 = yawFromQuat(w.orientation(ch));
+    for (int i = 0; i < 4; ++i) {
+        w.setWheelDrive(mw[i], 1000.f, 1.f);
+    }
+    float totalYaw = 0.f;
+    float prevYaw = yaw0;
+    float peakWy = 0.f;
+    for (int i = 0; i < 360; ++i) {  // 1.5 s
+        w.advance(PhysicsWorld::kStep);
+        const float cur = yawFromQuat(w.orientation(ch));
+        float d = cur - prevYaw;
+        while (d > 3.14159265f) d -= 6.2831853f;
+        while (d < -3.14159265f) d += 6.2831853f;
+        totalYaw += std::fabs(d);
+        prevYaw = cur;
+        peakWy = std::max(peakWy, std::fabs(w.angularVelocity(ch).y));
+    }
+    const float turnDeg = totalYaw * (180.f / 3.14159265f);
+    RA2_CHECK_GE(peakWy, 1.2f);
+    RA2_CHECK_GE(turnDeg, 60.f);
+
+    // 2. Releasing turn input must decay yaw angular velocity rapidly (< 0.5 rad/s within 0.5 s).
+    for (int i = 0; i < 4; ++i) w.setWheelDrive(mw[i], 0.f, 0.f);
+    for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);  // 0.5 s
+    const float wyAfterStop = std::fabs(w.angularVelocity(ch).y);
+    RA2_CHECK_LT(wyAfterStop, 0.5f);
+
+    // 3. Driving forward + turning must keep sideways slip tightly damped (no 7.1.3 drift).
+    for (int i = 0; i < 4; ++i) {
+        const bool left = (wzOff[i] < 0.f);
+        // Left wheels push forward (axisSign = -1 -> +drive goes -X? Keep consistent with hinge polarity):
+        // Drive both forward, right side stronger to arc while moving.
+        const float driveN = left ? 1000.f : -2000.f;
+        w.setWheelDrive(mw[i], driveN, left ? 1.f : -1.f);
+    }
+    float maxSideSlip = 0.f;
+    for (int i = 0; i < 240; ++i) {  // 1.0 s
+        w.advance(PhysicsWorld::kStep);
+        const Quat4 q = w.orientation(ch);
+        const V3 v = w.linearVelocity(ch);
+        // Local Z axis (sideways axis perpendicular to X forward) in world XZ plane:
+        const float szx = 2.f * (q.x * q.z + q.w * q.y);
+        const float szz = 1.f - 2.f * (q.x * q.x + q.y * q.y);
+        const float sideV = std::fabs(v.x * szx + v.z * szz);
+        maxSideSlip = std::max(maxSideSlip, sideV);
+    }
+    // Peak transient during a sudden 1000 N / -2000 N differential arc on grip=0.80 (~0.58 m/s)
+    // stays well below the undamped power-slide regime (~1.5 m/s).
+    RA2_CHECK_LT(maxSideSlip, 0.75f);
+
+    ctx.setNote(fmtNote("turnDeg=%.1f peakWy=%.2f stopWy=%.2f maxSide=%.3f",
+                        turnDeg, peakWy, wyAfterStop, maxSideSlip));
 }

@@ -36,6 +36,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -511,7 +513,8 @@ struct PhysicsWorld::Impl {
         bool anyDrive = false;
     };
     std::vector<ChassisAgg> chassisAggs;
-    std::vector<float> botMassScratch;
+    std::vector<float> botMassCache;
+    bool botMassDirty = true;
     float maxSpeed = 24.f;
     float surfaceGripScale = 1.f;
     struct Zone {
@@ -876,26 +879,29 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         }
     });
 
-    // Phase 2: O(W) + O(C) chassis centroid & total attached robot mass gather
-    // (sums all currently-attached bodies per botSlot; detached debris has botSlot == -1).
+    // Phase 2: O(W) + O(C) chassis centroid & cached total attached robot mass gather
+    // (sums all currently-attached bodies per botSlot only when botMassDirty; detached debris has botSlot == -1).
     const size_t nChassis = im.chassisIds.size();
-    im.chassisAggs.resize(nChassis);
-    im.botMassScratch.assign(im.botMassScratch.size(), 0.f);
-    for (const BodyID& bid : im.flatDragBodies) {
-        const uint32_t idx = bid.GetIndex();
-        if (idx >= im.bodyMeta.size()) continue;
-        const int slot = im.bodyMeta[idx].botSlot;
-        if (slot < 0 || slot >= 1024) continue;
-        BodyLockRead bl(bli, bid);
-        if (!bl.Succeeded()) continue;
-        const float invM = bl.GetBody().GetMotionProperties()->GetInverseMass();
-        if (invM > 0.f) {
-            if (static_cast<size_t>(slot) >= im.botMassScratch.size()) {
-                im.botMassScratch.resize(static_cast<size_t>(slot) + 1, 0.f);
+    if (im.botMassDirty) {
+        im.botMassCache.assign(im.botMassCache.size(), 0.f);
+        for (const BodyID& bid : im.flatDragBodies) {
+            const uint32_t idx = bid.GetIndex();
+            if (idx >= im.bodyMeta.size()) continue;
+            const int slot = im.bodyMeta[idx].botSlot;
+            if (slot < 0 || slot >= 1024) continue;
+            BodyLockRead bl(bli, bid);
+            if (!bl.Succeeded()) continue;
+            const float invM = bl.GetBody().GetMotionProperties()->GetInverseMass();
+            if (invM > 0.f) {
+                if (static_cast<size_t>(slot) >= im.botMassCache.size()) {
+                    im.botMassCache.resize(static_cast<size_t>(slot) + 1, 0.f);
+                }
+                im.botMassCache[slot] += 1.f / invM;
             }
-            im.botMassScratch[slot] += 1.f / invM;
         }
+        im.botMassDirty = false;
     }
+    im.chassisAggs.resize(nChassis);
     for (size_t c = 0; c < nChassis; ++c) {
         ChassisAgg& ag = im.chassisAggs[c];
         ag = ChassisAgg{};
@@ -909,9 +915,9 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             const uint32_t cIdx = BodyID(ag.id).GetIndex();
             if (cIdx < im.bodyMeta.size()) {
                 const int slot = im.bodyMeta[cIdx].botSlot;
-                if (slot >= 0 && static_cast<size_t>(slot) < im.botMassScratch.size() &&
-                    im.botMassScratch[slot] > ag.mass) {
-                    ag.mass = im.botMassScratch[slot];
+                if (slot >= 0 && static_cast<size_t>(slot) < im.botMassCache.size() &&
+                    im.botMassCache[slot] > ag.mass) {
+                    ag.mass = im.botMassCache[slot];
                 }
             }
             ag.com = Vec3(cb.GetCenterOfMassPosition());
@@ -996,14 +1002,15 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             force = side * latF;
             bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(force).GetY(), 0.f));
         } else {
-            // Retail RA2 MagicMobility (0x00485A06 -> 0x004B0A10 applyImpulseAtPoint at 60 Hz):
+            // Retail RA2 MagicMobility (0x00485987 -> 0x00485C04 applyImpulseAtCOM):
             // 1) Centroid sideways drift cancellation kills mecanum/tail-out sliding.
             const float latRate = std::min(20.0f * w.gripRaw, 80.0f);
             const float latF = std::clamp(-relCenV.Dot(side) * wheelLoad * latRate * surfGrip, -latMaxF, latMaxF);
             force = side * latF;
-            // 2) Per-wheel rotational yaw-scrub torque keeps 4WD/6WD tails planted during turns.
+            // 2) Light per-wheel yaw-scrub damping prevents high-speed turn power-sliding
+            //    without bogging down modest-torque 4WD bots (259, Judge Shred 2, Razer).
             const float scrubVel = (contactV - relCenV).Dot(side);
-            const float scrubRate = std::clamp(w.resistance * 25.0f, 3.0f, 12.0f);
+            const float scrubRate = std::clamp(w.resistance * 6.0f, 0.8f, 2.5f);
             const float scrubF = std::clamp(-scrubVel * wheelLoad * scrubRate * surfGrip, -latMaxF, latMaxF);
             bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(side * scrubF).GetY(), 0.f));
         }
@@ -1036,7 +1043,8 @@ void PhysicsWorld::Impl::applyMagicDrive() {
     // Retail RA2 MagicMobility per-chassis terms (0x00485C32 - 0x00485E8C):
     // turn deadzone (145 N*m), grounded quadratic angular brake, mass-scaled ground/air drag,
     // speed-proportional downforce (-2 * |v| * |g|), and 10 rad/s grounded angular speed limiter.
-    for (const ChassisAgg& gc : im.chassisAggs) {
+    for (size_t ci = 0; ci < nChassis; ++ci) {
+        const ChassisAgg& gc = im.chassisAggs[ci];
         const BodyID cid(gc.id);
         // 1) Turn torque deadzone (0x00485C32, 145 N*m) + grounded quadratic angular brake (0x00485CB5 -> 0x00485EC0, 0.05 * 60 = 3.0).
         if (gc.driveTorqueSum.Length() > 145.f) {
@@ -1150,7 +1158,7 @@ int PhysicsWorld::advance(float dt, int maxSteps) {
                 const uint32_t idx = bid.GetIndex();
                 if (idx >= m->prevPoseValid.size()) continue;
                 if (const Body* b = bli.TryGetBody(bid)) {
-                    m->prevPos[idx] = b->GetPosition();
+                    m->prevPos[idx] = b->GetCenterOfMassPosition();
                     m->prevRot[idx] = b->GetRotation();
                     m->prevPoseValid[idx] = 1;
                 }
@@ -1201,13 +1209,19 @@ void PhysicsWorld::interpolatedPose(BodyId id, float alpha, V3& outOrigin, Quat4
     Quat curRot = b->GetRotation();
     const uint32_t idx = bid.GetIndex();
     if (alpha < 0.999f && idx < m->prevPoseValid.size() && m->prevPoseValid[idx]) {
-        const RVec3 diff = curPos - m->prevPos[idx];
+        // Interpolate in center-of-mass space so offset compound bodies (e.g. spinners whose
+        // shape origin sits at the chassis origin) rotate smoothly around their pivot instead
+        // of cutting across a straight chord between physics steps.
+        const RVec3 curCom = b->GetCenterOfMassPosition();
+        const RVec3 diff = curCom - m->prevPos[idx];
         if (diff.LengthSq() < 4.0) {
             const float a = std::clamp(alpha, 0.f, 1.f);
-            curPos = m->prevPos[idx] + diff * static_cast<double>(a);
+            const RVec3 comInterp = m->prevPos[idx] + diff * static_cast<double>(a);
             Quat q0 = m->prevRot[idx];
             if (q0.Dot(curRot) < 0.f) q0 = -q0;
             curRot = (q0 * (1.f - a) + curRot * a).Normalized();
+            const Vec3 localCom = b->GetShape() ? b->GetShape()->GetCenterOfMass() : Vec3::sZero();
+            curPos = comInterp - RVec3(curRot * localCom);
         }
     }
     outOrigin = {static_cast<float>(curPos.GetX()), static_cast<float>(curPos.GetY()), static_cast<float>(curPos.GetZ())};
@@ -1446,7 +1460,6 @@ BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 o
         }
     }
     s.mUseManifoldReduction = !hasMultiComp;
-    // Thin arena meshes and fast spinners tunnel with discrete collision.
     s.mMotionQuality = EMotionQuality::LinearCast;
     sanitizeDynamicBodySettings(s, shape.GetPtr());
     if (group >= 0) {
@@ -1479,6 +1492,7 @@ BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 o
                                               std::move(subShapeDmgScale), std::move(subShapePiercing), std::move(subShapeConcussion),
                                               std::move(subShapeIsInternal), std::move(cachedSubShapes)};
     }
+    m->botMassDirty = true;
     ++m->bodies;
     m->hullPoints[b->GetID().GetIndexAndSequenceNumber()] = std::move(hullPts);
     return b->GetID().GetIndexAndSequenceNumber();
@@ -1549,6 +1563,7 @@ bool PhysicsWorld::rebuildDynamicCompound(BodyId id, const std::vector<HullPart>
             m->bodyMeta[idx].cachedSubShapes = std::move(newCachedSubShapes);
         }
     }
+    m->botMassDirty = true;
     m->hullPoints[id] = std::move(hullPts);
     return true;
 }
@@ -1589,6 +1604,7 @@ void PhysicsWorld::removeBody(BodyId id) {
         *it = m->flatDragBodies.back();
         m->flatDragBodies.pop_back();
     }
+    m->botMassDirty = true;
     m->debrisGrace.erase(
         std::remove_if(m->debrisGrace.begin(), m->debrisGrace.end(),
                        [id](const Impl::DebrisGrace& g) { return g.body == id; }),
@@ -2379,11 +2395,6 @@ void PhysicsWorld::setHingeMotor(ConstraintId c, float w, float maxTorque, float
         hp.demandFrac = (throttleFrac >= 0.f) ? std::clamp(throttleFrac, 0.f, 1.f)
                                               : ((std::fabs(w) > 1e-3f && maxTorque > 0.f) ? 1.f : 0.f);
         if (hp.botSlot >= 0 && hp.rate > 0.f) elecSc = m->botElecScale(hp.botSlot);
-        if (hp.isLimited && !hp.isLocked && std::fabs(w) > 1e-3f && maxTorque > 0.f) {
-            BodyInterface& bi = m->system.GetBodyInterface();
-            if (h->GetBody1()) bi.ActivateBody(h->GetBody1()->GetID());
-            if (h->GetBody2()) bi.ActivateBody(h->GetBody2()->GetID());
-        }
         Impl::applyHingeMotorCmd(h, hp, elecSc, hp.hpScale);
         return;
     }
@@ -2892,23 +2903,26 @@ void PhysicsWorld::Impl::stepFlatDrag() {
         if (!lock.Succeeded()) {
             flatDragBodies[i] = flatDragBodies.back();
             flatDragBodies.pop_back();
+            botMassDirty = true;
             continue;
         }
         Body& b = lock.GetBody();
         if (b.IsActive() && b.IsDynamic()) {
-            const MotionProperties* mp = b.GetMotionProperties();
+            MotionProperties* mp = b.GetMotionProperties();
+            const Vec3 lv = mp->GetLinearVelocity();
+            const Vec3 av = mp->GetAngularVelocity();
             const float invM = mp->GetInverseMass();
             if (invM > 0.f) {
                 // Stock RA2 DragAction (FUN_004ac2e0 -> FUN_0052d140(0.1f, 0.3f) -> 0x0052D200): F_drag = -0.1 * v.
                 const float kLin = std::min(0.1f, 0.5f / std::max(invM * kStep, 1e-6f));
-                b.AddForce(-kLin * mp->GetLinearVelocity());
+                b.AddForce(-kLin * lv);
             }
             const Vec3 invI = mp->GetInverseInertiaDiagonal();
             const float invImax = std::max({invI.GetX(), invI.GetY(), invI.GetZ()});
             if (invImax > 0.f) {
                 // Stock RA2 DragAction angular term: tau_drag = -0.3 * omega (flat torque, independent of inertia).
                 const float kAng = std::min(0.3f, 0.5f / std::max(invImax * kStep, 1e-6f));
-                b.AddTorque(-kAng * mp->GetAngularVelocity());
+                b.AddTorque(-kAng * av);
             }
         }
         ++i;

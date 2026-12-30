@@ -11,7 +11,16 @@
 
 namespace ra2::audio {
 
-enum class AudioBus : std::uint8_t { Sfx = 0, Crowd = 1 };
+enum class AudioBus : std::uint8_t { Sfx = 0, Crowd = 1, Music = 2 };
+
+inline constexpr float kLongSoundMusicThresholdSec = 20.0f;
+
+inline AudioBus resolveAudioBusForDuration(AudioBus requested, float durationSec) {
+    if (durationSec > kLongSoundMusicThresholdSec) {
+        return AudioBus::Music;
+    }
+    return requested;
+}
 
 class AudioEngine {
 public:
@@ -46,6 +55,12 @@ public:
     // One-shot playback (2D UI/announcer/crowd burst or 3D camera-spatialized world SFX).
     void play2D(const std::string& relPath, float volume = 1.0f, float pitch = 1.0f,
                 AudioBus bus = AudioBus::Sfx);
+    bool isClipPlaying(const std::string& relPath) const;
+    float clipDurationSec(const std::string& relPath) const;
+    void play2DNoOverlap(const std::string& relPath, float volume = 1.0f, float pitch = 1.0f,
+                         AudioBus bus = AudioBus::Sfx);
+    void stopClip(const std::string& relPath);
+    void stopAllClips();
     void play3D(const std::string& relPath, Vec3 worldPos, float volume = 1.0f, float pitch = 1.0f,
                 float refDist = 12.0f, float maxDist = 95.0f);
 
@@ -85,6 +100,11 @@ public:
     float effectiveMusicGain() const { return musicMuted_ ? 0.0f : musicGain_; }
     float effectiveCrowdGain() const { return crowdMuted_ ? 0.0f : crowdGain_; }
     float effectiveAnnouncerGain() const { return announcerMuted_ ? 0.0f : announcerGain_; }
+    float busGain(AudioBus bus) const {
+        if (bus == AudioBus::Crowd) return effectiveCrowdGain();
+        if (bus == AudioBus::Music) return effectiveMusicGain();
+        return effectiveSfxGain();
+    }
     MasterCompressor& compressor() { return comp_; }
     const MasterCompressor& compressor() const { return comp_; }
 

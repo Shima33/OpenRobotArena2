@@ -10,6 +10,8 @@
 
 #include "bot_ai.hpp"
 #include "game/ai_data.hpp"
+#include "annihilator.hpp"
+#include "rumble_inspect.hpp"
 #include "game/camera_director.hpp"
 #include "sim/physics_world.hpp"
 
@@ -1153,4 +1155,309 @@ RA2_TEST(ai, dsl_irl_ai_profiles_and_fbs, Unit) {
     RA2_CHECK_GT(oFar.turn, -99.f);
 
     ctx.setNote(fmtNote("packs=%d ccw=%.1f cw=%.1f far=%.1f", checkedPacks, oCcw.turn, oCw.turn, oFar.turn));
+}
+
+RA2_TEST(ai, little_metal_friend_grabber_and_srimech, ModAssets) {
+    namespace fs = std::filesystem;
+    const fs::path rw2004Ai = fs::path(ctx.env.stockRoot).parent_path() / "RA2 RW2004" / "AI";
+    const fs::path stockAi = ctx.env.stockRoot / "AI";
+
+    auto hasChan = [](const ra2::AiClassProfile* p, const std::string& ch) {
+        return p && std::find(p->grabChannels.begin(), p->grabChannels.end(), ch) != p->grabChannels.end();
+    };
+    auto hasSrimech = [](const ra2::AiClassProfile* p, const std::string& ch) {
+        return p && std::find(p->srimechTriggers.begin(), p->srimechTriggers.end(), ch) != p->srimechTriggers.end();
+    };
+
+    int checked = 0;
+    if (fs::is_regular_file(rw2004Ai / "Other.py")) {
+        ra2::AiData ai;
+        ai.loadAiScripts(rw2004Ai.string());
+        const auto* lmf = ai.profileFor("LittleMetalFriend");
+        RA2_REQUIRE(lmf != nullptr);
+        RA2_CHECK(lmf->isGrabber);
+        RA2_CHECK(!lmf->isWhipper);
+        RA2_CHECK_EQ(lmf->grabZone, std::string("squeeze"));
+        RA2_CHECK(hasChan(lmf, "lefthook"));
+        RA2_CHECK(hasChan(lmf, "righthook"));
+        RA2_CHECK_NEAR(lmf->grabOpenVal, 1.0f, 1e-4f);
+        RA2_CHECK_NEAR(lmf->grabCloseVal, -1.0f, 1e-4f);
+        RA2_CHECK(lmf->isSpinner);
+        RA2_CHECK(hasSrimech(lmf, "srimech"));
+        ++checked;
+    }
+    if (fs::is_regular_file(stockAi / "Other.py")) {
+        ra2::AiData ai;
+        ai.loadAiScripts(stockAi.string());
+        const auto* lmf = ai.profileFor("LittleMetalFriend");
+        RA2_REQUIRE(lmf != nullptr);
+        RA2_CHECK(lmf->isGrabber);
+        RA2_CHECK(!lmf->isWhipper);
+        RA2_CHECK_EQ(lmf->grabZone, std::string("squeeze"));
+        RA2_CHECK(hasChan(lmf, "lefthook"));
+        RA2_CHECK(hasChan(lmf, "righthook"));
+        RA2_CHECK_NEAR(lmf->grabOpenVal, 0.0f, 1e-4f);
+        RA2_CHECK_NEAR(lmf->grabCloseVal, -1.0f, 1e-4f);
+        ++checked;
+    }
+    RA2_CHECK_GT(checked, 0);
+    ctx.setNote(fmtNote("checked=%d", checked));
+}
+
+RA2_TEST(game, annihilator_round_progression_and_tiebreaks, Unit) {
+    ra2::AnnihilatorState st;
+    st.startTournament({true, true, true, true, true, true});
+    RA2_CHECK(st.active);
+    RA2_CHECK_EQ(st.initialCount, 6);
+    RA2_CHECK_EQ(st.activeCount(), 6);
+    RA2_CHECK_EQ(st.totalRounds(), 5);
+    RA2_CHECK_EQ(st.round, 1);
+    RA2_CHECK(!st.isFinalRound());
+
+    // Round 1: knockout (Destroyed) immediately cuts bot 2.
+    std::string reason;
+    std::vector<ra2::AnnihilatorCompetitorSnap> r1 = {
+        {0, "B0", false, 0, 100, 1.0f, 1.0f},
+        {1, "B1", false, 0,  50, 0.9f, 0.9f},
+        {2, "B2", true,  3,  80, 0.0f, 0.2f},
+        {3, "B3", false, 0,  30, 0.8f, 0.8f},
+        {4, "B4", false, 0,  10, 0.7f, 0.7f},
+        {5, "B5", false, 0,   0, 0.6f, 0.6f},
+    };
+    int e1 = st.pickEliminatedSlot(r1, false, reason);
+    RA2_CHECK_EQ(e1, 2);
+    RA2_CHECK_EQ(reason, std::string("Destroyed"));
+    RA2_CHECK(st.finishRound(e1, "B2", reason, 80));
+    RA2_CHECK(st.roundOver && !st.tournamentOver);
+    RA2_CHECK_EQ(st.activeCount(), 5);
+    st.beginNextRound();
+    RA2_CHECK_EQ(st.round, 2);
+
+    // Round 2: immobilized bot 4 cut.
+    std::vector<ra2::AnnihilatorCompetitorSnap> r2 = {
+        {0, "B0", false, 0, 40, 1.0f, 1.0f},
+        {1, "B1", false, 0, 30, 1.0f, 1.0f},
+        {3, "B3", false, 0, 20, 1.0f, 1.0f},
+        {4, "B4", true,  1, 90, 0.5f, 0.5f},
+        {5, "B5", false, 0, 10, 1.0f, 1.0f},
+    };
+    int e2 = st.pickEliminatedSlot(r2, false, reason);
+    RA2_CHECK_EQ(e2, 4);
+    RA2_CHECK_EQ(reason, std::string("Immobilized"));
+    RA2_CHECK(st.finishRound(e2, "B4", reason, 90));
+    RA2_CHECK_EQ(st.activeCount(), 4);
+    st.beginNextRound();
+    RA2_CHECK_EQ(st.round, 3);
+
+    // Round 3: simultaneous double knockout picks only the single worst eliminated bot (B3, lower points than B1).
+    std::vector<ra2::AnnihilatorCompetitorSnap> r3 = {
+        {0, "B0", false, 0, 50, 1.0f, 1.0f},
+        {1, "B1", true,  2, 40, 0.5f, 0.5f},
+        {3, "B3", true,  3, 15, 0.1f, 0.1f},
+        {5, "B5", false, 0, 20, 1.0f, 1.0f},
+    };
+    int e3 = st.pickEliminatedSlot(r3, false, reason);
+    RA2_CHECK_EQ(e3, 3);
+    RA2_CHECK_EQ(reason, std::string("Destroyed"));
+    RA2_CHECK(st.finishRound(e3, "B3", reason, 15));
+    RA2_CHECK_EQ(st.activeCount(), 3);
+    st.beginNextRound();
+    RA2_CHECK_EQ(st.round, 4);
+
+    // Round 4: clock expires with score tie between B1 and B5 -> lowest chassisHpFrac (B5) cut.
+    std::vector<ra2::AnnihilatorCompetitorSnap> r4 = {
+        {0, "B0", false, 0, 50, 0.9f, 0.9f},
+        {1, "B1", false, 0, 10, 0.8f, 0.8f},
+        {5, "B5", false, 0, 10, 0.4f, 0.9f},
+    };
+    RA2_CHECK_EQ(st.pickEliminatedSlot(r4, false, reason), -1);
+    int e4 = st.pickEliminatedSlot(r4, true, reason);
+    RA2_CHECK_EQ(e4, 5);
+    RA2_CHECK_EQ(reason, std::string("Lowest Score (Time Up)"));
+    RA2_CHECK(st.finishRound(e4, "B5", reason, 10));
+    RA2_CHECK_EQ(st.activeCount(), 2);
+    st.beginNextRound();
+    RA2_CHECK_EQ(st.round, 5);
+    RA2_CHECK(st.isFinalRound());
+
+    // Round 5 (Final): tie on points & chassis HP -> lowest totalHpFrac (B1) cut on timeout -> B0 Champion!
+    std::vector<ra2::AnnihilatorCompetitorSnap> r5 = {
+        {0, "B0", false, 0, 25, 0.5f, 0.8f},
+        {1, "B1", false, 0, 25, 0.5f, 0.3f},
+    };
+    int e5 = st.pickEliminatedSlot(r5, true, reason);
+    RA2_CHECK_EQ(e5, 1);
+    RA2_CHECK(st.finishRound(e5, "B1", reason, 25));
+    RA2_CHECK(st.tournamentOver);
+    RA2_CHECK_EQ(st.championSlot, 0);
+    RA2_CHECK_EQ(st.activeCount(), 1);
+    RA2_CHECK_EQ(st.elimHistory.size(), size_t{5});
+}
+
+RA2_TEST(game, rumble_bot_inspector_helpers, Unit) {
+    // 1. pickRumbleBotScreenFallback: nearest in radius, ignores behind-camera, breaks near-ties by depth.
+    const std::vector<ra2::RumblePickCandidate> cands = {
+        {0, 100.f, 100.f, -2.0f},  // behind camera (ignored)
+        {1, 100.f, 100.f, 15.0f},  // exact match, farther
+        {2, 101.f, 100.f,  8.0f},  // within 4 px^2 tie tolerance, closer -> wins
+        {3, 140.f, 100.f,  3.0f},  // outside 28px radius
+    };
+    RA2_CHECK_EQ(ra2::pickRumbleBotScreenFallback(100.f, 100.f, cands, 28.f), 2);
+    RA2_CHECK_EQ(ra2::pickRumbleBotScreenFallback(140.f, 100.f, cands, 28.f), 3);
+    RA2_CHECK_EQ(ra2::pickRumbleBotScreenFallback(200.f, 200.f, cands, 28.f), -1);
+    RA2_CHECK_EQ(ra2::pickRumbleBotScreenFallback(100.f, 100.f, {{0, 100.f, 100.f, -1.f}}, 28.f), -1);
+
+    // 2. computeRumbleBotRank: score desc, alive beats elim on tie, unloaded excluded.
+    const std::vector<int> scores   = {50, 100, 100, 20, 999};
+    const std::vector<bool> elim    = {false, true, false, false, false};
+    const std::vector<bool> loaded  = {true, true, true, true, false};
+    const auto r2 = ra2::computeRumbleBotRank(2, scores, elim, loaded);
+    const auto r1 = ra2::computeRumbleBotRank(1, scores, elim, loaded);
+    const auto r0 = ra2::computeRumbleBotRank(0, scores, elim, loaded);
+    const auto r4 = ra2::computeRumbleBotRank(4, scores, elim, loaded);
+    RA2_CHECK_EQ(r2.total, 4);
+    RA2_CHECK_EQ(r2.rank, 1);  // alive 100 beats elim 100
+    RA2_CHECK_EQ(r1.rank, 2);
+    RA2_CHECK_EQ(r0.rank, 3);
+    RA2_CHECK_EQ(r4.rank, 0);  // unloaded
+
+    // 3. countIntactComponents: skips chassis and zero-HP undamageable entries, counts detachState == 0.
+    ra2::combat::BotCombatState combat;
+    ra2::combat::CompCombatState ch{}; ch.isChassis = true; ch.maxHp = 1000.f; ch.detachState = 0;
+    ra2::combat::CompCombatState p1{}; p1.maxHp = 400.f; p1.detachState = 0;
+    ra2::combat::CompCombatState p2{}; p2.maxHp = 400.f; p2.detachState = 1;
+    ra2::combat::CompCombatState p3{}; p3.maxHp = 0.f; p3.damageable = false; p3.detachState = 0;
+    ra2::combat::CompCombatState p4{}; p4.maxHp = 200.f; p4.detachState = 0;
+    combat.comps = {ch, p1, p2, p3, p4};
+    const auto cnt = ra2::countIntactComponents(combat);
+    RA2_CHECK_EQ(cnt.intact, 2);
+    RA2_CHECK_EQ(cnt.total, 3);
+}
+
+RA2_TEST(ai, omni_multizone_extracts_all_weapon_zones, ModAssets) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path rwAi = ctx.env.repoRoot / "RA2 RW2004" / "AI";
+    RA2_SKIP_IF(!fs::is_regular_file(rwAi / "OmniMultiZone.py", ec), "RA2 RW2004/AI/OmniMultiZone.py not found");
+
+    ra2::AiData ai;
+    ai.loadAiScripts(rwAi.string());
+    if (fs::is_regular_file(rwAi / "Bindings.py", ec)) {
+        ai.loadBindingsPy((rwAi / "Bindings.py").string());
+        const auto* bs = ai.bindingForName("Body Splash");
+        const auto* arn = ai.bindingForName("Arnold A. Terminegger");
+        RA2_REQUIRE(bs != nullptr && arn != nullptr);
+        RA2_CHECK_EQ(bs->ai, std::string("OmniMultiZone"));
+        RA2_CHECK_EQ(arn->ai, std::string("OmniMultiZone"));
+    }
+
+    const auto* omz = ai.profileFor("OmniMultiZone");
+    RA2_REQUIRE(omz != nullptr);
+    auto hasRule = [&](const char* zone, const char* trig) {
+        for (const auto& zr : omz->zoneRules) {
+            if (zr.zone == zone) {
+                for (const auto& t : zr.triggers) {
+                    if (t == trig) return true;
+                }
+            }
+        }
+        return false;
+    };
+    RA2_CHECK(hasRule("weapon", "fire"));
+    RA2_CHECK(hasRule("weapon1", "fire1"));
+    RA2_CHECK(hasRule("weapon2", "fire2"));
+    RA2_CHECK(hasRule("weapon3", "fire3"));
+    RA2_CHECK(hasRule("weapon4", "fire4"));
+    RA2_CHECK(std::find(omz->srimechTriggers.begin(), omz->srimechTriggers.end(), std::string("srimech")) != omz->srimechTriggers.end());
+    ctx.setNote(fmtNote("zoneRules=%zu", omz->zoneRules.size()));
+}
+
+RA2_TEST(ai, anti_circle_dance_intercept_and_orbit_break, Unit) {
+    // 1. Two symmetric Engage bots starting 3.5 m apart facing perpendicular (classic circle-dance setup)
+    //    must pivot/intercept and collide within 5.0 s under realistic tank-drive kinematics.
+    botai::Params bp;
+    bp.useProfile = true;
+    bp.profEngage = true;
+    bp.radius = 1.0f;
+    bp.maxTurn = 60.f;
+    bp.maxTurnSpeed = 2.5f;
+    bp.topSpeed = 8.0f;
+    bp.maxThrottle = 100.f;
+
+    botai::Brain bA("Engage", bp);
+    botai::Brain bB("Engage", bp);
+    bA.setTickPhase(0.0f);
+    bB.setTickPhase(0.0625f);
+
+    struct Kin { float x, z, yaw, speed, yawRate; };
+    Kin a{-1.75f, 0.f, 0.f, 0.f, 0.f};
+    Kin b{ 1.75f, 0.f, 3.14159265f, 0.f, 0.f};
+    const float dt = 1.f / 60.f;
+    float minDist = 999.f;
+    float hitTime = -1.f;
+    for (int step = 0; step < 300; ++step) {
+        const float t = step * dt;
+        const float afx = std::sin(a.yaw), afz = std::cos(a.yaw);
+        const float bfx = std::sin(b.yaw), bfz = std::cos(b.yaw);
+        botai::Self sa{{a.x, a.z}, {afx, afz}, a.speed, a.yawRate, t, -1.f, false, false, 0.f};
+        botai::Self sb{{b.x, b.z}, {bfx, bfz}, b.speed, b.yawRate, t, -1.f, false, false, 0.f};
+        const botai::Enemy ea{1, {b.x, b.z}, false, 0.f, {bfx * b.speed, bfz * b.speed}};
+        const botai::Enemy eb{0, {a.x, a.z}, false, 0.f, {afx * a.speed, afz * a.speed}};
+        const botai::Output oa = bA.step(dt, sa, {ea});
+        const botai::Output ob = bB.step(dt, sb, {eb});
+
+        auto adv = [&](Kin& k, const botai::Output& o) {
+            const float th = o.throttle / 100.f;
+            const float tr = o.turn / 100.f;
+            // Tank-drive coupling: forward throttle trims available turn rate.
+            const float effTurnRate = 2.6f * (1.f - 0.55f * std::fabs(th));
+            k.yawRate = tr * effTurnRate;
+            k.yaw += k.yawRate * dt;
+            const float targetV = th * bp.topSpeed;
+            k.speed += (targetV - k.speed) * std::min(1.f, dt * 4.5f);
+            k.x += std::sin(k.yaw) * k.speed * dt;
+            k.z += std::cos(k.yaw) * k.speed * dt;
+        };
+        adv(a, oa);
+        adv(b, ob);
+        const float d = std::hypot(a.x - b.x, a.z - b.z);
+        if (d < minDist) minDist = d;
+        if (d < 1.25f) { hitTime = t; break; }
+    }
+    RA2_CHECK_LT(minDist, 1.25f);
+    RA2_CHECK_GE(hitTime, 0.f);
+
+    // 2. Velocity lead steers ahead of a laterally-moving opponent, and rejects leading into a hazard.
+    {
+        botai::Brain brLead("Engage", bp);
+        botai::Self s{{0.f, 0.f}, {1.f, 0.f}, 2.f, 0.f, 0.f, -1.f, false, false, 0.f};
+        // Enemy directly ahead at +X with strong +Z lateral velocity -> lead pulls turn toward +Z.
+        const botai::Enemy eMove{1, {5.f, 0.f}, false, 0.f, {0.f, 5.f}};
+        botai::Output oLead{};
+        for (int k = 0; k < 4; ++k) oLead = brLead.step(0.125f, s, {eMove});
+        const float leadHeading = std::atan2(0.f * 5.f - 1.f * 0.f, 1.f * 5.f + 0.f * 0.f);
+        // With fwd=(1,0), positive Z is negative headingTo angle -> negative turn command.
+        (void)leadHeading;
+        RA2_CHECK_LT(oLead.turn, -15.f);
+
+        // Place a hazard box right over the lead area (x in [4, 7], z in [0.5, 4]) -> lead must be rejected.
+        botai::Brain brHaz("Engage", bp);
+        const std::vector<botai::HazardZone> hz = {{{4.f, 0.5f}, {7.f, 4.f}}};
+        botai::Output oHaz{};
+        for (int k = 0; k < 4; ++k) oHaz = brHaz.step(0.125f, s, {eMove}, hz);
+        RA2_CHECK_GT(oHaz.turn, oLead.turn + 10.f);
+    }
+
+    // 3. No integer truncation on small headings: 15 deg (0.26 rad) error produces |turn| >= 18.
+    {
+        botai::Brain brSmall("Engage", bp);
+        const float err = 0.26f;
+        botai::Self s{{0.f, 0.f}, {1.f, 0.f}, 0.f, 0.f, 0.f, -1.f, false, false, 0.f};
+        const botai::Enemy eSmall{1, {5.f * std::cos(err), 5.f * std::sin(err)}, false, 0.f, {0.f, 0.f}};
+        botai::Output oSmall{};
+        for (int k = 0; k < 2; ++k) oSmall = brSmall.step(0.125f, s, {eSmall});
+        RA2_CHECK_GE(std::fabs(oSmall.turn), 18.f);
+    }
+
+    ctx.setNote(fmtNote("duelHit=%.2fs minD=%.2f", hitTime, minDist));
 }

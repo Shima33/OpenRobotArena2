@@ -138,9 +138,9 @@ struct GmfModel {
     bool hasConstraints = false;
     const GmfObject* attachPoint(int id) const;
     const GmfMaterial* findMaterial(int ref) const;
-    // Returns hg.axis aligned with the component's outward Axle_M attachment-point normal (tm row 2),
-    // normalizing motors whose 3ds Max Hinge01 helper was exported flipped (e.g. ztek1/ztek2, DSL etek/npc-t64).
+    // Retail HingeController::Tick() (0x00481450) motor axis polarity: negates when any component < -0.5f.
     Vec3 canonicalMotorAxis(const GmfHinge& hg) const;
+    Vec3 canonicalMotorAxis(const GmfHinge& hg, bool mountedOnB2, const Mat4& partWorld) const;
     // Retail FUN_004afd30 / FUN_004b0650 / FUN_004031c0 rigid-body object transform:
     // overrides display/collision mesh OBJ2.tm with orthonormalized BODY.tm (root) or OBJ2[body.name].tm (sub-body).
     Mat4 resolveObjectTm(const GmfObject& o) const;

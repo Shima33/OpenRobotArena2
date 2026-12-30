@@ -7,6 +7,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -220,7 +221,9 @@ inline std::vector<ArenaEntry> scanArenaEntries(const std::string& arenaPath, co
     auto regPyMeta = [&](size_t i) {
         if (pyMetas[i].gmfRelLow.empty()) return;
         pyByRel[pyMetas[i].gmfRelLow] = i;
-        pyByFile[fs::path(pyMetas[i].gmfRelLow).filename().string()] = i;
+        if (pyMetas[i].gmfRelLow.find('/') == std::string::npos) {
+            pyByFile[fs::path(pyMetas[i].gmfRelLow).filename().string()] = i;
+        }
         const std::string dirLow = detail::normSlash(detail::toLowerStr(
             fs::path(pyMetas[i].gmfRelLow).parent_path().generic_string()));
         if (!dirLow.empty()) pyRegisteredDirs.insert(dirLow);
@@ -228,7 +231,7 @@ inline std::vector<ArenaEntry> scanArenaEntries(const std::string& arenaPath, co
     for (size_t i = 0; i < pyMetas.size(); ++i) regPyMeta(i);
 
     // 2. Scan GMF arena files recursively.
-    static const char* const kSkipDirs[] = {"barrels", "cinderblocks", "cones", "crates", "decals", "event_results", "particles", "ramps"};
+    static const char* const kSkipDirs[] = {"backup", "barrels", "cinderblocks", "cones", "crates", "decals", "event_results", "particles", "ramps"};
     for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
         try {
             if (!entry.is_regular_file(ec) || ec) continue;
@@ -237,21 +240,17 @@ inline std::vector<ArenaEntry> scanArenaEntries(const std::string& arenaPath, co
             const std::string low = detail::toLowerStr(fn);
             if (low.size() < 4 || low.substr(low.size() - 4) != ".gmf") continue;
             if (low.size() >= 8 && low.substr(low.size() - 8) == "_txt.gmf") continue;
-            const std::string dir = detail::toLowerStr(entry.path().parent_path().filename().string());
+            const fs::path relPath = fs::relative(entry.path(), root, ec);
+            if (ec) continue;
             bool skip = false;
-            for (const char* s : kSkipDirs) {
-                if (dir == s) { skip = true; break; }
+            for (const auto& part : relPath.parent_path()) {
+                const std::string partLow = detail::toLowerStr(part.string());
+                for (const char* s : kSkipDirs) {
+                    if (partLow == s) { skip = true; break; }
+                }
+                if (skip) break;
             }
             if (skip) continue;
-
-            // Also parse any sibling .py in the arena directory itself (custom DSL arenas).
-            for (const auto& sib : fs::directory_iterator(entry.path().parent_path(), ec)) {
-                if (sib.is_regular_file(ec) && detail::toLowerStr(sib.path().extension().string()) == ".py") {
-                    const size_t before = pyMetas.size();
-                    detail::parseArenaPyFile(sib.path(), pyMetas);
-                    for (size_t i = before; i < pyMetas.size(); ++i) regPyMeta(i);
-                }
-            }
 
             GmfModel m = loadGmfFile(fullPath);
             int starts = 0;
@@ -262,7 +261,7 @@ inline std::vector<ArenaEntry> scanArenaEntries(const std::string& arenaPath, co
             }
             if (starts < 2) continue;
 
-            const std::string rel = detail::normSlash(fs::relative(entry.path(), root, ec).generic_string());
+            const std::string rel = detail::normSlash(relPath.generic_string());
             const std::string relLow = detail::toLowerStr(rel);
             const std::string stemLow = detail::toLowerStr(entry.path().stem().string());
 
@@ -327,6 +326,19 @@ inline std::vector<ArenaEntry> scanArenaEntries(const std::string& arenaPath, co
         return detail::toLowerStr(a.name) < detail::toLowerStr(b.name);
     });
     return out;
+}
+
+inline bool matchesArenaSearch(const ArenaEntry& e, const std::string& query) {
+    if (query.empty()) return true;
+    std::string haystack = detail::toLowerStr(e.name);
+    haystack.push_back(' ');
+    haystack += detail::toLowerStr(e.rel);
+    std::istringstream iss(detail::toLowerStr(query));
+    std::string tok;
+    while (iss >> tok) {
+        if (haystack.find(tok) == std::string::npos) return false;
+    }
+    return true;
 }
 
 }  // namespace ra2

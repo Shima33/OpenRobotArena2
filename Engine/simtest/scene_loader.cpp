@@ -723,6 +723,7 @@ static void appendArenaColMesh(const GmfObject& o, const Mat4& w, const std::vec
         colVerts.insert(colVerts.end(), {p.x, p.y, p.z});
     }
     const Vec3 ctr{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    const bool trustFaceNormals = ra2::sim::meshFaceNormalsCollinear(o, w, pv);
     std::vector<std::array<std::uint32_t, 3>> proxyTris;
     proxyTris.reserve(o.mesh.faces.size());
     for (size_t fi = 0; fi < o.mesh.faces.size(); ++fi) {
@@ -736,14 +737,16 @@ static void appendArenaColMesh(const GmfObject& o, const Mat4& w, const std::vec
         const float cy = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
         const float cz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
         if (cx * cx + cy * cy + cz * cz < 1e-12f) continue;  // degenerate
-        if (fi < o.mesh.normals.size()) {
+        if (trustFaceNormals && fi < o.mesh.normals.size()) {
             const Vec3& fn0 = o.mesh.normals[fi][0];
             const Vec3 fn{
                 fn0.x * w.m[0][0] + fn0.y * w.m[1][0] + fn0.z * w.m[2][0],
                 fn0.x * w.m[0][1] + fn0.y * w.m[1][1] + fn0.z * w.m[2][1],
                 -(fn0.x * w.m[0][2] + fn0.y * w.m[1][2] + fn0.z * w.m[2][2]),
             };
-            if (fn.x * fn.x + fn.y * fn.y + fn.z * fn.z > 1e-12f && (cx * fn.x + cy * fn.y + cz * fn.z) < 0.f)
+            const float cLen = std::sqrt(cx * cx + cy * cy + cz * cz);
+            const float fLen = std::sqrt(fn.x * fn.x + fn.y * fn.y + fn.z * fn.z);
+            if (fLen > 1e-6f && (cx * fn.x + cy * fn.y + cz * fn.z) < -0.9f * cLen * fLen)
                 std::swap(i1, i2);
         }
         proxyTris.push_back({i0, i1, i2});
@@ -766,50 +769,10 @@ static void appendArenaColMesh(const GmfObject& o, const Mat4& w, const std::vec
     }
     int openEdges = 0;
     for (const auto& kv : edgeCnt) if (kv.second == 1) ++openEdges;
-    // Outward-wound enclosing room shells have vol > 0 and contain every bot spawn; flip inward.
-    // Guard open compound meshes whose highest horizontal floor under a spawn already faces +Y
-    // (e.g. DSLTourney, DSLSchoolYard), while keeping outward-wound shells like Stock Compressor flipped.
-    bool flipInward = arenaSpawns && !arenaSpawns->empty() && vol6 > 0.0;
-    if (flipInward) {
-        for (const Mat4& sp : *arenaSpawns) {
-            const float sx = sp.m[3][0], sy = sp.m[3][1], sz = -sp.m[3][2];
-            if (sx < lo.x || sx > hi.x || sy < lo.y || sy > hi.y || sz < lo.z || sz > hi.z) {
-                flipInward = false;
-                break;
-            }
-        }
-    }
-    if (flipInward && openEdges > 0) {
-        int floorHits = 0, upwardFloorHits = 0;
-        for (const Mat4& sp : *arenaSpawns) {
-            const float sx = sp.m[3][0], sy = sp.m[3][1], sz = -sp.m[3][2];
-            float bestY = -1e9f;
-            float bestNy = 0.f;
-            for (const auto& t : proxyTris) {
-                const Vec3 &a = pv[t[0]], &b = pv[t[1]], &c = pv[t[2]];
-                const float minTx = std::min({a.x, b.x, c.x}), maxTx = std::max({a.x, b.x, c.x});
-                const float minTz = std::min({a.z, b.z, c.z}), maxTz = std::max({a.z, b.z, c.z});
-                if (sx < minTx - 0.1f || sx > maxTx + 0.1f || sz < minTz - 0.1f || sz > maxTz + 0.1f) continue;
-                const float cx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
-                const float cy = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
-                const float cz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-                const float len = std::sqrt(cx * cx + cy * cy + cz * cz);
-                if (len < 1e-6f) continue;
-                const float ny = cy / len;
-                if (std::fabs(ny) < 0.7f) continue;
-                const float avgY = (a.y + b.y + c.y) / 3.f;
-                if (avgY <= sy + 0.1f && avgY > bestY) {
-                    bestY = avgY;
-                    bestNy = ny;
-                }
-            }
-            if (bestY > -1e8f) {
-                ++floorHits;
-                if (bestNy > 0.7f) ++upwardFloorHits;
-            }
-        }
-        if (floorHits > 0 && upwardFloorHits == floorHits) flipInward = false;
-    }
+    // Outward-wound enclosing room shells have vol > 0 and surrounding faces pointing away from spawns;
+    // solid slab/wall-ring arenas (e.g. RWRA2/RW2004 Abandoned Subway, Studio 3/7/Tenny, Tokyo, DSLTourney)
+    // already face toward spawns / +Y floor and must stay unflipped.
+    const bool flipInward = ra2::sim::shouldFlipArenaShellInward(pv, proxyTris, lo, hi, vol6, arenaSpawns);
     // Only genuinely thin 0-thickness open vertical sheets (fences/barriers) need two-sided walls;
     // detect per connected component so closed boxes inside the same compound mesh don't mask open sheets.
     const bool checkPerCompSheets = (openEdges > 0) && !flipInward;
@@ -1594,10 +1557,11 @@ bool loadArenaScene(const std::string& arenaPath, const std::string& assets, Sha
                    nullptr, false, &out.camTris, &out.camMeshes, {}, &out.startPoints, {}, {},
                    &out.staticOnlyColVerts, &out.staticOnlyColIdx, &excludedFromStaticOnlyLower,
                    false, false, &visualInstances, &bodyToDynIdx);
-    // Patch lt_rwarena/rwarena.gmf floating N/S wall bottoms (y=0.024 -> 0.0) and panel gaps.
+    // Patch lt_rwarena/rwarena.gmf (and rwarena3.gmf / rwarena3sumo.gmf) floating N/S wall bottoms
+    // (y=0.024 -> 0.0), panel gaps, and pit winding.
     {
         const std::string lowFile = lowArenaStr(fs::path(arenaPath).filename().string());
-        if (lowFile == "rwarena.gmf") {
+        if (lowFile == "rwarena.gmf" || lowFile == "rwarena3.gmf" || lowFile == "rwarena3sumo.gmf") {
             ra2::sim::patchRwarenaWallSeams(out.colVerts, out.colIdx);
             for (auto& sb : out.staticSubBodies) {
                 if (lowArenaStr(sb.name) == "arena_collision") {
@@ -2206,6 +2170,12 @@ bool loadBotScene(const std::string& botPath, const ComponentCatalog& catalog, c
         std::fprintf(stderr, "failed to load %s: unknown exception\n", botPath.c_str());
         return false;
     }
+    for (const PlacedPart& p : assembled.parts) {
+        if (!p.resolvedFile.empty() && p.componentIndex >= 0 &&
+            p.componentIndex < static_cast<int>(bot.components.size())) {
+            bot.components[p.componentIndex].file = p.resolvedFile;
+        }
+    }
     for (const auto& w : assembled.warnings) std::fprintf(stderr, "warning: %s\n", w.c_str());
 
     unloadGpuParts(gpu);
@@ -2296,8 +2266,9 @@ bool loadBotScene(const std::string& botPath, const ComponentCatalog& catalog, c
         const bool isSmartZone = comp.type == "SmartZone" || (ust && ust->base == "SmartZone");
         const bool isNonCasterWheelHinge = ust && ust->base == "Wheel" && !p.model->hinges.empty() &&
                                            isWheelInternalHinge(p.model->hinges[0], ust->contactMesh);
+        const std::string masterBody = (ust && !ust->masterBody.empty()) ? ust->masterBody : catalog.masterFor(comp.file);
         const bool mountedOnB2 = !isNonCasterWheelHinge && !p.model->hinges.empty() &&
-                                 isHingedComponentMountedOnB2(*p.model, comp.mount, p.model->hinges[0]);
+                                 isHingedComponentMountedOnB2(*p.model, masterBody, p.model->hinges[0]);
         {
             const bool solid = !isSmartZone;
             uploadGmfModel(*p.model, modelDir, assets, shader, p.world, gpu,
@@ -2425,8 +2396,9 @@ bool loadBotScene(const std::string& botPath, const ComponentCatalog& catalog, c
                 const Vec3 pt = transformPt(p.world, hg.point);
                 Mat4 wr = p.world;
                 wr.m[3][0] = wr.m[3][1] = wr.m[3][2] = 0.f;
-                Vec3 localAxis = (!isBurstMotor && !isCasterWheel) ? p.model->canonicalMotorAxis(hg) : hg.axis;
-                if (mountedOnB2) localAxis = {-localAxis.x, -localAxis.y, -localAxis.z};
+                Vec3 localAxis = (!isBurstMotor && !isCasterWheel)
+                    ? p.model->canonicalMotorAxis(hg, mountedOnB2, p.world)
+                    : (mountedOnB2 ? Vec3{-hg.axis.x, -hg.axis.y, -hg.axis.z} : hg.axis);
                 const float axDot = localAxis.x * hg.axis.x + localAxis.y * hg.axis.y + localAxis.z * hg.axis.z;
                 const bool axisFlipped = axDot < 0.f;
                 const Vec3 ax = transformPt(wr, localAxis);
@@ -2441,13 +2413,13 @@ bool loadBotScene(const std::string& botPath, const ComponentCatalog& catalog, c
                 a.hingeLocked = !isBurstMotor && isLockedGmfHinge(hg);
                 a.hingeFriction = hg.friction;
                 if (a.hingeLimited && !a.hingeLocked) {
-                    // Z-reflection (det = -1) negates rotation angle; canonicalMotorAxis flip negates it a second time.
+                    // Match wiring_editor.cpp: flip limit interval when canonicalMotorAxis negated the axis.
                     if (axisFlipped) {
-                        a.hingeMinLimit = hg.minLimit;
-                        a.hingeMaxLimit = hg.maxLimit;
-                    } else {
                         a.hingeMinLimit = -hg.maxLimit;
                         a.hingeMaxLimit = -hg.minLimit;
+                    } else {
+                        a.hingeMinLimit = hg.minLimit;
+                        a.hingeMaxLimit = hg.maxLimit;
                     }
                 } else if (a.hingeLocked) {
                     a.hingeMinLimit = 0.f;
@@ -2464,7 +2436,9 @@ bool loadBotScene(const std::string& botPath, const ComponentCatalog& catalog, c
                 if (!isCasterWheel && !isBurstMotor) a.motorSound = st->motorSound;
                 if (isBurstMotor) a.fireSound = st->fireSound;
                 for (const GmfObject& ao : p.model->objects) {
-                    if (ao.attachId >= 0 && isAttachPointOnFreeHingeBody(*p.model, comp.mount, ao.attachId, hg)) {
+                    if (ao.attachId >= 0 &&
+                        isAttachPointOnFreeHingeBody(*p.model, masterBody, ao.attachId, hg,
+                                                     st ? st->attachingMesh : std::string{})) {
                         a.axleMountIds.push_back(ao.attachId);
                     }
                 }
@@ -2495,7 +2469,9 @@ bool loadBotScene(const std::string& botPath, const ComponentCatalog& catalog, c
                 a.airRate = std::fabs(st->airRate);
                 if (isBurstPiston) a.fireSound = st->fireSound;
                 for (const GmfObject& ao : p.model->objects) {
-                    if (ao.attachId >= 0 && isAttachPointOnMovingBody(*p.model, ao.attachId, st->prismaticBody)) {
+                    if (ao.attachId >= 0 &&
+                        isAttachPointOnMovingBody(*p.model, ao.attachId, st->prismaticBody,
+                                                  st ? st->attachingMesh : std::string{})) {
                         a.axleMountIds.push_back(ao.attachId);
                     }
                 }

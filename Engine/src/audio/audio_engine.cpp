@@ -44,7 +44,10 @@ struct AudioEngine::Impl {
     struct ClipPool {
         bool valid = false;
         Sound master{};
+        float durationSec = 0.0f;
         std::vector<Sound> aliases;
+        std::vector<float> aliasBaseVol;
+        std::vector<AudioBus> aliasBus;
         size_t nextIdx = 0;
     };
 
@@ -63,6 +66,7 @@ struct AudioEngine::Impl {
     // std::map keeps node pointers stable across insertions (required by drwav_init_memory).
     std::map<std::string, std::vector<unsigned char>> rawFiles;
     std::map<std::string, std::string> pathIndex;  // lower(rel under assets) -> full disk path
+    mutable std::map<std::string, float> durationCache;
     bool pathIndexBuilt = false;
     std::vector<LoopVoice> loops;
 
@@ -123,11 +127,16 @@ struct AudioEngine::Impl {
             if (s.frameCount > 0 && s.stream.buffer != nullptr) {
                 pool.valid = true;
                 pool.master = s;
+                if (s.stream.sampleRate > 0) {
+                    pool.durationSec = static_cast<float>(s.frameCount) / static_cast<float>(s.stream.sampleRate);
+                }
                 const int nAlias = std::max(1, aliasCount);
                 pool.aliases.reserve(static_cast<size_t>(nAlias));
                 for (int i = 0; i < nAlias; ++i) {
                     pool.aliases.push_back(LoadSoundAlias(s));
                 }
+                pool.aliasBaseVol.assign(static_cast<size_t>(nAlias), 0.0f);
+                pool.aliasBus.assign(static_cast<size_t>(nAlias), AudioBus::Sfx);
             } else if (s.stream.buffer != nullptr) {
                 UnloadSound(s);
             }
@@ -136,24 +145,28 @@ struct AudioEngine::Impl {
         return ins->second.valid ? &ins->second : nullptr;
     }
 
-    void playClip(ClipPool& pool, float volume, float pitch, float pan) {
+    void playClip(ClipPool& pool, float baseVolume, float busGainVal, AudioBus bus, float pitch, float pan) {
         if (!pool.valid || pool.aliases.empty()) return;
         // Pick first non-playing alias; fall back to round-robin oldest slot.
-        Sound* chosen = nullptr;
+        size_t chosenIdx = pool.nextIdx;
+        bool found = false;
         for (size_t k = 0; k < pool.aliases.size(); ++k) {
             const size_t idx = (pool.nextIdx + k) % pool.aliases.size();
             if (!IsSoundPlaying(pool.aliases[idx])) {
-                chosen = &pool.aliases[idx];
+                chosenIdx = idx;
                 pool.nextIdx = (idx + 1) % pool.aliases.size();
+                found = true;
                 break;
             }
         }
-        if (!chosen) {
-            chosen = &pool.aliases[pool.nextIdx];
-            pool.nextIdx = (pool.nextIdx + 1) % pool.aliases.size();
+        Sound* chosen = &pool.aliases[chosenIdx];
+        if (!found) {
+            pool.nextIdx = (chosenIdx + 1) % pool.aliases.size();
             StopSound(*chosen);
         }
-        SetSoundVolume(*chosen, std::clamp(volume, 0.0f, 1.5f));
+        pool.aliasBaseVol[chosenIdx] = baseVolume;
+        pool.aliasBus[chosenIdx] = bus;
+        SetSoundVolume(*chosen, std::clamp(baseVolume * busGainVal, 0.0f, 1.5f));
         SetSoundPitch(*chosen, std::clamp(pitch, 0.25f, 4.0f));
         SetSoundPan(*chosen, std::clamp(pan, 0.0f, 1.0f));
         PlaySound(*chosen);
@@ -206,6 +219,7 @@ void AudioEngine::shutdown() {
         impl_->clips.clear();
         impl_->rawFiles.clear();
         impl_->pathIndex.clear();
+        impl_->durationCache.clear();
         impl_->pathIndexBuilt = false;
         impl_->playlist.stop();
         impl_->playlist.clearCache();
@@ -291,25 +305,94 @@ bool AudioEngine::preload(const std::string& relPath, int aliasCount) {
 }
 
 void AudioEngine::play2D(const std::string& relPath, float volume, float pitch, AudioBus bus) {
-    const float busGain = (bus == AudioBus::Crowd) ? effectiveCrowdGain() : effectiveSfxGain();
-    const float g = volume * busGain;
-    if (!enabled_ || g <= 1e-4f) return;
+    if (!enabled_ || volume <= 1e-4f) return;
     const std::string normKey = lowStr(normalizeRel(relPath));
     if (normKey.empty()) return;
     Impl::ClipPool* pool = impl_->getOrLoadClip(normKey, resolvePath(relPath), 6);
-    if (pool) impl_->playClip(*pool, g, pitch, 0.5f);
+    if (!pool) return;
+    const AudioBus effBus = resolveAudioBusForDuration(bus, pool->durationSec);
+    const float bg = busGain(effBus);
+    if (volume * bg <= 1e-4f) return;
+    if (effBus == AudioBus::Music) {
+        for (const Sound& v : pool->aliases) {
+            if (IsSoundPlaying(v)) return;
+        }
+    }
+    impl_->playClip(*pool, volume, bg, effBus, pitch, 0.5f);
+}
+
+bool AudioEngine::isClipPlaying(const std::string& relPath) const {
+    if (!enabled_) return false;
+    const std::string normKey = lowStr(normalizeRel(relPath));
+    if (normKey.empty()) return false;
+    auto it = impl_->clips.find(normKey);
+    if (it == impl_->clips.end() || !it->second.valid) return false;
+    for (const Sound& v : it->second.aliases) {
+        if (IsSoundPlaying(v)) return true;
+    }
+    return false;
+}
+
+float AudioEngine::clipDurationSec(const std::string& relPath) const {
+    if (!impl_) return 0.0f;
+    const std::string normKey = lowStr(normalizeRel(relPath));
+    if (normKey.empty()) return 0.0f;
+    if (auto it = impl_->durationCache.find(normKey); it != impl_->durationCache.end()) {
+        return it->second;
+    }
+    if (auto it = impl_->clips.find(normKey); it != impl_->clips.end() && it->second.valid) {
+        impl_->durationCache.emplace(normKey, it->second.durationSec);
+        return it->second.durationSec;
+    }
+    const float dur = probeWavFileDurationSec(resolvePath(relPath));
+    impl_->durationCache.emplace(normKey, dur);
+    return dur;
+}
+
+void AudioEngine::play2DNoOverlap(const std::string& relPath, float volume, float pitch, AudioBus bus) {
+    if (!enabled_ || isClipPlaying(relPath)) return;
+    play2D(relPath, volume, pitch, bus);
+}
+
+void AudioEngine::stopClip(const std::string& relPath) {
+    if (!enabled_) return;
+    const std::string normKey = lowStr(normalizeRel(relPath));
+    if (normKey.empty()) return;
+    auto it = impl_->clips.find(normKey);
+    if (it == impl_->clips.end() || !it->second.valid) return;
+    for (const Sound& v : it->second.aliases) {
+        if (IsSoundPlaying(v)) StopSound(v);
+    }
+}
+
+void AudioEngine::stopAllClips() {
+    if (!impl_) return;
+    for (auto& [k, pool] : impl_->clips) {
+        if (!pool.valid) continue;
+        for (Sound& v : pool.aliases) {
+            if (IsSoundPlaying(v)) StopSound(v);
+        }
+    }
 }
 
 void AudioEngine::play3D(const std::string& relPath, Vec3 worldPos, float volume, float pitch,
                          float refDist, float maxDist) {
-    const float g = volume * effectiveSfxGain();
-    if (!enabled_ || g <= 1e-4f) return;
-    const SpatialParams sp = computeSpatial(worldPos, camPos_, camRight_, g, refDist, maxDist);
+    if (!enabled_ || volume <= 1e-4f) return;
+    const SpatialParams sp = computeSpatial(worldPos, camPos_, camRight_, volume, refDist, maxDist);
     if (!sp.audible) return;
     const std::string normKey = lowStr(normalizeRel(relPath));
     if (normKey.empty()) return;
     Impl::ClipPool* pool = impl_->getOrLoadClip(normKey, resolvePath(relPath), 6);
-    if (pool) impl_->playClip(*pool, sp.volume, pitch, sp.pan);
+    if (!pool) return;
+    const AudioBus effBus = resolveAudioBusForDuration(AudioBus::Sfx, pool->durationSec);
+    const float bg = busGain(effBus);
+    if (sp.volume * bg <= 1e-4f) return;
+    if (effBus == AudioBus::Music) {
+        for (const Sound& v : pool->aliases) {
+            if (IsSoundPlaying(v)) return;
+        }
+    }
+    impl_->playClip(*pool, sp.volume, bg, effBus, pitch, sp.pan);
 }
 
 AudioEngine::LoopId AudioEngine::createLoop(const std::string& relPath, float startPhaseFrac, AudioBus bus) {
@@ -333,7 +416,8 @@ AudioEngine::LoopId AudioEngine::createLoop(const std::string& relPath, float st
     lv.active = false;
     lv.startPhaseFrac = std::clamp(startPhaseFrac, 0.0f, 0.95f);
     lv.seekPending = (lv.startPhaseFrac > 0.001f);
-    lv.bus = bus;
+    const float lenSec = GetMusicTimeLength(m);
+    lv.bus = resolveAudioBusForDuration(bus, lenSec);
     lv.stream = m;
     lv.key = normKey;
     for (size_t i = 0; i < impl_->loops.size(); ++i) {
@@ -368,8 +452,8 @@ void AudioEngine::setLoopState(LoopId id, bool playing, float volume, float pitc
         return;
     }
     lv.baseVolume = volume;
-    const float busGain = (lv.bus == AudioBus::Crowd) ? effectiveCrowdGain() : effectiveSfxGain();
-    SetMusicVolume(lv.stream, std::clamp(volume * busGain, 0.0f, 1.5f));
+    const float g = busGain(lv.bus);
+    SetMusicVolume(lv.stream, std::clamp(volume * g, 0.0f, 1.5f));
     SetMusicPitch(lv.stream, std::clamp(pitch, 0.25f, 3.0f));
     SetMusicPan(lv.stream, std::clamp(pan, 0.0f, 1.0f));
     if (!lv.active || !IsMusicStreamPlaying(lv.stream)) {
@@ -571,8 +655,24 @@ void AudioEngine::setSfxMuted(bool muted) {
 
 void AudioEngine::setMusicGain(float gain01) {
     musicGain_ = std::clamp(gain01, 0.0f, 1.5f);
-    if (!enabled_ || !impl_ || !impl_->musicLoaded) return;
-    SetMusicVolume(impl_->music, std::clamp(impl_->musicBaseVol * effectiveMusicGain(), 0.0f, 1.5f));
+    if (!enabled_ || !impl_) return;
+    const float g = effectiveMusicGain();
+    if (impl_->musicLoaded) {
+        SetMusicVolume(impl_->music, std::clamp(impl_->musicBaseVol * g, 0.0f, 1.5f));
+    }
+    for (Impl::LoopVoice& lv : impl_->loops) {
+        if (lv.allocated && lv.active && lv.bus == AudioBus::Music && lv.stream.stream.buffer != nullptr) {
+            SetMusicVolume(lv.stream, std::clamp(lv.baseVolume * g, 0.0f, 1.5f));
+        }
+    }
+    for (auto& [k, pool] : impl_->clips) {
+        if (!pool.valid) continue;
+        for (size_t i = 0; i < pool.aliases.size(); ++i) {
+            if (pool.aliasBus[i] == AudioBus::Music && IsSoundPlaying(pool.aliases[i])) {
+                SetSoundVolume(pool.aliases[i], std::clamp(pool.aliasBaseVol[i] * g, 0.0f, 1.5f));
+            }
+        }
+    }
 }
 
 void AudioEngine::setMusicMuted(bool muted) {

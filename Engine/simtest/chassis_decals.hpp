@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "core/math.hpp"
@@ -175,26 +176,21 @@ struct ChassisDecals {
             b = findRoot(b);
             if (a != b) parent[b] = a;
         };
-        auto uvClose = [](float ua, float va, float ub, float vb) {
-            const float du = ua - ub, dv = va - vb;
-            return (du * du + dv * dv) < 1e-6f;
+        // O(nTris) quantized-UV spatial hash to group connected triangles sharing any UV vertex into islands.
+        auto uvKey = [](float u, float v) -> std::uint64_t {
+            const std::int64_t qu = static_cast<std::int64_t>(std::llround(u * 1000.0f));
+            const std::int64_t qv = static_cast<std::int64_t>(std::llround(v * 1000.0f));
+            return (static_cast<std::uint64_t>(qu) << 32) ^ (static_cast<std::uint64_t>(qv) & 0xFFFFFFFFULL);
         };
+        std::unordered_map<std::uint64_t, int> uvOwner;
+        uvOwner.reserve(static_cast<size_t>(nTris) * 3u);
         for (int i = 0; i < nTris; ++i) {
             const float au[3] = {tris[i].u0, tris[i].u1, tris[i].u2};
             const float av[3] = {tris[i].v0, tris[i].v1, tris[i].v2};
-            for (int j = i + 1; j < nTris; ++j) {
-                const float bu[3] = {tris[j].u0, tris[j].u1, tris[j].u2};
-                const float bv[3] = {tris[j].v0, tris[j].v1, tris[j].v2};
-                bool shared = false;
-                for (int ka = 0; ka < 3 && !shared; ++ka) {
-                    for (int kb = 0; kb < 3; ++kb) {
-                        if (uvClose(au[ka], av[ka], bu[kb], bv[kb])) {
-                            shared = true;
-                            break;
-                        }
-                    }
-                }
-                if (shared) unite(i, j);
+            for (int ka = 0; ka < 3; ++ka) {
+                const std::uint64_t k = uvKey(au[ka], av[ka]);
+                auto [it, inserted] = uvOwner.emplace(k, i);
+                if (!inserted) unite(i, it->second);
             }
         }
         std::vector<int> rootToIsland(nTris, -1);

@@ -769,10 +769,17 @@ void AiData::seedBuiltinProfiles() {
     {
         AiClassProfile p;
         p.name = "LittleMetalFriend";
-        p.baseClass = "Whipper";
+        p.baseClass = "SuperAI";
         p.useEngage = true;
-        p.isWhipper = true;
-        p.whipZone = "squeeze";
+        p.isGrabber = true;
+        p.grabZone = "squeeze";
+        p.grabChannels = {"lefthook", "righthook"};
+        p.grabOpenVal = 1.0f;
+        p.grabCloseVal = -1.0f;
+        p.isSpinner = true;
+        p.spinTrigger = "spin";
+        p.defaultSpinRange = 3.0f;
+        p.srimechTriggers = {"srimech"};
         reg(p);
     }
     builtinProfileNames_.clear();
@@ -976,6 +983,33 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
                 }
             }
 
+            // LittleMetalFriend-style grabber/crusher detection (analog Lefthook / Righthook)
+            if (!tickBody.empty()) {
+                static const std::regex hookNegRe(R"(\bself\.Input\s*\(\s*['"](Lefthook|Righthook)['"]\s*,\s*0\s*,\s*-100\s*\))", std::regex::icase);
+                static const std::regex hookZeroRe(R"(\bself\.Input\s*\(\s*['"](Lefthook|Righthook)['"]\s*,\s*0\s*,\s*0\s*\))", std::regex::icase);
+                static const std::regex hookPosRe(R"(\bself\.Input\s*\(\s*['"](Lefthook|Righthook)['"]\s*,\s*0\s*,\s*100\s*\))", std::regex::icase);
+                static const std::regex regZoneLitRe(R"(\bself\.RegisterSmartZone\s*\(\s*['"]([^'"]+)['"]\s*,)");
+                std::vector<std::string> foundHooks;
+                for (std::sregex_iterator it(tickBody.begin(), tickBody.end(), hookNegRe), end; it != end; ++it) {
+                    pushUniqueLow(foundHooks, (*it)[1].str());
+                }
+                if (!foundHooks.empty()) {
+                    prof.isGrabber = true;
+                    prof.isWhipper = false;
+                    prof.grabChannels = std::move(foundHooks);
+                    prof.grabCloseVal = -1.0f;
+                    const bool hasZero = std::regex_search(tickBody, hookZeroRe);
+                    const bool hasPos = std::regex_search(tickBody, hookPosRe);
+                    prof.grabOpenVal = (hasZero && !hasPos) ? 0.0f : 1.0f;
+                    std::smatch zm;
+                    if (!actBody.empty() && std::regex_search(actBody, zm, regZoneLitRe)) {
+                        prof.grabZone = lowStr(zm[1].str());
+                    } else if (prof.grabZone.empty()) {
+                        prof.grabZone = "squeeze";
+                    }
+                }
+            }
+
             // Continuous channels enabled once inside Activate() (e.g. EternalFlame, AlcoholicStepfather)
             if (!actBody.empty()) {
                 for (std::sregex_iterator it(actBody.begin(), actBody.end(), inputOnRe), end; it != end; ++it) {
@@ -1132,6 +1166,47 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
                 if (zName == "spin" && chs.size() == 1 && chs[0] == "spin") continue;
                 extractedRules.push_back({zName, std::move(chs), prof.defaultReloadTicks});
             }
+            if (!prof.isGrabber && !actBody.empty() && !szeBody.empty()) {
+                static const std::regex regZoneIdRe(R"(\bself\.RegisterSmartZone\s*\(\s*['"]([^'"]+)['"]\s*,\s*(\d+)\s*\))");
+                static const std::regex szeBranchRe(R"(\b(?:elif|if)\s+id\s*==\s*(\d+)\b)");
+                static const std::regex szeEndRe(R"(\b(?:elif|if)\s+id\s*==|\belse\s*:)");
+                for (std::sregex_iterator it(actBody.begin(), actBody.end(), regZoneIdRe), end; it != end; ++it) {
+                    const std::string zName = lowStr((*it)[1].str());
+                    const std::string idStr = (*it)[2].str();
+                    bool exists = false;
+                    for (const auto& er : extractedRules) {
+                        if (er.zone == zName) { exists = true; break; }
+                    }
+                    if (exists) continue;
+                    size_t branchPos = std::string::npos;
+                    size_t branchEnd = szeBody.size();
+                    for (std::sregex_iterator bit(szeBody.begin(), szeBody.end(), szeBranchRe), bend; bit != bend; ++bit) {
+                        if ((*bit)[1].str() == idStr) {
+                            const size_t after = static_cast<size_t>((*bit).position() + (*bit).length());
+                            if (after < szeBody.size() && std::isdigit(static_cast<unsigned char>(szeBody[after]))) continue;
+                            branchPos = after;
+                            std::smatch em;
+                            const std::string tail = szeBody.substr(branchPos);
+                            if (std::regex_search(tail, em, szeEndRe)) {
+                                branchEnd = branchPos + static_cast<size_t>(em.position());
+                            }
+                            break;
+                        }
+                    }
+                    if (branchPos == std::string::npos) continue;
+                    const std::string slice = szeBody.substr(branchPos, branchEnd - branchPos);
+                    std::vector<std::string> chs;
+                    for (std::sregex_iterator iit(slice.begin(), slice.end(), inputOnRe), iend; iit != iend; ++iit) {
+                        const std::string ch = lowStr((*iit)[1].str());
+                        if (ch != "spin" && ch != "forward" && ch != "leftright") {
+                            pushUniqueLow(chs, ch);
+                        }
+                    }
+                    if (!chs.empty()) {
+                        extractedRules.push_back({zName, std::move(chs), 0});
+                    }
+                }
+            }
             if (!extractedRules.empty()) {
                 if (isBuiltin && !prof.zoneRules.empty()) {
                     // Preserve curated builtin rules (e.g. Flipper/Chopper/Poker) while allowing reload updates.
@@ -1165,6 +1240,23 @@ size_t AiData::loadAiScripts(const std::string& aiDir) {
             setOr(prof.isSpinner, base.isSpinner);
             setOr(prof.isDirectionalSpinner, base.isDirectionalSpinner);
             setOr(prof.isWhipper, base.isWhipper);
+            setOr(prof.isGrabber, base.isGrabber);
+            if (prof.isGrabber && base.isGrabber) {
+                if (prof.grabZone.empty() && !base.grabZone.empty()) {
+                    prof.grabZone = base.grabZone;
+                    changed = true;
+                }
+                if (prof.grabChannels.empty() && !base.grabChannels.empty()) {
+                    prof.grabOpenVal = base.grabOpenVal;
+                    prof.grabCloseVal = base.grabCloseVal;
+                    changed = true;
+                }
+                for (const std::string& ch : base.grabChannels) {
+                    const size_t before = prof.grabChannels.size();
+                    pushUniqueLow(prof.grabChannels, ch);
+                    if (prof.grabChannels.size() != before) changed = true;
+                }
+            }
             setOr(prof.isFlipper, base.isFlipper);
             setOr(prof.isPoker, base.isPoker);
             setOr(prof.isFbs, base.isFbs);

@@ -211,7 +211,8 @@ std::string SimArenaScriptHost::getGameTypeName() const {
     switch (matchType) {
         case MatchType::KingOfTheHill: return "KING OF THE HILL";
         case MatchType::BattleRoyal:
-        case MatchType::Rumble: return "BATTLE ROYAL";
+        case MatchType::Rumble:
+        case MatchType::Annihilator: return "BATTLE ROYAL";
         case MatchType::TeamMatch: return "TEAM MATCH";
         case MatchType::Tabletop: return "TABLETOP";
         case MatchType::Deathmatch:
@@ -257,14 +258,6 @@ void SimArenaScriptHost::loopSound(int handle) {
     auto& e = scriptSounds[handle - 1];
     e.active = true;
     e.baseGain = e.threeD ? 0.55f : 0.35f;
-    if (!audio.isEnabled() || isMatchPaused()) return;
-    if (e.loopId == ra2::audio::AudioEngine::kInvalidLoop) {
-        e.loopId = audio.createLoop(e.path, 0.f, ra2::audio::AudioBus::Sfx);
-    }
-    if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
-        if (e.threeD) audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, e.baseGain, 1.f, 6.f, 55.f);
-        else audio.setLoopState(e.loopId, true, e.baseGain, 1.f, 0.5f);
-    }
 }
 
 void SimArenaScriptHost::stopSound(int handle) {
@@ -292,14 +285,6 @@ void SimArenaScriptHost::fadeInSound(int handle, int volMb, int ms) {
     auto& e = scriptSounds[handle - 1];
     e.baseGain = std::clamp(std::pow(10.f, static_cast<float>(volMb) / 2000.f) * 0.5f, 0.05f, 0.85f);
     e.active = true;
-    if (!audio.isEnabled() || isMatchPaused()) return;
-    if (e.loopId == ra2::audio::AudioEngine::kInvalidLoop) {
-        e.loopId = audio.createLoop(e.path, 0.f, ra2::audio::AudioBus::Sfx);
-    }
-    if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
-        if (e.threeD) audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, e.baseGain, 1.f, 6.f, 55.f);
-        else audio.setLoopState(e.loopId, true, e.baseGain, 1.f, 0.5f);
-    }
 }
 
 void SimArenaScriptHost::fadeOutSound(int handle, int ms) {
@@ -318,22 +303,23 @@ void SimArenaScriptHost::setSoundVolume(int handle, int volMb, int ms) {
     auto& e = scriptSounds[handle - 1];
     e.baseGain = std::clamp(std::pow(10.f, static_cast<float>(volMb) / 2000.f) * 0.5f, 0.f, 0.85f);
     e.active = (e.baseGain > 1e-3f);
-    if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
-        if (!audio.isEnabled() || isMatchPaused() || !e.active) {
-            audio.setLoopState(e.loopId, false, 0.f, 1.f, 0.5f);
-        } else if (e.threeD) {
-            audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, e.baseGain, 1.f, 6.f, 55.f);
-        } else {
-            audio.setLoopState(e.loopId, true, e.baseGain, 1.f, 0.5f);
-        }
+    if (!e.active && e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+        audio.setLoopState(e.loopId, false, 0.f, 1.f, 0.5f);
     }
 }
 
-void SimArenaScriptHost::updateLoops(bool activeMatch, bool paused, float timeScale) {
+void SimArenaScriptHost::updateLoops(bool activeMatch, bool matchOver, bool paused, float timeScale, float dt) {
+    musicFadingOut = false;
     const float pitch = std::clamp(timeScale, 0.25f, 2.0f);
-    const bool allowPlay = audio.isEnabled() && activeMatch && !paused;
+    const float cdt = std::clamp(dt, 0.0f, 0.1f);
+    constexpr float kMusicFadeOutSec = 1.5f;
     for (auto& e : scriptSounds) {
-        if (allowPlay && e.active) {
+        if (!audio.isEnabled() || paused) {
+            if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.setLoopState(e.loopId, false, 0.f, pitch, 0.5f);
+            }
+        } else if (activeMatch && !matchOver && e.active) {
+            e.fadeMult = 1.0f;
             if (e.loopId == ra2::audio::AudioEngine::kInvalidLoop) {
                 e.loopId = audio.createLoop(e.path, 0.f, ra2::audio::AudioBus::Sfx);
             }
@@ -341,13 +327,33 @@ void SimArenaScriptHost::updateLoops(bool activeMatch, bool paused, float timeSc
                 if (e.threeD) audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, e.baseGain, pitch, 6.f, 55.f);
                 else audio.setLoopState(e.loopId, true, e.baseGain, pitch, 0.5f);
             }
-        } else if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
-            audio.setLoopState(e.loopId, false, 0.f, pitch, 0.5f);
+        } else if (activeMatch && matchOver && e.active && e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+            const bool isMusic = (audio.clipDurationSec(e.path) > ra2::audio::kLongSoundMusicThresholdSec);
+            if (isMusic && e.fadeMult > 0.f) {
+                e.fadeMult = std::max(0.f, e.fadeMult - cdt / kMusicFadeOutSec);
+                const float fadedGain = e.baseGain * e.fadeMult * e.fadeMult;
+                if (e.fadeMult > 0.01f && fadedGain > 1e-3f) {
+                    musicFadingOut = true;
+                    if (e.threeD) audio.setLoop3D(e.loopId, true, {e.pos.x, e.pos.y, e.pos.z}, fadedGain, pitch, 6.f, 55.f);
+                    else audio.setLoopState(e.loopId, true, fadedGain, pitch, 0.5f);
+                } else {
+                    e.fadeMult = 0.f;
+                    audio.setLoopState(e.loopId, false, 0.f, pitch, 0.5f);
+                }
+            } else {
+                audio.setLoopState(e.loopId, false, 0.f, pitch, 0.5f);
+            }
+        } else {
+            e.fadeMult = 1.0f;
+            if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
+                audio.setLoopState(e.loopId, false, 0.f, pitch, 0.5f);
+            }
         }
     }
 }
 
 void SimArenaScriptHost::destroyAll() {
+    musicFadingOut = false;
     for (auto& e : scriptSounds) {
         if (e.loopId != ra2::audio::AudioEngine::kInvalidLoop) {
             audio.destroyLoop(e.loopId);

@@ -55,8 +55,10 @@ struct SimArenaScriptHost final : ra2::script::ArenaScriptHost {
         ra2::audio::AudioEngine::LoopId loopId = ra2::audio::AudioEngine::kInvalidLoop;
         bool active = false;
         float baseGain = 0.55f;
+        float fadeMult = 1.0f;
     };
     std::vector<ScriptSfxEntry> scriptSounds;
+    bool musicFadingOut = false;
     std::vector<PendingScriptDmg> pendingDmg;
     std::vector<PendingScriptZap> pendingZaps;
     std::vector<PendingScriptXtraOp> pendingXtraOps;
@@ -184,6 +186,7 @@ struct SimArenaScriptHost final : ra2::script::ArenaScriptHost {
     void fadeInSound(int handle, int volMb, int ms) override;
     void fadeOutSound(int handle, int ms) override;
     void setSoundVolume(int handle, int volMb, int ms) override;
-    void updateLoops(bool activeMatch, bool paused, float timeScale);
+    void updateLoops(bool activeMatch, bool matchOver, bool paused, float timeScale, float dt);
+    bool isMusicLoopFading() const { return musicFadingOut; }
     void destroyAll();
 };

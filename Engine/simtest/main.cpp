@@ -61,6 +61,8 @@
 #include "chassis_deform.hpp"
 #include "particles.hpp"
 #include "arena_catalog.hpp"
+#include "annihilator.hpp"
+#include "rumble_inspect.hpp"
 #include "crash_dump.hpp"
 
 namespace fs = std::filesystem;
@@ -613,6 +615,7 @@ int main(int argc, char** argv) {
         else if (m == "tabletop" || m == "top") matchType = MatchType::Tabletop;
         else if (m == "koth" || m == "king" || m == "kingofthehill") matchType = MatchType::KingOfTheHill;
         else if (m == "rumble") matchType = MatchType::Rumble;
+        else if (m == "annihilator" || m == "annih" || m == "ahnihilator") matchType = MatchType::Annihilator;
     }
     auto filteredArenaIndices = [&](MatchType mt) {
         std::vector<int> out;
@@ -622,7 +625,7 @@ int main(int argc, char** argv) {
             else if (mt == MatchType::KingOfTheHill && a.hasKingZone) out.push_back(i);
             else if ((mt == MatchType::Deathmatch || mt == MatchType::BattleRoyal || mt == MatchType::TeamMatch) && a.isDeathmatch)
                 out.push_back(i);
-            else if (mt == MatchType::Rumble) out.push_back(i);
+            else if (mt == MatchType::Rumble || mt == MatchType::Annihilator) out.push_back(i);
         }
         if (out.empty()) for (int i = 0; i < static_cast<int>(arenaEntries.size()); ++i) out.push_back(i);
         return out;
@@ -921,11 +924,19 @@ int main(int argc, char** argv) {
     auto loadAllActiveSlots = [&]() {
         const int nSpawns = std::max(1, static_cast<int>(arena.startPoints.size()));
         int nextSp = 0;
+        auto lastSplashT = std::chrono::steady_clock::now();
         for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
             if (slots[i].mode == 0 || slots[i].path.empty()) { unloadGpuParts(slots[i].gpu); slots[i].loaded = false; continue; }
             slots[i].spawn = nextSp++ % nSpawns;
             loadSlot(i);
-            if (!headless && texSplash.id) drawSplashFrame(false);
+            if (!headless && texSplash.id) {
+                const auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration<double, std::milli>(now - lastSplashT).count() >= 100.0 ||
+                    i + 1 == static_cast<int>(slots.size())) {
+                    drawSplashFrame(false);
+                    lastSplashT = now;
+                }
+            }
         }
     };
     auto botClassKeyByPath = [&](const std::string& p) {
@@ -995,6 +1006,8 @@ int main(int argc, char** argv) {
     constexpr int kBotSearchInputId = 90;
     std::string botSearchQuery;
     bool botSearchAutoFocus = false;
+    constexpr int kArenaSearchInputId = 91;
+    std::string arenaSearchQuery;
     int activeSliderId = -1;
     bool quit = false;
     if (botPath.empty()) {
@@ -1163,8 +1176,10 @@ int main(int argc, char** argv) {
         staticCamIdx = 0; watchCamIdx = 0; watchInit = false;
         applyFocus(-1);
     };
+    ra2::AnnihilatorState annih;
     auto applyMatchType = [&](MatchType mt, bool keepArena = false) {
         matchType = mt;
+        annih.clear();
         if (!keepArena && !arenaEntries.empty()) {
             const auto idxs = filteredArenaIndices(mt);
             int curIdx = -1;
@@ -1175,7 +1190,9 @@ int main(int argc, char** argv) {
         int targetCount = 2;
         if (mt == MatchType::Deathmatch) targetCount = 2;
         else if (mt == MatchType::BattleRoyal || mt == MatchType::KingOfTheHill || mt == MatchType::TeamMatch) targetCount = 4;
-        else {
+        else if (mt == MatchType::Annihilator) {
+            targetCount = (cliBots >= 2) ? std::clamp(cliBots, 2, maxRumbleSpawns) : std::min(6, maxRumbleSpawns);
+        } else {
             if (cliBots >= 2) rumbleCount = std::clamp(cliBots, 2, maxRumbleSpawns);
             targetCount = std::clamp(rumbleCount, 2, maxRumbleSpawns);
         }
@@ -1321,6 +1338,8 @@ int main(int argc, char** argv) {
     int winnerSlot = -1;
     ElimReason lastElimReason = ElimReason::None;
     std::vector<std::string> recentElims;
+    int rumbleInspectSlot = -1;
+    Rectangle rumbleInspectRect{0.f, 0.f, 0.f, 0.f};
     static constexpr int kTimeLimits[] = {0, 60, 120, 180, 240, 300, 600, 900, 1200};
     static constexpr const char* kTimeLabels[] = {"No Limit", "1:00", "2:00", "3:00", "4:00", "5:00", "10:00", "15:00", "20:00"};
     int timeLimitIdx = 3;  // 3:00 default
@@ -1358,6 +1377,7 @@ int main(int argc, char** argv) {
     ra2fx::DamagePopupPool dmgPopups;
     ra2fx::ElectricArcPool electricArcs;
     size_t decalFlushCursor = 0;
+    size_t deformFlushCursor = 0;
     float smokeEmitAcc = 0.f;
     float arenaEmitterAcc = 0.f;
     float flameDmgAcc = 0.f;
@@ -3012,6 +3032,7 @@ int main(int argc, char** argv) {
         crowdAudio.destroyAll(audio);
         announcerQueue.clear();
         audio.stopAnnouncer();
+        audio.stopAllClips();
         matchEndAnnounced = false;
         matchEndMusicFailed = false;
         if (!musicPreviewActive && audio.isEnabled() && !audio.currentMusicKey().empty()) {
@@ -3022,6 +3043,7 @@ int main(int argc, char** argv) {
         physics = std::make_unique<ra2::sim::PhysicsWorld>();
         const int nSlots = static_cast<int>(slots.size());
         decalFlushCursor = 0;
+        deformFlushCursor = 0;
         for (Slot& s : slots) {
             if (s.loaded && s.chassisDeform.reset()) flushChassisMesh(s);
             if (s.loaded && !s.bot.components.empty() && !s.bot.components[0].chassisTga.empty() &&
@@ -3054,6 +3076,8 @@ int main(int argc, char** argv) {
         lastZoneMsgT = 0.f;
         matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1; lastElimReason = ElimReason::None; matchElapsed = 0.f;
         recentElims.clear();
+        rumbleInspectSlot = -1;
+        rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
         showControls = false;
         kothSoleKing = -1; kothContested = false; kothScoreAccum = 0.f;
         for (int i = 0; i < nSlots; ++i) {
@@ -3787,6 +3811,11 @@ int main(int argc, char** argv) {
             st.turretZoneIdxs.clear();
             st.ctrlSrimechIdxs.clear();
             st.ctrlWhipIdxs.clear();
+            st.isGrabber = false;
+            st.grabZone.clear();
+            st.grabOpenVal = 1.0f;
+            st.grabCloseVal = -1.0f;
+            st.ctrlGrabIdxs.clear();
             st.aiZoneRules.clear();
             const BotBinding* b = gAi.bindingFor(s.path, s.bot.name);
             if (b) {
@@ -3959,10 +3988,20 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (prof && prof->isGrabber) {
+                st.isGrabber = true;
+                st.grabOpenVal = prof->grabOpenVal;
+                st.grabCloseVal = prof->grabCloseVal;
+                std::string zn = b ? b->zone : "";
+                if (zn.empty() && b && b->extra.find("zone") != b->extra.end()) zn = b->extra.find("zone")->second;
+                if (zn.empty() && !prof->grabZone.empty()) zn = prof->grabZone;
+                st.grabZone = zn.empty() ? "squeeze" : lower(zn);
+                for (const std::string& ch : prof->grabChannels) ctrlMatchIdx(ch, st.ctrlGrabIdxs);
+            }
             if (!st.hasAiDrive && st.dropBody != ra2::sim::kInvalidBody &&
                 (!st.ctrlSpinIdxs.empty() || !st.ctrlFireIdxs.empty() ||
-                 !st.ctrlAlwaysOnIdxs.empty() || !st.turretServoCtrlIdxs.empty() ||
-                 !st.turretFireCtrlIdxs.empty())) {
+                 !st.ctrlAlwaysOnIdxs.empty() || !st.ctrlGrabIdxs.empty() ||
+                 !st.turretServoCtrlIdxs.empty() || !st.turretFireCtrlIdxs.empty())) {
                 st.hasAiDrive = true;
             }
             if (st.isJudge) {
@@ -4069,6 +4108,17 @@ int main(int argc, char** argv) {
                     for (size_t ti = 0; ti < st.pokerTriggers.size(); ++ti) {
                         if (st.pokerTriggers[ti] == ctlName) { afl.trigOrder = static_cast<int>(ti); break; }
                     }
+                    const bool inSrimech = std::find(st.ctrlSrimechIdxs.begin(), st.ctrlSrimechIdxs.end(), idx) != st.ctrlSrimechIdxs.end();
+                    const bool inFire = std::find(st.ctrlFireIdxs.begin(), st.ctrlFireIdxs.end(), idx) != st.ctrlFireIdxs.end();
+                    bool inZoneRule = false;
+                    for (const auto& zr : st.aiZoneRules) {
+                        if (std::find(zr.ctrlIdxs.begin(), zr.ctrlIdxs.end(), idx) != zr.ctrlIdxs.end()) {
+                            inZoneRule = true;
+                            break;
+                        }
+                    }
+                    afl.isSrimechOnly = (inSrimech && !inFire && !inZoneRule &&
+                                         (st.isGrabber || ctlName == "srimech" || ctlName == "srm"));
                 }
                 st.aiFireLinks.push_back(std::move(afl));
             }
@@ -4112,10 +4162,43 @@ int main(int argc, char** argv) {
             if (!flav.empty()) {
                 announcerQueue.enqueue(pickAudioVariant(flav), ra2::audio::AnnouncerPriority::Normal, 0.88f, 6.0f, false);
             }
-        } else {
+        } else if (!(headless || !shot.empty() || dropShot || benchSecs > 0.f)) {
             beginMatchCountdown(false);
         }
         if (benchProf.enabled) benchProf.startDropMs = benchDeltaMs(tDrop0, std::chrono::steady_clock::now());
+    };
+    auto loadAnnihilatorRoundSlots = [&]() {
+        const int nSpawns = std::max(1, static_cast<int>(arena.startPoints.size()));
+        int nextSp = 0;
+        for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
+            if (!annih.isActive(i) || slots[i].mode == 0 || slots[i].path.empty()) {
+                unloadGpuParts(slots[i].gpu);
+                slots[i].chassisDeform.clear();
+                slots[i].chassisDecals.clear();
+                slots[i].chassisGpuIdx = -1;
+                slots[i].loaded = false;
+                continue;
+            }
+            slots[i].spawn = nextSp++ % nSpawns;
+            loadSlot(i);
+            if (!headless && texSplash.id) drawSplashFrame(false);
+        }
+        if (!annih.isActive(0)) {
+            applyFocus(-1);
+        }
+    };
+    auto startAnnihilatorTournament = [&]() {
+        loadAllActiveSlots();
+        std::vector<bool> loadedMask(slots.size(), false);
+        for (size_t i = 0; i < slots.size(); ++i) loadedMask[i] = slots[i].loaded;
+        annih.startTournament(loadedMask);
+        startDrop();
+    };
+    auto advanceAnnihilatorRound = [&]() {
+        annih.beginNextRound();
+        loadAnnihilatorRoundSlots();
+        startDrop();
+        if (matchPhase == MatchPhase::Intro) beginMatchCountdown(false);
     };
     // Sets every driven axle of a bot from its precompiled control links (zero heap allocations).
     auto evalPairLinks = [&](const Drive& d, const std::vector<float>& signal, std::uint8_t rolePos, std::uint8_t roleNeg) {
@@ -4476,7 +4559,7 @@ int main(int argc, char** argv) {
                 }
                 if (view == 1) continue;
             } else view = 0;
-            enemies.push_back({j, {ej.px, ej.pz}, ej.isHuman, ej.py});
+            enemies.push_back({j, {ej.px, ej.pz}, ej.isHuman, ej.py, {ej.vx, ej.vz}});
         }
         botai::KothInfo kothInfo;
         const botai::KothInfo* kothPtr = nullptr;
@@ -4504,6 +4587,23 @@ int main(int argc, char** argv) {
         if (st.invertReverseSpin && sense.inverted) spinVal = -1.f;
         for (int idx : st.ctrlSpinIdxs) out[idx] = spinVal;
         for (int idx : st.ctrlWhipIdxs) out[idx] = bo.whipAnalog;
+        if (st.isGrabber && !st.ctrlGrabIdxs.empty()) {
+            bool grabOcc = false;
+            bool hasMatchingGrabZone = false;
+            for (size_t zi = 0; zi < s.zones.size() && zi < st.botZoneIds.size(); ++zi) {
+                if (lower(s.zones[zi].name) == st.grabZone) {
+                    hasMatchingGrabZone = true;
+                    if (hasLiveTargetInZone(st.botZoneIds[zi])) { grabOcc = true; break; }
+                }
+            }
+            if (!hasMatchingGrabZone) {
+                for (auto zid : st.botZoneIds) {
+                    if (hasLiveTargetInZone(zid)) { grabOcc = true; break; }
+                }
+            }
+            const float grabVal = grabOcc ? st.grabCloseVal : st.grabOpenVal;
+            for (int idx : st.ctrlGrabIdxs) out[idx] = grabVal;
+        }
         for (int idx : st.ctrlAlwaysOnIdxs) out[idx] = 1.f;
         if (bo.selfRight) {
             for (int idx : st.ctrlSrimechIdxs) out[idx] = 1.f;
@@ -4628,7 +4728,7 @@ int main(int argc, char** argv) {
                     if (hasLiveTargetInZone(st.botZoneIds[zi])) { matchingOcc = true; break; }
                 }
             }
-            const bool shouldFire = bo.selfRight || (afl.hasMatchingZone ? matchingOcc : bo.fire);
+            const bool shouldFire = bo.selfRight || (!afl.isSrimechOnly && (afl.hasMatchingZone ? matchingOcc : bo.fire));
             reqs[nReqs++] = {afl.comp, afl.idx, afl.trigOrder, shouldFire};
         }
         auto isCompIdle = [&](int comp) {
@@ -5320,8 +5420,10 @@ int main(int argc, char** argv) {
         if (!physics) return;
         const auto impacts = physics->drainImpacts();
         if (matchOver || impacts.empty()) return;
-        std::vector<std::pair<int, int>> pendingFractures;
-        std::vector<std::uint8_t> degradeDirtyBots(sim.size(), 0);
+        static thread_local std::vector<std::pair<int, int>> pendingFractures;
+        pendingFractures.clear();
+        static thread_local std::vector<std::uint8_t> degradeDirtyBots;
+        degradeDirtyBots.assign(sim.size(), 0);
         struct PendingImpactSfx {
             std::string clip;
             Vec3 pos{};
@@ -5331,7 +5433,8 @@ int main(int argc, char** argv) {
             float maxDist = 55.f;
             float priority = 0.f;
         };
-        std::vector<PendingImpactSfx> pendingImpactSfx;
+        static thread_local std::vector<PendingImpactSfx> pendingImpactSfx;
+        pendingImpactSfx.clear();
         const bool liveArenaSim = (screen == Scr::Match ||
                                    (screen == Scr::Workshop && ws.tab == WorkshopState::Tab::TestRobot && ws.testActive));
         const bool playCombatAudio = audio.isEnabled() && liveArenaSim && !showControls;
@@ -5772,6 +5875,41 @@ int main(int argc, char** argv) {
                 kothScoreAccum = 0.f;
             }
         }
+        if (matchType == MatchType::Annihilator && annih.active) {
+            const float effectiveTimeLimit = headless ? headlessTimeLimit : static_cast<float>(kTimeLimits[timeLimitIdx]);
+            std::vector<ra2::AnnihilatorCompetitorSnap> snaps;
+            snaps.reserve(slots.size());
+            for (int k = 0; k < static_cast<int>(slots.size()) && k < static_cast<int>(sim.size()); ++k) {
+                if (!slots[k].loaded || !annih.isActive(k)) continue;
+                ra2::AnnihilatorCompetitorSnap sn;
+                sn.slot = k;
+                sn.name = slots[k].bot.name;
+                sn.eliminated = sim[k].eliminated;
+                sn.elimReasonCode = static_cast<int>(sim[k].elimReason);
+                sn.points = sim[k].combat.matchPoints();
+                const float cMax = sim[k].combat.chassisMaxHp();
+                sn.chassisHpFrac = (cMax > 0.f) ? std::clamp(sim[k].combat.chassisHp() / cMax, 0.f, 1.f) : 0.f;
+                float sumCur = 0.f, sumMax = 0.f;
+                for (const auto& cp : sim[k].combat.comps) {
+                    sumCur += std::max(0.f, cp.curHp);
+                    sumMax += std::max(0.f, cp.maxHp);
+                }
+                sn.totalHpFrac = (sumMax > 0.f) ? std::clamp(sumCur / sumMax, 0.f, 1.f) : sn.chassisHpFrac;
+                snaps.push_back(std::move(sn));
+            }
+            const bool clockExpired = (effectiveTimeLimit > 0.f && matchElapsed >= effectiveTimeLimit - 1e-3f);
+            std::string reason;
+            const int elimSlot = annih.pickEliminatedSlot(snaps, clockExpired, reason);
+            if (elimSlot >= 0) {
+                int elimPts = 0;
+                for (const auto& sn : snaps) if (sn.slot == elimSlot) { elimPts = sn.points; break; }
+                annih.finishRound(elimSlot, slots[elimSlot].bot.name, reason, elimPts);
+                matchOver = true;
+                timeUp = clockExpired;
+                winnerSlot = annih.tournamentOver ? annih.championSlot : -1;
+            }
+            return;
+        }
         int loadedCount = 0, aliveCount = 0, lastAlive = -1;
         int aliveTeams[2] = {0, 0}, firstAliveTeamSlot[2] = {-1, -1};
         for (int k = 0; k < static_cast<int>(slots.size()); ++k) {
@@ -5799,17 +5937,6 @@ int main(int argc, char** argv) {
             return;
         }
         const float effectiveTimeLimit = headless ? headlessTimeLimit : static_cast<float>(kTimeLimits[timeLimitIdx]);
-        if (!headless && effectiveTimeLimit > 0.f && audio.isEnabled() && screen == Scr::Match) {
-            if (matchElapsed >= effectiveTimeLimit - 1e-3f) {
-                audio.play2D("sounds\\match_countdown_high.wav", 0.85f, 1.0f);
-            } else {
-                const int rem = static_cast<int>(std::ceil(effectiveTimeLimit - matchElapsed));
-                if (rem >= 1 && rem <= 10 && rem != crowdAudio.lastCountdownSec) {
-                    crowdAudio.lastCountdownSec = rem;
-                    audio.play2D("sounds\\match_countdown.wav", 0.72f, 1.0f);
-                }
-            }
-        }
         if (effectiveTimeLimit > 0.f && matchElapsed >= effectiveTimeLimit - 1e-3f) {
             matchOver = true;
             timeUp = true;
@@ -5888,6 +6015,79 @@ int main(int argc, char** argv) {
             size_t loadedBots = 0;
             for (const Slot& sl : slots) if (sl.loaded) ++loadedBots;
             for (int r = 0; r < nRuns; ++r) {
+                if (matchType == MatchType::Annihilator) {
+                    startAnnihilatorTournament();
+                    while (true) {
+                        int runSteps = 0;
+                        int runNanBodies = 0;
+                        float runMaxSpeed = 0.f;
+                        size_t roundLoaded = 0;
+                        for (const Slot& sl : slots) if (sl.loaded) ++roundLoaded;
+                        for (int i = 0; i < totalSteps; ++i) {
+                            if (autoDrive) {
+                                for (size_t k = 0; k < slots.size(); ++k)
+                                    if (!sim[k].drives.empty()) applyDrive(static_cast<int>(k), sim[k].eliminated ? kZeroSignals : autoSignals(static_cast<int>(k)));
+                            } else if (runAi) {
+                                stepAiBatch(stepDt, false);
+                            }
+                            physics->advance(stepDt);
+                            processCombatImpacts();
+                            logBurstTransitions();
+                            logPistonTransitions();
+                            pollZones();
+                            if (arenaScript.isLoaded()) arenaScript.step(stepDt);
+                            drainScriptEffects();
+                            stepMatchRules(stepDt);
+                            ++runSteps;
+                            const bool doneStep = (i + 1 == totalSteps) || matchOver;
+                            if ((i % 24 == 0) || doneStep) {
+                                for (size_t k = 0; k < sim.size(); ++k) {
+                                    for (ra2::sim::BodyId bid : sim[k].simBodies) {
+                                        if (bid == ra2::sim::kInvalidBody) continue;
+                                        const auto bp = physics->position(bid);
+                                        const auto bv = physics->linearVelocity(bid);
+                                        if (!std::isfinite(bp.x) || !std::isfinite(bp.y) || !std::isfinite(bp.z) ||
+                                            !std::isfinite(bv.x) || !std::isfinite(bv.y) || !std::isfinite(bv.z)) {
+                                            ++runNanBodies;
+                                        } else {
+                                            const float spd = std::sqrt(bv.x * bv.x + bv.y * bv.y + bv.z * bv.z);
+                                            if (spd > runMaxSpeed) runMaxSpeed = spd;
+                                        }
+                                    }
+                                }
+                            }
+                            if (matchOver) break;
+                        }
+                        totalNanBodies += runNanBodies;
+                        std::fprintf(stderr, "[SOAK] arena=%s bots=%zu secs=%.1f steps=%d nanBodies=%d maxSpeed=%.2f\n",
+                                     arenaPath.c_str(), roundLoaded, static_cast<float>(runSteps) * stepDt, runSteps,
+                                     runNanBodies, runMaxSpeed);
+                        if (annih.roundOver) {
+                            std::fprintf(stderr, "[ANNIHILATOR] round=%d/%d eliminated=slot%d(%s) reason=\"%s\" pts=%d remain=%d\n",
+                                         annih.round, annih.totalRounds(), annih.lastElimSlot + 1,
+                                         annih.lastElimName.c_str(), annih.lastElimReason.c_str(),
+                                         annih.lastElimPoints, annih.activeCount());
+                        } else {
+                            break;
+                        }
+                        if (annih.tournamentOver) {
+                            const char* champName = (annih.championSlot >= 0 && annih.championSlot < static_cast<int>(slots.size()))
+                                                        ? slots[annih.championSlot].bot.name.c_str() : "draw";
+                            std::fprintf(stderr, "[ANNIHILATOR] champion=slot%d(%s) rounds=%d\n",
+                                         annih.championSlot + 1, champName, annih.round);
+                            if (winnerSlot >= 0) ++wins[winnerSlot];
+                            else ++draws;
+                            std::fprintf(stdout, "run %d/%d: winner=%d name=\"%s\" reason=annihilator elapsed=%.2fs\n",
+                                         r + 1, nRuns, winnerSlot >= 0 ? (winnerSlot + 1) : 0, champName, matchElapsed);
+                            if (outFile)
+                                std::fprintf(outFile, "run %d/%d: winner=%d name=\"%s\" reason=annihilator elapsed=%.2fs\n",
+                                             r + 1, nRuns, winnerSlot >= 0 ? (winnerSlot + 1) : 0, champName, matchElapsed);
+                            break;
+                        }
+                        advanceAnnihilatorRound();
+                    }
+                    continue;
+                }
                 startDrop();
                 int runSteps = 0;
                 int runNanBodies = 0;
@@ -6004,6 +6204,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "\n");
                 }
             if (headless) return (totalNanBodies > 0) ? 1 : 0;
+        } else if (matchType == MatchType::Annihilator) {
+            startAnnihilatorTournament();
         } else startDrop();
         if (headless) return 0;
     }
@@ -6308,6 +6510,7 @@ int main(int argc, char** argv) {
         crowdAudio.destroyAll(audio);
         announcerQueue.clear();
         audio.stopAnnouncer();
+        audio.stopAllClips();
         physics.reset();
         debrisBodies.clear();
         particles.clear();
@@ -6369,10 +6572,13 @@ int main(int argc, char** argv) {
         const Rectangle testVpRect{18.f, 114.f, sw - 36.f, std::max(320.f, sh - 186.f)};
         const bool playerControlled = !slots.empty() && slots[0].loaded && !slots[0].isAi && !autoDrive;
         const bool playerActive = playerControlled && (sim.empty() || !sim[0].eliminated);
+        const bool overRumbleInspect = (screen == Scr::Match && rumbleInspectSlot >= 0 &&
+                                        rumbleInspectRect.width > 0.f &&
+                                        CheckCollisionPointRec(mouse, rumbleInspectRect));
         if (screen == Scr::Match && !showControls && !showPauseMenu && !showOptions) {
             if (camMode == CamMode::Orbit) {
                 dist = std::clamp(dist - wheel * (focus < 0 ? 0.75f : 0.25f), 0.8f, 60.f);
-                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overRumbleInspect) {
                     Vector2 d = GetMouseDelta();
                     yaw -= d.x * 0.4f; pitch = std::clamp(pitch + d.y * 0.4f, -10.f, 89.f);
                     autoOrbit = false;
@@ -6381,7 +6587,7 @@ int main(int argc, char** argv) {
                 if (std::abs(wheel) > 1e-6f) {
                     driverCam.userZoomScale = std::clamp(driverCam.userZoomScale - wheel * 0.08f, 0.65f, 2.2f);
                 }
-                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overRumbleInspect) {
                     Vector2 d = GetMouseDelta();
                     driverCam.applyOrbitDrag(d.x, d.y);
                 }
@@ -6449,9 +6655,13 @@ int main(int argc, char** argv) {
                         crowdAudio.destroyAll(audio);
                         announcerQueue.clear();
                         audio.stopAnnouncer();
+                        audio.stopClip("sounds\\match_countdown.wav");
+                        audio.stopClip("sounds\\match_countdown_high.wav");
                         matchPhase = MatchPhase::Fighting;
                         physics.reset();
-                    } else startDrop();
+                    } else if (matchType == MatchType::Annihilator) {
+            startAnnihilatorTournament();
+        } else startDrop();
                 }
                 if (debugKeyPressed(KEY_MINUS) || debugKeyPressed(KEY_KP_SUBTRACT) || debugKeyPressed(KEY_LEFT_BRACKET))
                     timeScaleIdx = std::max(0, timeScaleIdx - 1);
@@ -6565,7 +6775,13 @@ int main(int argc, char** argv) {
                     } else {
                         closeBotPicker();
                     }
+                } else if (setupTab == SetupTab::Arena && !arenaSearchQuery.empty()) {
+                    arenaSearchQuery.clear();
+                    arenaScroll = 0.f;
+                } else if (setupTab == SetupTab::Arena && activeTextInputId == kArenaSearchInputId) {
+                    activeTextInputId = -1;
                 } else {
+                    if (activeTextInputId == kArenaSearchInputId) activeTextInputId = -1;
                     beginMenuTransition([&]() { screen = Scr::Main; });
                 }
             } else if (screen == Scr::TeamSelect && IsKeyPressed(KEY_ESCAPE)) {
@@ -6669,6 +6885,8 @@ int main(int argc, char** argv) {
             announcerQueue.clear();
             audio.stopAnnouncer();
             matchPhase = MatchPhase::Fighting;
+            rumbleInspectSlot = -1;
+            rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
             physics.reset();
         }
         if (physics && !matchPaused) {
@@ -6704,14 +6922,14 @@ int main(int argc, char** argv) {
                 const int sec = static_cast<int>(std::ceil(countdownRem));
                 if (sec >= 1 && sec <= 3 && sec != countdownLastSec) {
                     countdownLastSec = sec;
-                    if (audio.isEnabled()) audio.play2D("sounds\\match_countdown.wav", 0.78f, 1.0f);
+                    if (audio.isEnabled()) audio.play2DNoOverlap("sounds\\match_countdown.wav", 0.78f, 1.0f);
                 }
                 if (countdownRem <= 0.f) {
                     matchPhase = MatchPhase::Fighting;
                     countdownRem = 0.f;
                     if (arenaScript.isLoaded()) arenaScript.activate(true);
                     if (audio.isEnabled()) {
-                        audio.play2D("sounds\\match_countdown_high.wav", 0.88f, 1.0f);
+                        audio.play2DNoOverlap("sounds\\match_countdown_high.wav", 0.88f, 1.0f);
                         announcerQueue.enqueue(pickAudioVariant(ra2::audio::beginLines()),
                                                ra2::audio::AnnouncerPriority::High, 0.92f, 4.0f, true);
                     }
@@ -6755,13 +6973,20 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!headless) {
-                    for (Slot& s : slots) {
-                        if (s.loaded && s.chassisDeform.dirty) flushChassisMesh(s);
-                    }
                     if (!slots.empty()) {
+                        constexpr int kMaxDeformUploadsPerFrame = 8;
+                        int defUploaded = 0;
+                        const size_t nSl = slots.size();
+                        for (size_t off = 0; off < nSl && defUploaded < kMaxDeformUploadsPerFrame; ++off) {
+                            const size_t idx = (deformFlushCursor + off) % nSl;
+                            if (slots[idx].loaded && slots[idx].chassisDeform.dirty) {
+                                flushChassisMesh(slots[idx]);
+                                ++defUploaded;
+                                deformFlushCursor = (idx + 1) % nSl;
+                            }
+                        }
                         constexpr int kMaxDecalUploadsPerFrame = 10;
                         int uploaded = 0;
-                        const size_t nSl = slots.size();
                         for (size_t off = 0; off < nSl && uploaded < kMaxDecalUploadsPerFrame; ++off) {
                             const size_t idx = (decalFlushCursor + off) % nSl;
                             if (slots[idx].loaded && slots[idx].chassisDecals.dirty) {
@@ -6883,6 +7108,13 @@ int main(int argc, char** argv) {
                 }
                 if (inTestRobot && !sim.empty()) sim[0].combat.stepHudBlinks(simDt, sim[0].eliminated);
                 if (benchProf.enabled) benchProf.curRulesMs += benchDeltaMs(tRules0, std::chrono::steady_clock::now());
+            }
+        }
+        if (screen == Scr::Match && matchType == MatchType::Annihilator && annih.active &&
+            annih.roundOver && !annih.tournamentOver && !showPauseMenu && !showOptions) {
+            annih.nextRoundCountdown -= std::min(dt, 0.1f);
+            if (annih.nextRoundCountdown <= 0.f) {
+                advanceAnnihilatorRound();
             }
         }
         const auto tPose0 = benchProf.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -7319,7 +7551,7 @@ int main(int argc, char** argv) {
             stopAllCheatbotAudio();
         }
         arenaScriptHost.updateLoops(screen == Scr::Match && matchPhase == MatchPhase::Fighting,
-                                    matchPaused, kTimeScales[timeScaleIdx]);
+                                    matchOver, matchPaused, kTimeScales[timeScaleIdx], dt);
         crowdAudio.update(dt, audio,
                           physics != nullptr && screen == Scr::Match && !matchPaused && matchPhase == MatchPhase::Fighting,
                           matchOver);
@@ -7349,7 +7581,8 @@ int main(int argc, char** argv) {
                                     screen == Scr::TeamSelect || screen == Scr::TeamHQ ||
                                     (screen == Scr::Workshop && !inTestRobot));
             const bool wantMenuMusic = isMenuScr && !(showOptions && optionsTab == 1) && !ra2Cfg.musicMuted;
-            const bool wantMatchEndMusic = (screen == Scr::Match && matchOver && !(showOptions && optionsTab == 1) && !ra2Cfg.musicMuted);
+            const bool wantMatchEndMusic = (screen == Scr::Match && matchOver && !arenaScriptHost.isMusicLoopFading() &&
+                                            !(showOptions && optionsTab == 1) && !ra2Cfg.musicMuted);
             if (screen != Scr::Match || !matchOver) matchEndMusicFailed = false;
             if (wantMenuMusic) {
                 static const std::string kMainUi = "Main UI";
@@ -7668,8 +7901,10 @@ int main(int argc, char** argv) {
             std::sort(transScratch.begin(), transScratch.end(), [](const TransRenderItem& a, const TransRenderItem& b) {
                 return a.camDistSq > b.camDistSq;
             });
+            bool inAdditive = false;
             for (const auto& item : transScratch) {
                 if (item.debrisIdx >= 0 && physics) {
+                    if (inAdditive) { EndBlendMode(); BeginBlendMode(BLEND_ALPHA); inAdditive = false; }
                     const DebrisBody& db = debrisBodies[item.debrisIdx];
                     const DebrisPartRef& pr = db.parts[item.debrisPartIdx];
                     float dMf[16];
@@ -7684,14 +7919,17 @@ int main(int argc, char** argv) {
                 } else {
                     const int gi = (item.slotIdx >= 0) ? static_cast<int>(item.g - slots[item.slotIdx].gpu.data()) : -1;
                     setPartUniforms(*item.g);
-                    if (item.g->additive) {
-                        BeginBlendMode(BLEND_ADDITIVE);
-                        drawPartIdx(*item.g, gi, item.slotIdx, WHITE);
+                    if (item.g->additive != inAdditive) {
                         EndBlendMode();
-                    } else {
-                        drawPartIdx(*item.g, gi, item.slotIdx, WHITE);
+                        BeginBlendMode(item.g->additive ? BLEND_ADDITIVE : BLEND_ALPHA);
+                        inAdditive = item.g->additive;
                     }
+                    drawPartIdx(*item.g, gi, item.slotIdx, WHITE);
                 }
+            }
+            if (inAdditive) {
+                EndBlendMode();
+                BeginBlendMode(BLEND_ALPHA);
             }
             if (!headless && ra2Cfg.graphicEffects &&
                 (particles.count() > 0 || electricArcs.count() > 0 ||
@@ -8128,19 +8366,22 @@ int main(int argc, char** argv) {
             }
             DrawRectangleRec(box, Color{20, 22, 26, 130});
             DrawRectangleLinesEx(box, 1.f, Color{155, 160, 168, 255});
+            if (setupTab != SetupTab::Arena && activeTextInputId == kArenaSearchInputId) {
+                activeTextInputId = -1;
+            }
 
             if (setupTab == SetupTab::GameSettings) {
                 const float areaX = box.x + 22.f, areaW = box.width - 44.f, areaY = box.y + 18.f;
                 const float cardsH = std::max(220.f, box.height * 0.62f);
-                const float gapX = 18.f, gapY = 14.f;
-                const float cw = (areaW - gapX * 2.f) / 3.f;
+                const float gapX = 12.f, gapY = 12.f;
+                const float cw = (areaW - gapX * 3.f) / 4.f;
                 const float ch = (cardsH - gapY) / 2.f;
-                static constexpr MatchType kModes[6] = {
+                static constexpr MatchType kModes[7] = {
                     MatchType::Deathmatch, MatchType::BattleRoyal, MatchType::TeamMatch,
-                    MatchType::Tabletop, MatchType::KingOfTheHill, MatchType::Rumble
+                    MatchType::Tabletop, MatchType::KingOfTheHill, MatchType::Rumble, MatchType::Annihilator
                 };
-                for (int i = 0; i < 6; ++i) {
-                    const int col = i % 3, row = i / 3;
+                for (int i = 0; i < 7; ++i) {
+                    const int col = i % 4, row = i / 4;
                     const Rectangle card{areaX + col * (cw + gapX), areaY + row * (ch + gapY), cw, ch};
                     const bool sel = (matchType == kModes[i]);
                     const bool hov = !gUiInputBlocked && CheckCollisionPointRec(mouse, card);
@@ -8148,23 +8389,40 @@ int main(int argc, char** argv) {
                         const Color tint = sel ? WHITE : hov ? Color{235, 235, 245, 215} : Color{255, 255, 255, 115};
                         DrawTexturePro(texModeCard[i], {0, 0, static_cast<float>(texModeCard[i].width), static_cast<float>(texModeCard[i].height)},
                                        card, {0, 0}, 0.f, tint);
-                    } else {
+                    } else if (i == 5) {
                         const Color bg = sel ? Color{78, 32, 32, 235} : hov ? Color{54, 42, 46, 220} : Color{32, 34, 40, 200};
                         DrawRectangleRec(card, bg);
                         DrawRectangle(static_cast<int>(card.x) + 4, static_cast<int>(card.y) + 4,
                                       static_cast<int>(card.width) - 8, static_cast<int>(card.height) - 8, Color{0, 0, 0, 70});
                         const char* rt = "RUMBLE";
-                        const char* rs1 = "Unlimited robots! Unlimited carnage!";
-                        const char* rs2 = TextFormat("Up to %d spawns in arena", maxRumbleSpawns);
-                        const char* rs3 = "(No graphic yet - placeholder)";
-                        drawTextOutlined(rt, static_cast<int>(card.x + (card.width - MeasureText(rt, 30)) * 0.5f),
-                                         static_cast<int>(card.y + card.height * 0.24f), 30, sel ? GOLD : ORANGE);
-                        drawTextOutlined(rs1, static_cast<int>(card.x + (card.width - MeasureText(rs1, 14)) * 0.5f),
-                                         static_cast<int>(card.y + card.height * 0.52f), 14, sel ? WHITE : LIGHTGRAY);
-                        drawTextOutlined(rs2, static_cast<int>(card.x + (card.width - MeasureText(rs2, 13)) * 0.5f),
-                                         static_cast<int>(card.y + card.height * 0.67f), 13, SKYBLUE);
+                        const char* rs1 = "Unlimited robots!";
+                        const char* rs2 = TextFormat("Up to %d spawns", maxRumbleSpawns);
+                        const char* rs3 = "(No graphic yet)";
+                        drawTextOutlined(rt, static_cast<int>(card.x + (card.width - MeasureText(rt, 22)) * 0.5f),
+                                         static_cast<int>(card.y + card.height * 0.22f), 22, sel ? GOLD : ORANGE);
+                        drawTextOutlined(rs1, static_cast<int>(card.x + (card.width - MeasureText(rs1, 12)) * 0.5f),
+                                         static_cast<int>(card.y + card.height * 0.50f), 12, sel ? WHITE : LIGHTGRAY);
+                        drawTextOutlined(rs2, static_cast<int>(card.x + (card.width - MeasureText(rs2, 12)) * 0.5f),
+                                         static_cast<int>(card.y + card.height * 0.66f), 12, SKYBLUE);
+                        drawTextOutlined(rs3, static_cast<int>(card.x + (card.width - MeasureText(rs3, 10)) * 0.5f),
+                                         static_cast<int>(card.y + card.height * 0.81f), 10, GRAY);
+                    } else {
+                        const Color bg = sel ? Color{68, 28, 78, 235} : hov ? Color{48, 36, 56, 220} : Color{30, 28, 40, 200};
+                        DrawRectangleRec(card, bg);
+                        DrawRectangle(static_cast<int>(card.x) + 4, static_cast<int>(card.y) + 4,
+                                      static_cast<int>(card.width) - 8, static_cast<int>(card.height) - 8, Color{0, 0, 0, 70});
+                        const char* rt = "ANNIHILATOR";
+                        const char* rs1 = "6 bots, 1 cut per round";
+                        const char* rs2 = "6 -> 5 -> 4 -> 3 -> 2 -> 1";
+                        const char* rs3 = "Damage resets each round";
+                        drawTextOutlined(rt, static_cast<int>(card.x + (card.width - MeasureText(rt, 21)) * 0.5f),
+                                         static_cast<int>(card.y + card.height * 0.22f), 21, sel ? GOLD : Color{230, 145, 255, 255});
+                        drawTextOutlined(rs1, static_cast<int>(card.x + (card.width - MeasureText(rs1, 12)) * 0.5f),
+                                         static_cast<int>(card.y + card.height * 0.50f), 12, sel ? WHITE : LIGHTGRAY);
+                        drawTextOutlined(rs2, static_cast<int>(card.x + (card.width - MeasureText(rs2, 12)) * 0.5f),
+                                         static_cast<int>(card.y + card.height * 0.66f), 12, SKYBLUE);
                         drawTextOutlined(rs3, static_cast<int>(card.x + (card.width - MeasureText(rs3, 11)) * 0.5f),
-                                         static_cast<int>(card.y + card.height * 0.81f), 11, GRAY);
+                                         static_cast<int>(card.y + card.height * 0.81f), 11, Color{190, 195, 205, 220});
                     }
                     DrawRectangleLinesEx(card, sel ? 2.f : 1.f, sel ? Color{190, 175, 255, 255} : Color{90, 94, 102, 220});
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) applyMatchType(kModes[i]);
@@ -8247,7 +8505,20 @@ int main(int argc, char** argv) {
                     refreshRandoms();
                 }
 
-                if (matchType == MatchType::KingOfTheHill) {
+                if (matchType == MatchType::Annihilator) {
+                    const float rx = areaX + 330.f;
+                    drawTextOutlined("Round Time Limit (lowest score cut at 0:00)",
+                                     static_cast<int>(rx), static_cast<int>(optY + 6.f), 14, SKYBLUE);
+                    drawTextOutlined("Clearance Radius:", static_cast<int>(rx), static_cast<int>(optY + 38.f), 16, WHITE);
+                    const Rectangle cRect{rx + 152.f, optY + 34.f, std::max(140.f, areaX + areaW - (rx + 230.f)), 26.f};
+                    if (uiIntSlider(cRect, rumbleClearanceTenths, kMinRumbleClearanceTenths, kMaxRumbleClearanceTenths, activeSliderId, 5, texSlider)) {
+                        rumbleClearanceRadius = rumbleClearanceTenths * 0.1f;
+                        rebuildRumbleSpawns();
+                        clampRumbleSlots();
+                    }
+                    drawTextOutlined(TextFormat("%.1fm", rumbleClearanceRadius),
+                                     static_cast<int>(cRect.x + cRect.width + 10.f), static_cast<int>(optY + 38.f), 16, SKYBLUE);
+                } else if (matchType == MatchType::KingOfTheHill) {
                     const float rx = areaX + 340.f;
                     drawTextOutlined("Point Limit:", static_cast<int>(rx), static_cast<int>(optY + 4.f), 16, WHITE);
                     if (uiRa2Button({rx + 106.f, optY, 26.f, 26.f}, "<", false, true, 15)) kothLimitIdx = (kothLimitIdx + 4) % 5;
@@ -8281,15 +8552,41 @@ int main(int argc, char** argv) {
                     if (samePath(arenaEntries[i].path, arenaPath)) { curArenaIdx = i; break; }
                 const float padX = 24.f, padY = 26.f;
                 const float listW = std::clamp(box.width * 0.36f, 240.f, 360.f);
-                const float listH = std::max(200.f, box.height - 135.f);
-                const Rectangle listRect{box.x + padX, box.y + padY, listW, listH};
-                const int clickedA = uiArenaList(listRect, arenaEntries, aIndices, curArenaIdx, arenaScroll);
+                const bool hasArenaQuery = !arenaSearchQuery.empty();
+                drawTextOutlined("Search:", static_cast<int>(box.x + padX), static_cast<int>(box.y + padY + 6.f), 14, LIGHTGRAY);
+                const float searchX = box.x + padX + 58.f;
+                const float searchW = std::max(80.f, listW - 58.f - (hasArenaQuery ? 28.f : 0.f));
+                if (uiTextInput({searchX, box.y + padY, searchW, 26.f}, arenaSearchQuery, activeTextInputId,
+                                kArenaSearchInputId, 48, "Filter arenas...", false, WHITE, 15, !gUiInputBlocked)) {
+                    arenaScroll = 0.f;
+                }
+                if (hasArenaQuery && uiRa2Button({box.x + padX + listW - 24.f, box.y + padY, 24.f, 26.f}, "X", false, true, 14)) {
+                    arenaSearchQuery.clear();
+                    arenaScroll = 0.f;
+                    activeTextInputId = kArenaSearchInputId;
+                }
+                std::vector<int> shownIndices;
+                shownIndices.reserve(aIndices.size());
+                for (int idx : aIndices) {
+                    if (ra2::matchesArenaSearch(arenaEntries[idx], arenaSearchQuery)) shownIndices.push_back(idx);
+                }
+                const float listH = std::max(180.f, box.height - 169.f);
+                const Rectangle listRect{box.x + padX, box.y + padY + 34.f, listW, listH};
+                const int clickedA = uiArenaList(listRect, arenaEntries, shownIndices, curArenaIdx, arenaScroll);
                 if (clickedA >= 0) setArena(clickedA);
+                if (shownIndices.empty() && hasArenaQuery) {
+                    drawTextOutlined("No matching arenas", static_cast<int>(listRect.x) + 12, static_cast<int>(listRect.y) + 12, 15, GRAY);
+                }
 
                 const bool prevHaz = hazardsEnabled;
                 uiCheckbox({listRect.x, listRect.y + listRect.height + 16.f, 180.f, 22.f}, "Hazards enabled",
                            hazardsEnabled, texChkOn, texChkOff, 16);
                 if (hazardsEnabled != prevHaz) { buildArenaNavAndSpawns(); clampRumbleSlots(); }
+                if (hasArenaQuery) {
+                    const char* cntTxt = TextFormat("%zu / %zu", shownIndices.size(), aIndices.size());
+                    drawTextOutlined(cntTxt, static_cast<int>(listRect.x + listRect.width) - MeasureText(cntTxt, 14),
+                                     static_cast<int>(listRect.y + listRect.height + 20.f), 14, SKYBLUE);
+                }
                 drawTextOutlined(TextFormat("Spawns: %zu stock | %d rumble cap", arena.stockStartPoints.size(), maxRumbleSpawns),
                                  static_cast<int>(listRect.x), static_cast<int>(listRect.y + listRect.height + 46.f), 14, LIGHTGRAY);
 
@@ -8324,7 +8621,8 @@ int main(int argc, char** argv) {
                     matchType == MatchType::BattleRoyal ? "BATTLE ROYAL (Up to 4)" :
                     matchType == MatchType::TeamMatch ? "TEAM MATCH (2 vs 2)" :
                     matchType == MatchType::Tabletop ? "TABLETOP RUMBLE" :
-                    matchType == MatchType::KingOfTheHill ? "KING OF THE HILL" : "RUMBLE (Unlimited)";
+                    matchType == MatchType::KingOfTheHill ? "KING OF THE HILL" :
+                    matchType == MatchType::Annihilator ? "ANNIHILATOR (6 Competitors - 5 Rounds)" : "RUMBLE (Unlimited)";
                 drawTextOutlined(modeTitle, static_cast<int>(box.x + padX), static_cast<int>(topBarY + 4.f), 17, GOLD);
                 if (matchType == MatchType::Rumble || matchType == MatchType::Tabletop) {
                     const Rectangle sr{box.x + 210.f, topBarY + 2.f, 180.f, 24.f};
@@ -8663,9 +8961,13 @@ int main(int argc, char** argv) {
             for (const Slot& s : slots) if (s.mode != 0 && !s.path.empty()) { anyBot = true; break; }
             if (uiRa2Button({sw - marginX - 110.f, sh - 80.f, 110.f, 28.f}, "Start Game", false, anyBot, 16)) {
                 clampRumbleSlots();
-                loadAllActiveSlots();
+                if (matchType == MatchType::Annihilator) {
+                    startAnnihilatorTournament();
+                } else {
+                    loadAllActiveSlots();
+                    startDrop();
+                }
                 screen = Scr::Match; applyDefaultCamera(); closeBotPicker();
-                startDrop();
             }
             const int bnav = drawBottomNav(sw, sh, texGear, "Options", true, "Main Menu", true, "Help", false);
             if (bnav == 0) openOptions(false);
@@ -13471,6 +13773,50 @@ int main(int argc, char** argv) {
             int loadedBotCount = 0;
             for (const Slot& sl : slots) if (sl.loaded) ++loadedBotCount;
             const bool showCornerMeters = (matchType != MatchType::Rumble && loadedBotCount > 0 && loadedBotCount <= 4);
+            const bool allowRumbleInspect =
+                (matchType == MatchType::Rumble || matchType == MatchType::Tabletop ||
+                 (!showCornerMeters && loadedBotCount > 4));
+            if (!allowRumbleInspect || rumbleInspectSlot < 0 ||
+                rumbleInspectSlot >= static_cast<int>(slots.size()) ||
+                rumbleInspectSlot >= static_cast<int>(sim.size()) ||
+                !slots[rumbleInspectSlot].loaded) {
+                rumbleInspectSlot = -1;
+                rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
+            }
+            if (!headless && !matchPaused && !gUiInputBlocked && matchPhase != MatchPhase::Intro &&
+                physics && allowRumbleInspect && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                const Vector2 pickPt = wantFreeCursorLock ? Vector2{sw * 0.5f, sh * 0.5f} : mouse;
+                const Ray ray = GetScreenToWorldRay(pickPt, cam);
+                const ra2::sim::V3 rFrom{ray.position.x, ray.position.y, ray.position.z};
+                const ra2::sim::V3 rTo{ray.position.x + ray.direction.x * 250.f,
+                                       ray.position.y + ray.direction.y * 250.f,
+                                       ray.position.z + ray.direction.z * 250.f};
+                auto hit = physics->raycastBots(rFrom, rTo, /*ignoreStatic*/ false);
+                if (hit.botSlot < 0) {
+                    hit = physics->raycastBots(rFrom, rTo, /*ignoreStatic*/ true);
+                }
+                int picked = (hit.botSlot >= 0 && hit.botSlot < static_cast<int>(slots.size()) &&
+                              slots[hit.botSlot].loaded)
+                                 ? hit.botSlot
+                                 : -1;
+                if (picked < 0) {
+                    const Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+                    std::vector<ra2::RumblePickCandidate> cands;
+                    cands.reserve(slots.size());
+                    for (size_t k = 0; k < slots.size() && k < sim.size(); ++k) {
+                        if (!slots[k].loaded || sim[k].dropBody == ra2::sim::kInvalidBody) continue;
+                        const auto p = physics->position(sim[k].dropBody);
+                        const Vector3 rel{p.x - cam.position.x, p.y - cam.position.y, p.z - cam.position.z};
+                        const float depth = rel.x * fwd.x + rel.y * fwd.y + rel.z * fwd.z;
+                        if (depth <= 0.05f) continue;
+                        const Vector2 sp = GetWorldToScreen({p.x, p.y, p.z}, cam);
+                        cands.push_back({static_cast<int>(k), sp.x, sp.y, depth});
+                    }
+                    picked = ra2::pickRumbleBotScreenFallback(pickPt.x, pickPt.y, cands, 30.f);
+                }
+                rumbleInspectSlot = picked;
+                if (rumbleInspectSlot < 0) rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
+            }
             const float mScale = std::clamp(sh / 520.f, 1.15f, 1.5f);
             const float mcW = statusLayout.width * mScale, mcH = statusLayout.height * mScale;
             const float mcPadX = std::max(8.f, sw * 0.01f), mcPadY = std::max(8.f, sh * 0.02f);
@@ -13522,6 +13868,39 @@ int main(int argc, char** argv) {
                     if (slots[k].loaded && !sim[k].eliminated) { if (slots[k].team == 0) ++a0; else ++a1; }
                 drawTextOutlined(TextFormat("BLUE: %d alive   |   RED: %d alive", a0, a1), 12, hudY, 17, SKYBLUE);
                 hudY += 22;
+            } else if (matchType == MatchType::Annihilator && annih.active) {
+                int alive = 0, loaded = 0;
+                for (size_t k = 0; k < slots.size() && k < sim.size(); ++k)
+                    if (slots[k].loaded && annih.isActive(static_cast<int>(k))) { ++loaded; if (!sim[k].eliminated) ++alive; }
+                const char* aHdr = annih.isFinalRound()
+                    ? TextFormat("ANNIHILATOR - FINAL (%d BOTS)", alive)
+                    : TextFormat("ANNIHILATOR - ROUND %d / %d (%d BOTS)", annih.round, annih.totalRounds(), loaded);
+                drawTextOutlined(aHdr, 12, hudY, 17, Color{230, 145, 255, 255});
+                hudY += 22;
+                std::vector<std::pair<int, size_t>> active;
+                active.reserve(slots.size());
+                for (size_t k = 0; k < slots.size() && k < sim.size(); ++k) {
+                    if (!slots[k].loaded || !annih.isActive(static_cast<int>(k))) continue;
+                    active.emplace_back(sim[k].combat.matchPoints(), k);
+                }
+                std::sort(active.begin(), active.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                for (size_t r = 0; r < active.size(); ++r) {
+                    const size_t k = active[r].second;
+                    const bool isLowest = (lim > 0 && active.size() > 1 && r + 1 == active.size());
+                    const std::string& nm = !slots[k].bot.name.empty() ? slots[k].bot.name : slots[k].displayName;
+                    drawTextOutlined(TextFormat("%zu. %s - %d pts%s", r + 1, nm.c_str(), active[r].first,
+                                                sim[k].eliminated ? " (OUT)" : (isLowest ? " [CUT ZONE]" : "")),
+                                     14, hudY, 14, sim[k].eliminated ? RED : (isLowest ? ORANGE : (r == 0 ? GOLD : RAYWHITE)));
+                    hudY += 17;
+                }
+                for (const auto& rec : annih.elimHistory) {
+                    drawTextOutlined(TextFormat("OUT R%d: %s (%s)", rec.round, rec.name.c_str(), rec.reason.c_str()),
+                                     14, hudY, 13, Color{170, 175, 185, 220});
+                    hudY += 16;
+                }
             } else if (matchType == MatchType::Rumble || slots.size() > 4) {
                 int alive = 0, loaded = 0;
                 for (size_t k = 0; k < slots.size() && k < sim.size(); ++k)
@@ -13578,6 +13957,10 @@ int main(int argc, char** argv) {
                                          12, hudY, 14, sim[highSlot].eliminated ? ORANGE : LIME);
                         hudY += 18;
                     }
+                }
+                if (allowRumbleInspect) {
+                    drawTextOutlined("Right-click a bot to inspect", 12, hudY, 13, Color{175, 185, 200, 210});
+                    hudY += 17;
                 }
             }
             if (hudMode >= 1) {
@@ -13777,7 +14160,85 @@ int main(int argc, char** argv) {
                 for (int li = 0; li < 8; ++li)
                     DrawText(kFooterLines[li], static_cast<int>(fx) + 12, static_cast<int>(fy) + 7 + li * 15, 13, WHITE);
             }
-            if (matchOver) {
+            if (matchOver && matchType == MatchType::Annihilator && annih.active && annih.roundOver && !annih.tournamentOver) {
+                const float mw = 540.f, mh = 215.f;
+                Rectangle box{sw * 0.5f - mw * 0.5f, sh * 0.5f - mh * 0.5f, mw, mh};
+                DrawRectangleRec(box, Color{14, 18, 24, 238});
+                DrawRectangleLinesEx(box, 2.f, Color{230, 145, 255, 255});
+                const char* hdr = TextFormat("ROUND %d COMPLETE", annih.round);
+                drawTextOutlined(hdr, static_cast<int>(box.x + (mw - MeasureText(hdr, 26)) * 0.5f), static_cast<int>(box.y) + 16, 26, GOLD);
+                const char* elimTxt = TextFormat("ELIMINATED: %s (%s - %d pts)",
+                                                 annih.lastElimName.c_str(), annih.lastElimReason.c_str(), annih.lastElimPoints);
+                drawTextOutlined(elimTxt, static_cast<int>(box.x + (mw - MeasureText(elimTxt, 18)) * 0.5f), static_cast<int>(box.y) + 56, 18, ORANGE);
+                const int remCount = annih.activeCount();
+                const char* advTxt = (remCount <= 2)
+                    ? "FINAL ROUND NEXT: 2 COMPETITORS!"
+                    : TextFormat("%d COMPETITORS ADVANCE  (Damage Reset)", remCount);
+                drawTextOutlined(advTxt, static_cast<int>(box.x + (mw - MeasureText(advTxt, 17)) * 0.5f), static_cast<int>(box.y) + 84, 17, SKYBLUE);
+                const char* cdTxt = TextFormat("Next round in %d...", std::max(1, static_cast<int>(std::ceil(annih.nextRoundCountdown))));
+                drawTextOutlined(cdTxt, static_cast<int>(box.x + (mw - MeasureText(cdTxt, 15)) * 0.5f), static_cast<int>(box.y) + 112, 15, LIGHTGRAY);
+                if (uiRa2Button({box.x + 24.f, box.y + 150.f, 156.f, 38.f}, "NEXT ROUND", false, true, 16)) {
+                    advanceAnnihilatorRound();
+                }
+                if (uiRa2Button({box.x + 196.f, box.y + 150.f, 152.f, 38.f}, "SETUP", false, true, 16)) {
+                    beginMenuTransition([&]() {
+                        shutdownArenaScript(); motorAudio.destroyAll(audio); crowdAudio.destroyAll(audio);
+                        announcerQueue.clear(); audio.stopAnnouncer(); audio.stopAllClips(); matchPhase = MatchPhase::Fighting;
+                        annih.clear(); refreshExhibitionRosters();
+                        screen = Scr::Setup; closeBotPicker(); applyFocus(-1); autoOrbit = false; pitch = 28.f;
+                        matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
+                    });
+                }
+                if (uiRa2Button({box.x + 364.f, box.y + 150.f, 152.f, 38.f}, "MAIN MENU", false, true, 16)) {
+                    beginMenuTransition([&]() {
+                        shutdownArenaScript(); motorAudio.destroyAll(audio); crowdAudio.destroyAll(audio);
+                        announcerQueue.clear(); audio.stopAnnouncer(); audio.stopAllClips(); matchPhase = MatchPhase::Fighting;
+                        annih.clear();
+                        screen = Scr::Main; closeBotPicker(); applyFocus(-1); autoOrbit = false; pitch = 28.f;
+                        matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
+                    });
+                }
+            } else if (matchOver && matchType == MatchType::Annihilator && annih.active && annih.tournamentOver) {
+                const float mw = 540.f, mh = 290.f;
+                Rectangle box{sw * 0.5f - mw * 0.5f, sh * 0.5f - mh * 0.5f, mw, mh};
+                DrawRectangleRec(box, Color{14, 18, 24, 240});
+                DrawRectangleLinesEx(box, 2.f, GOLD);
+                const char* hdr = "ANNIHILATOR CHAMPION!";
+                drawTextOutlined(hdr, static_cast<int>(box.x + (mw - MeasureText(hdr, 26)) * 0.5f), static_cast<int>(box.y) + 16, 26, GOLD);
+                const char* winTxt = (winnerSlot >= 0 && winnerSlot < static_cast<int>(slots.size()))
+                    ? TextFormat("CHAMPION: %s (Slot %d)", slots[winnerSlot].bot.name.c_str(), winnerSlot + 1)
+                    : "DRAW - NO SURVIVORS";
+                drawTextOutlined(winTxt, static_cast<int>(box.x + (mw - MeasureText(winTxt, 20)) * 0.5f), static_cast<int>(box.y) + 52, 20, LIME);
+                int ly = static_cast<int>(box.y) + 86;
+                for (int ri = static_cast<int>(annih.elimHistory.size()) - 1; ri >= 0; --ri) {
+                    const auto& rec = annih.elimHistory[ri];
+                    const int place = annih.initialCount - rec.round + 1;
+                    const char* row = TextFormat("#%d  %s  (R%d: %s)", place, rec.name.c_str(), rec.round, rec.reason.c_str());
+                    drawTextOutlined(row, static_cast<int>(box.x + (mw - MeasureText(row, 15)) * 0.5f), ly, 15, RAYWHITE);
+                    ly += 20;
+                }
+                if (uiRa2Button({box.x + 24.f, box.y + mh - 58.f, 156.f, 38.f}, "REMATCH", false, true, 16)) {
+                    startAnnihilatorTournament();
+                }
+                if (uiRa2Button({box.x + 196.f, box.y + mh - 58.f, 152.f, 38.f}, "SETUP", false, true, 16)) {
+                    beginMenuTransition([&]() {
+                        shutdownArenaScript(); motorAudio.destroyAll(audio); crowdAudio.destroyAll(audio);
+                        announcerQueue.clear(); audio.stopAnnouncer(); audio.stopAllClips(); matchPhase = MatchPhase::Fighting;
+                        annih.clear(); refreshExhibitionRosters();
+                        screen = Scr::Setup; closeBotPicker(); applyFocus(-1); autoOrbit = false; pitch = 28.f;
+                        matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
+                    });
+                }
+                if (uiRa2Button({box.x + 364.f, box.y + mh - 58.f, 152.f, 38.f}, "MAIN MENU", false, true, 16)) {
+                    beginMenuTransition([&]() {
+                        shutdownArenaScript(); motorAudio.destroyAll(audio); crowdAudio.destroyAll(audio);
+                        announcerQueue.clear(); audio.stopAnnouncer(); audio.stopAllClips(); matchPhase = MatchPhase::Fighting;
+                        annih.clear();
+                        screen = Scr::Main; closeBotPicker(); applyFocus(-1); autoOrbit = false; pitch = 28.f;
+                        matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
+                    });
+                }
+            } else if (matchOver) {
                 const float mw = 520.f, mh = 180.f;
                 Rectangle box{sw * 0.5f - mw * 0.5f, sh * 0.5f - mh * 0.5f, mw, mh};
                 DrawRectangleRec(box, Color{14, 18, 24, 235});
@@ -13802,7 +14263,8 @@ int main(int argc, char** argv) {
                 }
                 if (uiRa2Button({box.x + 186.f, box.y + 114.f, 152.f, 38.f}, "SETUP", false, true, 16)) {
                     beginMenuTransition([&]() {
-                        announcerQueue.clear(); audio.stopAnnouncer(); matchPhase = MatchPhase::Fighting;
+                        shutdownArenaScript(); motorAudio.destroyAll(audio); crowdAudio.destroyAll(audio);
+                        announcerQueue.clear(); audio.stopAnnouncer(); audio.stopAllClips(); matchPhase = MatchPhase::Fighting;
                         refreshExhibitionRosters();
                         screen = Scr::Setup; closeBotPicker(); applyFocus(-1); autoOrbit = false; pitch = 28.f;
                         matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
@@ -13810,7 +14272,8 @@ int main(int argc, char** argv) {
                 }
                 if (uiRa2Button({box.x + 354.f, box.y + 114.f, 142.f, 38.f}, "MAIN MENU", false, true, 16)) {
                     beginMenuTransition([&]() {
-                        announcerQueue.clear(); audio.stopAnnouncer(); matchPhase = MatchPhase::Fighting;
+                        shutdownArenaScript(); motorAudio.destroyAll(audio); crowdAudio.destroyAll(audio);
+                        announcerQueue.clear(); audio.stopAnnouncer(); audio.stopAllClips(); matchPhase = MatchPhase::Fighting;
                         screen = Scr::Main; closeBotPicker(); applyFocus(-1); autoOrbit = false; pitch = 28.f;
                         matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
                     });
@@ -13865,6 +14328,134 @@ int main(int argc, char** argv) {
                 const int dw = MeasureText(dTxt, 32);
                 DrawText(dTxt, static_cast<int>(bx + (bw - dw) * 0.5f), static_cast<int>(by + (bh - 32.f) * 0.5f), 32, Color{20, 255, 85, 255});
             }
+            if (allowRumbleInspect && rumbleInspectSlot >= 0 &&
+                rumbleInspectSlot < static_cast<int>(slots.size()) &&
+                rumbleInspectSlot < static_cast<int>(sim.size()) &&
+                slots[rumbleInspectSlot].loaded) {
+                const int ik = rumbleInspectSlot;
+                const auto& islot = slots[ik];
+                const auto& isim = sim[ik];
+                const std::string& iName = !islot.bot.name.empty() ? islot.bot.name : islot.displayName;
+                const bool isOut = isim.eliminated;
+                const auto pwr = physics ? physics->botPowerStatus(ik)
+                                         : ra2::sim::PhysicsWorld::BotPowerStatus{};
+                const float elecFrac = (pwr.hasBattery && pwr.elecMaxCharge > 0.f)
+                                           ? std::clamp(pwr.elecCharge / pwr.elecMaxCharge, 0.f, 1.f)
+                                           : 0.f;
+                const float airFrac = (pwr.hasAirTank && pwr.airMaxCharge > 0.f)
+                                          ? std::clamp(pwr.airCharge / pwr.airMaxCharge, 0.f, 1.f)
+                                          : 0.f;
+                const int cardPts = isim.combat.matchPoints();
+
+                const float panelW = std::max(246.f, mcW);
+                const float cardX = std::floor(sw - panelW - 12.f);
+                const float cardY = std::floor(hudMode >= 1 ? 46.f : 10.f);
+                float infoY = cardY;
+                if (texStatusMeter.id) {
+                    const Texture2D& tagTex = elimTagFor(isim);
+                    drawStatusMeterCard(cardX + std::floor((panelW - mcW) * 0.5f), cardY, mScale,
+                                        iName, TextFormat("%d", cardPts),
+                                        elecFrac, airFrac, &isim.combat, isOut, isOut ? &tagTex : nullptr);
+                    infoY = cardY + mcH + 6.f;
+                }
+                const float panelH = 154.f;
+                const Rectangle panelRect{cardX, infoY, panelW, panelH};
+                rumbleInspectRect = {cardX, cardY, panelW, (infoY - cardY) + panelH};
+
+                DrawRectangleRec(panelRect, Color{10, 14, 22, 205});
+                DrawRectangleLinesEx(panelRect, 1.f, GOLD);
+
+                const int padX = static_cast<int>(cardX) + 10;
+                int ry = static_cast<int>(infoY) + 8;
+
+                // Header row: full bot name + close [X] button
+                const std::string hdrName = fitText(iName, static_cast<int>(panelW) - 42, 16);
+                drawTextOutlined(hdrName.c_str(), padX, ry + 2, 16, GOLD);
+                if (uiButton({cardX + panelW - 28.f, infoY + 6.f, 22.f, 20.f}, "X", false, true, 12)) {
+                    rumbleInspectSlot = -1;
+                    rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
+                }
+                ry += 25;
+
+                // Subheader: Slot # + control type + mass / weight tier
+                float massKg = islot.displayMassKg;
+                if (massKg <= 0.f && physics) {
+                    for (ra2::sim::BodyId bid : isim.simBodies) {
+                        if (bid != ra2::sim::kInvalidBody) massKg += physics->ra2Mass(bid);
+                    }
+                }
+                const int tier7 = (islot.displayTier7 >= 0) ? islot.displayTier7 : ra2::classifyMass7(massKg);
+                const char* ctrlLbl = islot.isAi ? "AI" : "PLAYER";
+                const char* subTxt = (massKg > 0.f)
+                    ? TextFormat("Slot #%d  |  %s  |  %.1f kg - %s", ik + 1, ctrlLbl, massKg, ra2::weightTier7Name(tier7))
+                    : TextFormat("Slot #%d  |  %s", ik + 1, ctrlLbl);
+                drawTextOutlined(fitText(subTxt, static_cast<int>(panelW) - 20, 12).c_str(), padX, ry, 12, LIGHTGRAY);
+                ry += 17;
+
+                // Live status
+                if (isOut) {
+                    const char* outTxt = (isim.elimReason == ElimReason::Destroyed) ? "OUT (DESTROYED)"
+                                       : (isim.elimReason == ElimReason::RingOut)   ? "OUT (RING OUT)"
+                                                                                    : "OUT (IMMOBILE)";
+                    drawTextOutlined(TextFormat("Status: %s", outTxt), padX, ry, 13, RED);
+                } else if (isim.immobileT > kImmobileGrace) {
+                    const int remSec = std::max(0, static_cast<int>(std::ceil(kImmobileGrace + kImmobileCountdown - isim.immobileT)));
+                    drawTextOutlined(TextFormat("Status: IMMOBILE (%ds)", remSec), padX, ry, 13, ORANGE);
+                } else {
+                    drawTextOutlined("Status: ACTIVE", padX, ry, 13, LIME);
+                }
+                ry += 18;
+
+                // Chassis HP & critical hits
+                const float curHp = std::max(0.f, isim.combat.chassisHp());
+                const float maxHp = std::max(1.f, isim.combat.chassisMaxHp());
+                const int hpPct = static_cast<int>(std::round(std::clamp(curHp / maxHp, 0.f, 1.f) * 100.f));
+                drawTextOutlined(TextFormat("Chassis: %.0f/%.0f (%d%%)  |  Crits: %d/3",
+                                            curHp, maxHp, hpPct, isim.combat.critHits),
+                                 padX, ry, 13, RAYWHITE);
+                ry += 17;
+
+                // Intact attached parts
+                const ra2::IntactPartsCount partsCnt = ra2::countIntactComponents(isim.combat);
+                drawTextOutlined(TextFormat("Parts: %d/%d attached", partsCnt.intact, partsCnt.total),
+                                 padX, ry, 13, RAYWHITE);
+                ry += 17;
+
+                // Score & rank among loaded bots
+                std::vector<int> rScores(slots.size(), 0);
+                std::vector<bool> rElim(slots.size(), false);
+                std::vector<bool> rLoaded(slots.size(), false);
+                for (size_t k = 0; k < slots.size() && k < sim.size(); ++k) {
+                    rLoaded[k] = slots[k].loaded;
+                    rScores[k] = sim[k].combat.matchPoints();
+                    rElim[k] = sim[k].eliminated;
+                }
+                const ra2::RumbleRankInfo rInfo = ra2::computeRumbleBotRank(ik, rScores, rElim, rLoaded);
+                drawTextOutlined(TextFormat("Score: %d pts  (#%d / %d)", cardPts, rInfo.rank, rInfo.total),
+                                 padX, ry, 13, GOLD);
+                ry += 22;
+
+                // Action buttons
+                const float btnW = (panelW - 26.f) * 0.5f;
+                const float btnY = infoY + panelH - 30.f;
+                if (uiButton({cardX + 10.f, btnY, btnW, 22.f}, "Follow Bot", focus == ik, true, 13)) {
+                    if (camMode == CamMode::Driver) {
+                        driverCam.setTarget(ik);
+                        focus = ik;
+                    } else if (camMode == CamMode::Helicopter) {
+                        helicopterCam.setTarget(ik);
+                        focus = ik;
+                    } else {
+                        camMode = CamMode::Orbit;
+                        applyFocus(ik);
+                    }
+                    showCamToast(TextFormat("Following: %s", iName.c_str()));
+                }
+                if (uiButton({cardX + 16.f + btnW, btnY, btnW, 22.f}, "Close", false, true, 13)) {
+                    rumbleInspectSlot = -1;
+                    rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
+                }
+            }
             if (physics)
                 for (size_t k = 0; k < sim.size(); ++k) {
                     const auto& st = sim[k];
@@ -13898,6 +14489,35 @@ int main(int argc, char** argv) {
                         DrawTexture(tex, static_cast<int>(x), static_cast<int>(y), WHITE);
                     }
                 }
+            // Floating gold name pill over the currently inspected Rumble bot.
+            if (allowRumbleInspect && physics && rumbleInspectSlot >= 0 &&
+                rumbleInspectSlot < static_cast<int>(slots.size()) &&
+                rumbleInspectSlot < static_cast<int>(sim.size()) &&
+                slots[rumbleInspectSlot].loaded &&
+                sim[rumbleInspectSlot].dropBody != ra2::sim::kInvalidBody) {
+                const int ik = rumbleInspectSlot;
+                const auto bp = physics->position(sim[ik].dropBody);
+                const Vector3 camFwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+                const float depth = (bp.x - cam.position.x) * camFwd.x +
+                                    (bp.y - cam.position.y) * camFwd.y +
+                                    (bp.z - cam.position.z) * camFwd.z;
+                if (depth > 0.1f) {
+                    const Vector2 sp = GetWorldToScreen({bp.x, std::max(bp.y, arena.deathY) + 1.05f, bp.z}, cam);
+                    const std::string& pName = !slots[ik].bot.name.empty() ? slots[ik].bot.name : slots[ik].displayName;
+                    const int pFs = 13;
+                    const int pTw = MeasureText(pName.c_str(), pFs);
+                    const float pillW = static_cast<float>(pTw + 14);
+                    const float pillH = 20.f;
+                    const float px = std::floor(sp.x - pillW * 0.5f);
+                    const float py = std::floor(sp.y - pillH - 6.f);
+                    DrawRectangleRec({px, py, pillW, pillH}, Color{10, 14, 22, 200});
+                    DrawRectangleLinesEx({px, py, pillW, pillH}, 1.f, GOLD);
+                    DrawTriangle({sp.x - 5.f, py + pillH},
+                                 {sp.x, py + pillH + 6.f},
+                                 {sp.x + 5.f, py + pillH}, GOLD);
+                    DrawText(pName.c_str(), static_cast<int>(px + 7.f), static_cast<int>(py + 4.f), pFs, GOLD);
+                }
+            }
         }
         gUiInputBlocked = false;
         if (screen == Scr::Match && showPauseMenu && !showOptions) {
@@ -13919,6 +14539,8 @@ int main(int argc, char** argv) {
                     crowdAudio.destroyAll(audio);
                     announcerQueue.clear();
                     audio.stopAnnouncer();
+                    audio.stopAllClips();
+                    annih.clear();
                     matchPhase = MatchPhase::Fighting;
                     matchOver = false; timeUp = false; winnerSlot = -1; winnerTeam = -1;
                     physics.reset();

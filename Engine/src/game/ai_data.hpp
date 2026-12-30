@@ -32,6 +32,11 @@ struct AiClassProfile {
     bool isSpinner = false;
     bool isDirectionalSpinner = false;
     bool isWhipper = false;
+    bool isGrabber = false;
+    std::string grabZone = "squeeze";
+    std::vector<std::string> grabChannels;  // lowercase analog grabber channels, e.g. {"lefthook", "righthook"}
+    float grabOpenVal = 1.0f;               // +1.0 for RW2004/RWRA2/DSL Other.py (+100), 0.0 for Stock Other.py
+    float grabCloseVal = -1.0f;             // -1.0 for Other.py (-100)
     bool isFlipper = false;
     bool isPoker = false;
     bool isFbs = false;

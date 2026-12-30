@@ -44,22 +44,41 @@ std::vector<CfzEntry> loadCfz(const std::vector<std::uint8_t>& bytes) {
 
     const std::uint32_t indexOffset = readU32(bytes.data() + 4);
     const std::uint32_t indexUsize = readU32(bytes.data() + 8);
-    if (static_cast<std::size_t>(indexOffset) + 12 > bytes.size()) {
+    if (static_cast<std::size_t>(indexOffset) + 8 > bytes.size()) {
         throw std::runtime_error("cfz: index header out of bounds");
     }
 
-    // Index at indexOffset: [u32 flag][u32 csize][u32 usize][zlib stream of csize - 4 bytes, Adler-32 omitted]
-    const std::uint32_t indexCsize = readU32(bytes.data() + indexOffset + 4);
-    const std::uint32_t indexUs = readU32(bytes.data() + indexOffset + 8);
-    if (indexUs != indexUsize) {
-        throw std::runtime_error("cfz: index uncompressed size mismatch");
+    // Index at indexOffset:
+    //   flag == 0: [u32 flag=0][u32 usize][raw index bytes]
+    //   flag != 0: [u32 flag][u32 csize][u32 usize][zlib stream of csize - 4 bytes, Adler-32 omitted]
+    const std::uint32_t indexFlag = readU32(bytes.data() + indexOffset);
+    std::vector<std::uint8_t> idxBuf;
+    if (indexFlag == 0) {
+        const std::uint32_t indexUs = readU32(bytes.data() + indexOffset + 4);
+        if (indexUs != indexUsize) {
+            throw std::runtime_error("cfz: index uncompressed size mismatch");
+        }
+        if (static_cast<std::size_t>(indexOffset) + 8 + indexUsize > bytes.size()) {
+            throw std::runtime_error("cfz: index stream out of bounds");
+        }
+        idxBuf.assign(bytes.data() + indexOffset + 8,
+                      bytes.data() + indexOffset + 8 + indexUsize);
+    } else {
+        if (static_cast<std::size_t>(indexOffset) + 12 > bytes.size()) {
+            throw std::runtime_error("cfz: index header out of bounds");
+        }
+        const std::uint32_t indexCsize = readU32(bytes.data() + indexOffset + 4);
+        const std::uint32_t indexUs = readU32(bytes.data() + indexOffset + 8);
+        if (indexUs != indexUsize) {
+            throw std::runtime_error("cfz: index uncompressed size mismatch");
+        }
+        if (indexCsize < 6 || static_cast<std::size_t>(indexOffset) + 8 + indexCsize > bytes.size()) {
+            throw std::runtime_error("cfz: index stream out of bounds");
+        }
+        idxBuf = inflateZlibNoAdler(bytes.data() + indexOffset + 12,
+                                    static_cast<std::size_t>(indexCsize) - 4,
+                                    indexUsize);
     }
-    if (indexCsize < 6 || static_cast<std::size_t>(indexOffset) + 8 + indexCsize > bytes.size()) {
-        throw std::runtime_error("cfz: index stream out of bounds");
-    }
-
-    const std::vector<std::uint8_t> idxBuf =
-        inflateZlibNoAdler(bytes.data() + indexOffset + 12, static_cast<std::size_t>(indexCsize) - 4, indexUsize);
 
     std::vector<CfzEntry> entries;
     std::size_t p = 0;
@@ -144,31 +163,53 @@ std::vector<std::string> loadCfzIndexNames(const std::filesystem::path& path) {
 
     const std::uint32_t indexOffset = readU32(header + 4);
     const std::uint32_t indexUsize = readU32(header + 8);
-    if (static_cast<std::uint64_t>(indexOffset) + 12 > fileSize) {
+    if (static_cast<std::uint64_t>(indexOffset) + 8 > fileSize) {
         throw std::runtime_error("cfz: index header out of bounds");
     }
 
-    std::uint8_t idxHdr[12] = {};
+    std::uint8_t idxHdr[8] = {};
     f.seekg(static_cast<std::streamoff>(indexOffset), std::ios::beg);
     if (!f.read(reinterpret_cast<char*>(idxHdr), sizeof(idxHdr))) {
         throw std::runtime_error("cfz: index read failed");
     }
-    const std::uint32_t indexCsize = readU32(idxHdr + 4);
-    const std::uint32_t indexUs = readU32(idxHdr + 8);
-    if (indexUs != indexUsize) {
-        throw std::runtime_error("cfz: index uncompressed size mismatch");
+    const std::uint32_t indexFlag = readU32(idxHdr);
+    std::vector<std::uint8_t> idxBuf;
+    if (indexFlag == 0) {
+        const std::uint32_t indexUs = readU32(idxHdr + 4);
+        if (indexUs != indexUsize) {
+            throw std::runtime_error("cfz: index uncompressed size mismatch");
+        }
+        if (static_cast<std::uint64_t>(indexOffset) + 8 + indexUsize > fileSize) {
+            throw std::runtime_error("cfz: index stream out of bounds");
+        }
+        idxBuf.resize(indexUsize);
+        if (indexUsize > 0 &&
+            !f.read(reinterpret_cast<char*>(idxBuf.data()), static_cast<std::streamsize>(indexUsize))) {
+            throw std::runtime_error("cfz: index stream read failed");
+        }
+    } else {
+        if (static_cast<std::uint64_t>(indexOffset) + 12 > fileSize) {
+            throw std::runtime_error("cfz: index header out of bounds");
+        }
+        std::uint8_t idxUsBytes[4] = {};
+        if (!f.read(reinterpret_cast<char*>(idxUsBytes), sizeof(idxUsBytes))) {
+            throw std::runtime_error("cfz: index read failed");
+        }
+        const std::uint32_t indexCsize = readU32(idxHdr + 4);
+        const std::uint32_t indexUs = readU32(idxUsBytes);
+        if (indexUs != indexUsize) {
+            throw std::runtime_error("cfz: index uncompressed size mismatch");
+        }
+        if (indexCsize < 6 || static_cast<std::uint64_t>(indexOffset) + 8 + indexCsize > fileSize) {
+            throw std::runtime_error("cfz: index stream out of bounds");
+        }
+        const std::size_t compLen = static_cast<std::size_t>(indexCsize) - 4;
+        std::vector<std::uint8_t> compBuf(compLen);
+        if (!f.read(reinterpret_cast<char*>(compBuf.data()), static_cast<std::streamsize>(compLen))) {
+            throw std::runtime_error("cfz: index stream read failed");
+        }
+        idxBuf = inflateZlibNoAdler(compBuf.data(), compLen, indexUsize);
     }
-    if (indexCsize < 6 || static_cast<std::uint64_t>(indexOffset) + 8 + indexCsize > fileSize) {
-        throw std::runtime_error("cfz: index stream out of bounds");
-    }
-
-    const std::size_t compLen = static_cast<std::size_t>(indexCsize) - 4;
-    std::vector<std::uint8_t> compBuf(compLen);
-    if (!f.read(reinterpret_cast<char*>(compBuf.data()), static_cast<std::streamsize>(compLen))) {
-        throw std::runtime_error("cfz: index stream read failed");
-    }
-
-    const std::vector<std::uint8_t> idxBuf = inflateZlibNoAdler(compBuf.data(), compLen, indexUsize);
     std::vector<std::string> names;
     std::size_t p = 0;
     while (p < idxBuf.size()) {

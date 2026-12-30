@@ -14,7 +14,7 @@
 #include "bot_ai.hpp"
 #include "scene_types.hpp"
 
-enum class MatchType { Deathmatch, BattleRoyal, TeamMatch, Tabletop, KingOfTheHill, Rumble };
+enum class MatchType { Deathmatch, BattleRoyal, TeamMatch, Tabletop, KingOfTheHill, Rumble, Annihilator };
 enum class ElimReason { None, Immobile, RingOut, Destroyed };
 enum class MatchPhase { Intro, Countdown, Fighting };
 
@@ -128,6 +128,11 @@ struct BotSimState {
     float driveSign = 1.f, steerSign = 1.f;
     int sigSize = 65;
     std::vector<int> ctrlFwdIdxs, ctrlTurnIdxs, ctrlFireIdxs, ctrlSpinIdxs, ctrlSrimechIdxs, ctrlWhipIdxs;
+    bool isGrabber = false;
+    std::string grabZone;
+    float grabOpenVal = 1.0f;
+    float grabCloseVal = -1.0f;
+    std::vector<int> ctrlGrabIdxs;
     struct AiZoneRuleState {
         std::vector<int> zoneIdxs;
         std::vector<int> ctrlIdxs;
@@ -141,6 +146,7 @@ struct BotSimState {
         int idx = -1;
         int trigOrder = -1;
         bool hasMatchingZone = false;
+        bool isSrimechOnly = false;
         std::vector<int> zoneIdxs;
     };
     std::vector<AiFireLink> aiFireLinks;

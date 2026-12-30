@@ -10,7 +10,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 namespace ra2 {
 namespace {
@@ -218,6 +220,7 @@ void ComponentCatalog::loadTsv(const std::string& path) {
         std::string key = normalizeComponentKey(cols[0]);
         std::string model = trim(cols[1]);
         if (key.empty() || model.empty()) continue;
+        stockKeys_.insert(key);
         models_[key] = std::move(model);
         if (cols.size() >= 4) {
             std::string master = trim(cols[3]);
@@ -296,6 +299,7 @@ void ComponentCatalog::loadStatsTsv(const std::string& path) {
             if (!trim(c[31]).empty()) parseNormalSpec(c[31], st.normalBothSides, st.edgeNormals);
         }
         const std::string key = normalizeComponentKey(c[0]);
+        stockKeys_.insert(key);
         if (st.masterBody.empty()) {
             if (auto mit = masters_.find(key); mit != masters_.end()) st.masterBody = mit->second;
         }
@@ -700,6 +704,67 @@ std::string ComponentCatalog::canonicalFileFor(const std::string& componentFile)
     return normalizeCanonicalPath(componentFile);
 }
 
+std::vector<std::string> ComponentCatalog::fallbackCandidatesFor(const std::string& baseType,
+                                                                 const std::string& missingFile) const {
+    auto tokenizeStem = [](const std::string& stem) {
+        std::vector<std::string> toks;
+        std::string cur;
+        for (char ch : stem) {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (std::isalnum(uch)) {
+                cur.push_back(static_cast<char>(std::tolower(uch)));
+            } else {
+                if (cur.size() >= 2) toks.push_back(std::move(cur));
+                cur.clear();
+            }
+        }
+        if (cur.size() >= 2) toks.push_back(std::move(cur));
+        std::sort(toks.begin(), toks.end());
+        toks.erase(std::unique(toks.begin(), toks.end()), toks.end());
+        return toks;
+    };
+
+    const std::vector<std::string> missingToks = tokenizeStem(stemFromKey(normalizeComponentKey(missingFile)));
+
+    struct Candidate {
+        std::string key;
+        bool isStock = false;
+        bool isStyle = false;
+        int overlap = 0;
+    };
+    std::vector<Candidate> cands;
+    for (const auto& [key, modelRel] : models_) {
+        if (modelRel.empty()) continue;
+        auto sit = stats_.find(key);
+        if (sit == stats_.end() || !ieq(sit->second.base, baseType)) continue;
+        const std::vector<std::string> candToks = tokenizeStem(stemFromKey(key));
+        int overlap = 0;
+        for (const std::string& mt : missingToks) {
+            if (std::binary_search(candToks.begin(), candToks.end(), mt)) ++overlap;
+        }
+        Candidate cd;
+        cd.key = key;
+        cd.isStock = (stockKeys_.count(key) > 0);
+        cd.isStyle = sit->second.isStyleVariant || (key.find("\\styles\\") != std::string::npos);
+        cd.overlap = overlap;
+        cands.push_back(std::move(cd));
+    }
+
+    std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.isStock != b.isStock) return a.isStock > b.isStock;
+        if (a.isStyle != b.isStyle) return a.isStyle < b.isStyle;
+        if (a.overlap != b.overlap) return a.overlap > b.overlap;
+        return a.key < b.key;
+    });
+
+    std::vector<std::string> out;
+    out.reserve(cands.size());
+    for (const Candidate& cd : cands) {
+        out.push_back(canonicalFileFor(cd.key));
+    }
+    return out;
+}
+
 std::vector<ComponentCatalog::CatalogItem> ComponentCatalog::catalogItemsForCategory(int category, bool includeCheatbot2) const {
     std::vector<CatalogItem> out;
     for (const auto& [key, st] : stats_) {
@@ -1043,7 +1108,8 @@ float computeComponentMassKg(const GmfModel& model, const std::string& masterNam
     return fallback;
 }
 
-bool isAttachPointOnMovingBody(const GmfModel& model, int mountId, const std::string& movingBody) {
+bool isAttachPointOnMovingBody(const GmfModel& model, int mountId, const std::string& movingBody,
+                               const std::string& defaultAttachingBody) {
     const GmfObject* ap = model.attachPoint(mountId);
     if (!ap || movingBody.empty()) return false;
 
@@ -1093,6 +1159,12 @@ bool isAttachPointOnMovingBody(const GmfModel& model, int mountId, const std::st
         return hostMatchesMovingBody(ap->attachHost);
     }
 
+    // Retail FUN_0045ebd0 / FUN_0045d690 / FUN_0045d6e0: when an attach point has no explicit
+    // `Host =` (FUN_0045ecf0 == 0), children weld onto the parent component's `attaching =` body.
+    if (!defaultAttachingBody.empty()) {
+        return hostMatchesMovingBody(defaultAttachingBody);
+    }
+
     if (!ap->parent.empty() && hostMatchesMovingBody(ap->parent)) {
         return true;
     }
@@ -1113,15 +1185,20 @@ bool isAttachPointOnMovingBody(const GmfModel& model, int mountId, const std::st
            kindLow.find("generic_m") != std::string::npos;
 }
 
-bool isHingedComponentMountedOnB2(const GmfModel& model, int selfMountId, const GmfHinge& hg) {
+bool isHingedComponentMountedOnB2(const GmfModel& /*model*/, const std::string& masterBody,
+                                  const GmfHinge& hg) {
     if (hg.b1.empty() || hg.b2.empty() || PlacedPart::ieq(hg.b1, hg.b2)) return false;
-    return isAttachPointOnMovingBody(model, selfMountId, hg.b2);
+    if (masterBody.empty()) return false;
+    return PlacedPart::ieq(masterBody, hg.b2) && !PlacedPart::ieq(masterBody, hg.b1);
 }
 
-bool isAttachPointOnFreeHingeBody(const GmfModel& model, int selfMountId,
-                                  int childParentMountId, const GmfHinge& hg) {
-    const bool onB2 = isAttachPointOnMovingBody(model, childParentMountId, hg.b2);
-    return isHingedComponentMountedOnB2(model, selfMountId, hg) ? !onB2 : onB2;
+bool isAttachPointOnFreeHingeBody(const GmfModel& model, const std::string& masterBody,
+                                  int childParentMountId, const GmfHinge& hg,
+                                  const std::string& defaultAttachingBody) {
+    if (isHingedComponentMountedOnB2(model, masterBody, hg)) {
+        return !isAttachPointOnMovingBody(model, childParentMountId, hg.b2, defaultAttachingBody);
+    }
+    return isAttachPointOnMovingBody(model, childParentMountId, hg.b2, defaultAttachingBody);
 }
 
 Mat4 computeParentAttachTm(const GmfModel& parentModel,
@@ -1211,12 +1288,64 @@ Mat4 computeChildTargetTm(const GmfModel& parentModel,
 
 AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const std::string& componentsDir) {
     AssembledBot out;
-    std::map<std::string, std::shared_ptr<const GmfModel>> cache;
+    struct CachedGmfEntry {
+        std::uintmax_t fileSize = 0;
+        long long mtime = 0;
+        std::shared_ptr<const GmfModel> model;
+    };
+    static std::mutex sGmfCacheMtx;
+    static std::unordered_map<std::string, CachedGmfEntry> sGmfCache;
+    auto loadGmfCached = [&](const std::string& path, bool recordWarning) -> std::shared_ptr<const GmfModel> {
+        std::error_code ec;
+        const std::uintmax_t fsize = std::filesystem::file_size(path, ec);
+        if (ec) return nullptr;
+        const auto mtimeTp = std::filesystem::last_write_time(path, ec);
+        const long long mtime = ec ? 0LL : static_cast<long long>(mtimeTp.time_since_epoch().count());
+        {
+            std::lock_guard<std::mutex> lk(sGmfCacheMtx);
+            auto it = sGmfCache.find(path);
+            if (it != sGmfCache.end() && it->second.fileSize == fsize && it->second.mtime == mtime && it->second.model) {
+                return it->second.model;
+            }
+        }
+        try {
+            auto loaded = std::make_shared<GmfModel>(loadGmfFile(path));
+            std::lock_guard<std::mutex> lk(sGmfCacheMtx);
+            if (sGmfCache.size() > 2048) sGmfCache.clear();
+            sGmfCache[path] = CachedGmfEntry{fsize, mtime, loaded};
+            return loaded;
+        } catch (const std::exception& e) {
+            if (recordWarning) out.warnings.push_back(path + ": " + e.what());
+            return nullptr;
+        }
+    };
     std::vector<Mat4> world(bot.components.size());
     std::vector<std::shared_ptr<const GmfModel>> models(bot.components.size());
+    std::vector<std::string> resolvedFiles(bot.components.size());
     std::vector<std::string> hingeHosts(bot.components.size());
     std::vector<Mat4> hingeDeltas(bot.components.size());
     std::vector<int> chainDepth(bot.components.size(), 0);
+
+    for (size_t i = 0; i < bot.components.size(); ++i) {
+        resolvedFiles[i] = bot.components[i].file;
+    }
+
+    auto resolveGmfPathOnDisk = [&](const std::string& relGmf) -> std::string {
+        std::string path = componentsDir + "/" + relGmf;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec)) {
+            const std::filesystem::path p(path);
+            const std::filesystem::path parent = p.parent_path();
+            const std::filesystem::path dirStem = parent.filename();
+            if (!dirStem.empty()) {
+                const std::filesystem::path alt = parent / (dirStem.string() + ".gmf");
+                if (std::filesystem::is_regular_file(alt, ec)) {
+                    path = alt.string();
+                }
+            }
+        }
+        return path;
+    };
 
     for (size_t i = 0; i < bot.components.size(); ++i) {
         const BotComponent& c = bot.components[i];
@@ -1225,37 +1354,76 @@ AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const 
             out.parts.push_back(p);
             continue;
         }
+        std::string path;
+        std::shared_ptr<const GmfModel> m;
+        bool usedFallback = false;
+
         std::string rel = catalog.modelFor(c.file);
-        if (rel.empty()) {
+        if (!rel.empty()) {
+            path = resolveGmfPathOnDisk(rel);
+            m = loadGmfCached(path, true);
+        }
+
+        if (!m && c.type != "SmartZone") {
+            std::vector<int> requiredMounts;
+            if (c.mount > 0) requiredMounts.push_back(c.mount);
+            for (size_t j = 0; j < bot.components.size(); ++j) {
+                if (bot.components[j].parent == static_cast<int>(i) && bot.components[j].parentMount > 0) {
+                    requiredMounts.push_back(bot.components[j].parentMount);
+                }
+            }
+            const bool needHinge = c.hasBurstLimits || ieq(c.type, "BurstMotor") || ieq(c.type, "SpinMotor");
+
+            for (const std::string& candFile : catalog.fallbackCandidatesFor(c.type, c.file)) {
+                const std::string candRel = catalog.modelFor(candFile);
+                if (candRel.empty()) continue;
+                const std::string candPath = resolveGmfPathOnDisk(candRel);
+                std::shared_ptr<const GmfModel> candModel = loadGmfCached(candPath, false);
+                if (!candModel) continue;
+                if (needHinge && candModel->hinges.empty()) continue;
+                bool mountsOk = true;
+                for (int mid : requiredMounts) {
+                    // Check for an exact attachId match (GmfModel::attachPoint falls back to `first`).
+                    bool found = false;
+                    for (const GmfObject& o : candModel->objects) {
+                        if (o.type == 21 && o.attachId == mid) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        mountsOk = false;
+                        break;
+                    }
+                }
+                if (!mountsOk) continue;
+
+                resolvedFiles[i] = candFile;
+                path = candPath;
+                m = candModel;
+                usedFallback = true;
+                out.warnings.push_back("fallback model for " + c.file + " -> " + candFile);
+                break;
+            }
+        }
+
+        if (!m) {
             if (c.type != "SmartZone") out.warnings.push_back("no model for " + c.file);
             continue;
         }
-        std::string path = componentsDir + "/" + rel;
-        {
-            std::error_code ec;
-            if (!std::filesystem::is_regular_file(path, ec)) {
-                const std::filesystem::path p(path);
-                const std::filesystem::path parent = p.parent_path();
-                const std::filesystem::path dirStem = parent.filename();
-                if (!dirStem.empty()) {
-                    const std::filesystem::path alt = parent / (dirStem.string() + ".gmf");
-                    if (std::filesystem::is_regular_file(alt, ec)) {
-                        path = alt.string();
-                    }
-                }
-            }
-        }
-        auto& m = cache[path];
-        if (!m) {
-            try { m = std::make_shared<GmfModel>(loadGmfFile(path)); }
-            catch (const std::exception& e) { out.warnings.push_back(path + ": " + e.what()); continue; }
-        }
         models[i] = m;
+
+        // Skip orphaned children whose direct non-chassis parent failed to resolve/load
+        // instead of collapsing them onto the chassis origin.
+        if (c.parent > 0 && c.parent < static_cast<int>(i) && !models[c.parent]) {
+            out.warnings.push_back("skipping orphan " + c.file + " (missing parent " + std::to_string(c.parent) + ")");
+            continue;
+        }
 
         // Frame of this part's own mount point (model space) and where it must land.
         constexpr float kPi = 3.14159265358979323846f;
         const GmfObject* own = m->attachPoint(c.mount);
-        const Mat4 ownFrame = computeOwnMountFrame(*m, catalog.masterFor(c.file), own);
+        const Mat4 ownFrame = computeOwnMountFrame(*m, catalog.masterFor(resolvedFiles[i]), own);
 
         Mat4 target;
         const bool onChassis = c.parent <= 0 || c.parent >= static_cast<int>(i) || !models[c.parent];
@@ -1267,7 +1435,7 @@ AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const 
             if (!pp) out.warnings.push_back("missing parent mount " + std::to_string(c.parentMount) + " for " + c.file);
             target = computeChildTargetTm(
                 *models[c.parent],
-                catalog.masterFor(bot.components[c.parent].file),
+                catalog.masterFor(resolvedFiles[c.parent]),
                 pp,
                 hingeHosts[c.parent],
                 hingeDeltas[c.parent],
@@ -1293,6 +1461,7 @@ AssembledBot assembleBot(const Bot& bot, const ComponentCatalog& catalog, const 
         }
         PlacedPart p;
         p.componentIndex = static_cast<int>(i);
+        p.resolvedFile = usedFallback ? resolvedFiles[i] : std::string();
         p.modelPath = path;
         p.model = m;
         p.world = world[i];

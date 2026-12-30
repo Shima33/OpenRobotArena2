@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -95,6 +96,9 @@ public:
     std::vector<CatalogItem> catalogItemsForCategory(int category, bool includeCheatbot2 = false) const;
     // Returns preserved original-case `Components\...` path (or normalized input if unknown).
     std::string canonicalFileFor(const std::string& componentFile) const;
+    // Returns deterministically ordered canonical fallback component paths matching `baseType`
+    // (stock TSV entries first, then non-style variants, then stem token overlap, then key order).
+    std::vector<std::string> fallbackCandidatesFor(const std::string& baseType, const std::string& missingFile) const;
 private:
     struct RawTxt {
         std::map<std::string, std::string> kv;
@@ -109,10 +113,12 @@ private:
     std::map<std::string, std::string> models_;
     std::map<std::string, std::string> masters_;
     std::map<std::string, ComponentStats> stats_;
+    std::set<std::string> stockKeys_;
 };
 
 struct PlacedPart {
     int componentIndex = 0;
+    std::string resolvedFile;             // non-empty only when missing c.file fell back to a compatible part
     std::string modelPath;                // absolute path of the .gmf ("" for the chassis)
     std::shared_ptr<const GmfModel> model;  // null for the chassis
     Mat4 world;                           // model space -> bot space
@@ -176,17 +182,22 @@ float computeComponentMassKg(const GmfModel& model, const std::string& masterNam
 
 // Returns true iff attach point `mountId` on `model` rides on `movingBody`
 // (e.g. a hinge's b2 axle or a piston's prismaticBody) rather than the stationary housing.
-bool isAttachPointOnMovingBody(const GmfModel& model, int mountId, const std::string& movingBody);
+// When `mountId` has no explicit `Host =` and `defaultAttachingBody` is non-empty,
+// matches retail FUN_0045ebd0 / FUN_0045d690 by welding unhosted points to `attaching =`.
+bool isAttachPointOnMovingBody(const GmfModel& model, int mountId, const std::string& movingBody,
+                               const std::string& defaultAttachingBody = {});
 
-// Returns true when a 2-body hinged component is mounted to its parent via hg.b2
-// (e.g. DSL flatmotor/dreadmotor/bustermotor whose Point01 is `Host = axle`), making
-// hg.b2 the parent-welded body and hg.b1 the free/spinning body.
-bool isHingedComponentMountedOnB2(const GmfModel& model, int selfMountId, const GmfHinge& hg);
+// Returns true when a 2-body hinged component's retail `master =` body (FUN_0045cf40 /
+// FUN_0045d680, always welded to the parent by FUN_0045ebd0) is hg.b2 rather than hg.b1,
+// making hg.b2 the parent-welded body and hg.b1 the free/spinning body.
+bool isHingedComponentMountedOnB2(const GmfModel& model, const std::string& masterBody,
+                                  const GmfHinge& hg);
 
 // Returns true iff attach point `childParentMountId` on a 2-body hinged component rides on
-// the free/moving side of `hg` (hg.b2 normally, or hg.b1 when mounted on hg.b2).
-bool isAttachPointOnFreeHingeBody(const GmfModel& model, int selfMountId,
-                                  int childParentMountId, const GmfHinge& hg);
+// the free/moving side of `hg` (hg.b2 normally, or hg.b1 when `masterBody` is hg.b2).
+bool isAttachPointOnFreeHingeBody(const GmfModel& model, const std::string& masterBody,
+                                  int childParentMountId, const GmfHinge& hg,
+                                  const std::string& defaultAttachingBody = {});
 
 // Computes the parent-local attach frame for `pp`, applying `parentHingeDelta` on hinged hosts
 // or `masterBodyTmFor` on unhosted attach points (leaving explicit non-hinged hosts raw).

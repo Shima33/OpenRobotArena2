@@ -16,6 +16,7 @@
 #include "formats/gib.hpp"
 #include "formats/gmf.hpp"
 #include "game/combat.hpp"
+#include "scene/bot_assembly.hpp"
 #include "sim/physics_world.hpp"
 
 using namespace ra2::sim;
@@ -1239,54 +1240,142 @@ RA2_TEST(integration, motor_axis_canonicalization, StockAssets) {
     namespace fs = std::filesystem;
     RA2_SKIP_IF(!ctx.env.hasStock(), "Stock Components directory not found");
 
-    auto hasAxleKind = [](const ra2::GmfModel& m) {
-        for (const auto& o : m.objects) {
-            if (o.type != 21) continue;
-            std::string lk;
-            for (char c : o.attachKind) lk += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (lk.find("axle_m") != std::string::npos) return true;
-        }
-        return false;
-    };
-
     const fs::path stockComp = ctx.env.stockRoot / "Components";
     const auto mAng = ra2::loadGmfFile((stockComp / "anglemotor" / "anglemotor1.gmf").string());
     const auto mZ1 = ra2::loadGmfFile((stockComp / "ztek" / "ztek1.gmf").string());
     const auto mZ2 = ra2::loadGmfFile((stockComp / "ztek" / "ztek2.gmf").string());
 
-    RA2_CHECK(hasAxleKind(mAng));
+    // Retail HingeController::Tick() (0x00481450): negate when any axis component < -0.5f.
     RA2_REQUIRE(!mAng.hinges.empty());
     RA2_CHECK_LT(mAng.hinges[0].axis.z, -0.9f);
-    RA2_CHECK_LT(mAng.canonicalMotorAxis(mAng.hinges[0]).z, -0.9f);
+    RA2_CHECK_GT(mAng.canonicalMotorAxis(mAng.hinges[0]).z, 0.9f);
 
-    RA2_CHECK(hasAxleKind(mZ1));
     RA2_REQUIRE(!mZ1.hinges.empty());
     RA2_CHECK_GT(mZ1.hinges[0].axis.z, 0.9f);
-    RA2_CHECK_LT(mZ1.canonicalMotorAxis(mZ1.hinges[0]).z, -0.9f);
+    RA2_CHECK_GT(mZ1.canonicalMotorAxis(mZ1.hinges[0]).z, 0.9f);
 
-    RA2_CHECK(hasAxleKind(mZ2));
     RA2_REQUIRE(!mZ2.hinges.empty());
     RA2_CHECK_GT(mZ2.hinges[0].axis.z, 0.9f);
-    RA2_CHECK_LT(mZ2.canonicalMotorAxis(mZ2.hinges[0]).z, -0.9f);
+    RA2_CHECK_GT(mZ2.canonicalMotorAxis(mZ2.hinges[0]).z, 0.9f);
 
     bool dslChecked = false;
+    bool rwChecked = false;
     std::error_code ec;
     const fs::path dslComp = ctx.env.dslRoot / "Components";
     if (ctx.env.hasDsl() && fs::exists(dslComp / "npcmotors" / "npc-t64.gmf", ec)) {
         dslChecked = true;
         const auto mNpc = ra2::loadGmfFile((dslComp / "npcmotors" / "npc-t64.gmf").string());
         const auto mWm = ra2::loadGmfFile((dslComp / "wheelmotor" / "wheelmotor.GMF").string());
-        RA2_CHECK(hasAxleKind(mNpc));
         RA2_REQUIRE(!mNpc.hinges.empty());
         RA2_CHECK_LT(mNpc.hinges[0].axis.z, -0.9f);
         RA2_CHECK_GT(mNpc.canonicalMotorAxis(mNpc.hinges[0]).z, 0.9f);
 
-        RA2_CHECK(hasAxleKind(mWm));
         RA2_REQUIRE(!mWm.hinges.empty());
         RA2_CHECK_LT(mWm.hinges[0].axis.y, -0.9f);
         RA2_CHECK_GT(mWm.canonicalMotorAxis(mWm.hinges[0]).y, 0.9f);
     }
-    ctx.setNote(fmtNote("dsl=%s", dslChecked ? "ok" : "skip"));
+
+    const fs::path rwRoot = ctx.env.repoRoot / "RA2 RW2004";
+    const fs::path rwComp = rwRoot / "Components";
+    if (fs::is_directory(rwComp, ec)) {
+        rwChecked = true;
+        const auto mEel = ra2::loadGmfFile((rwComp / "TWMmotors" / "TWM3R4straightEEL.gmf").string());
+        const auto mL = ra2::loadGmfFile((rwComp / "TWMmotors" / "TWM3R4straightL.gmf").string());
+        const auto mMp = ra2::loadGmfFile((rwComp / "miniperm" / "miniperm6r.gmf").string());
+        const auto mP = ra2::loadGmfFile((rwComp / "perm" / "perm132_EL.gmf").string());
+        RA2_REQUIRE(!mEel.hinges.empty() && !mL.hinges.empty() && !mMp.hinges.empty() && !mP.hinges.empty());
+        RA2_CHECK_GT(mEel.hinges[0].axis.z, 0.9f);
+        RA2_CHECK_GT(mEel.canonicalMotorAxis(mEel.hinges[0]).z, 0.9f);
+        RA2_CHECK_GT(mL.hinges[0].axis.z, 0.9f);
+        RA2_CHECK_GT(mL.canonicalMotorAxis(mL.hinges[0]).z, 0.9f);
+        RA2_CHECK_GT(mMp.canonicalMotorAxis(mMp.hinges[0]).y, 0.9f);
+        RA2_CHECK_GT(mP.canonicalMotorAxis(mP.hinges[0]).y, 0.9f);
+
+        const fs::path p259 = rwRoot / "Robot Designs" / "259.bot";
+        const fs::path pHypno = rwRoot / "Robot Designs" / "Hypno-Disc.bot";
+        if (fs::is_regular_file(p259, ec) && fs::is_regular_file(pHypno, ec)) {
+            ra2::ComponentCatalog cat;
+            const fs::path cfz = rwRoot / "Components.cfz";
+            if (fs::is_regular_file(cfz, ec)) cat.loadCfz(cfz.string());
+            cat.loadStatsDir(rwComp.string());
+            auto axisBOf = [](const ra2::Vec3& ax, const ra2::Mat4& w) -> ra2::Vec3 {
+                return {
+                    ax.x * w.m[0][0] + ax.y * w.m[1][0] + ax.z * w.m[2][0],
+                    ax.x * w.m[0][1] + ax.y * w.m[1][1] + ax.z * w.m[2][1],
+                    ax.x * w.m[0][2] + ax.y * w.m[1][2] + ax.z * w.m[2][2],
+                };
+            };
+
+            const ra2::Bot b259 = ra2::loadBotFile(p259.string());
+            const ra2::AssembledBot a259 = ra2::assembleBot(b259, cat, rwComp.string());
+            const ra2::PlacedPart* fm259 = nullptr;
+            for (const auto& pp : a259.parts) {
+                if (pp.componentIndex == 3) { fm259 = &pp; break; }
+            }
+            RA2_REQUIRE(fm259 != nullptr && fm259->model && !fm259->model->hinges.empty());
+            const auto& hg259 = fm259->model->hinges[0];
+            const auto* st259 = cat.statsFor(b259.components[3].file);
+            const std::string m259 = (st259 && !st259->masterBody.empty()) ? st259->masterBody : cat.masterFor(b259.components[3].file);
+            RA2_CHECK(!ra2::isHingedComponentMountedOnB2(*fm259->model, m259, hg259));
+            RA2_CHECK_GT(fm259->model->canonicalMotorAxis(hg259, false, fm259->world).y, 0.9f);
+
+            const ra2::Bot bHyp = ra2::loadBotFile(pHypno.string());
+            const ra2::AssembledBot aHyp = ra2::assembleBot(bHyp, cat, rwComp.string());
+            const ra2::PlacedPart* fmHyp = nullptr;
+            for (const auto& pp : aHyp.parts) {
+                if (pp.componentIndex == 2) { fmHyp = &pp; break; }
+            }
+            RA2_REQUIRE(fmHyp != nullptr && fmHyp->model && !fmHyp->model->hinges.empty());
+            const auto& hgHyp = fmHyp->model->hinges[0];
+            const auto* stHyp = cat.statsFor(bHyp.components[2].file);
+            const std::string mHyp = (stHyp && !stHyp->masterBody.empty()) ? stHyp->masterBody : cat.masterFor(bHyp.components[2].file);
+            RA2_CHECK(!ra2::isHingedComponentMountedOnB2(*fmHyp->model, mHyp, hgHyp));
+            RA2_CHECK_GT(fmHyp->model->canonicalMotorAxis(hgHyp, false, fmHyp->world).y, 0.9f);
+        }
+    }
+    ctx.setNote(fmtNote("dsl=%s rw=%s", dslChecked ? "ok" : "skip", rwChecked ? "ok" : "skip"));
+}
+
+RA2_TEST(integration, cassius2_missing_burstmotor_fallback, StockAssets) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path rwRoot = ctx.env.repoRoot / "RA2 RW2004";
+    const fs::path botPath = rwRoot / "AI" / "Cassius 2.bot";
+    const fs::path dataDir = ctx.env.repoRoot / "Robot Arena 2 Decompiled" / "Engine" / "simtest" / "data";
+    if (!fs::is_regular_file(botPath, ec)) {
+        ctx.skip("RA2 RW2004/AI/Cassius 2.bot not present");
+        return;
+    }
+
+    ra2::ComponentCatalog cat;
+    cat.loadTsv((dataDir / "component_models.tsv").string());
+    cat.loadStatsTsv((dataDir / "component_stats.tsv").string());
+    cat.loadAllCfz(rwRoot.string());
+    cat.loadStatsDir((rwRoot / "Components").string());
+
+    const ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    const ra2::AssembledBot ab = ra2::assembleBot(bot, cat, (rwRoot / "Components").string());
+    RA2_REQUIRE_EQ(ab.parts.size(), size_t{27});
+
+    const ra2::PlacedPart* p11 = nullptr;
+    const ra2::PlacedPart* p12 = nullptr;
+    for (const auto& pp : ab.parts) {
+        if (pp.componentIndex == 11) p11 = &pp;
+        if (pp.componentIndex == 12) p12 = &pp;
+        if (pp.componentIndex >= 12 && pp.componentIndex <= 24) {
+            RA2_CHECK_GT(pp.world.m[3][1], 0.10f);
+        }
+    }
+    RA2_REQUIRE(p11 != nullptr && p11->model != nullptr);
+    RA2_CHECK(!p11->model->hinges.empty());
+    std::string rfLow = p11->resolvedFile;
+    std::transform(rfLow.begin(), rfLow.end(), rfLow.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    RA2_CHECK(rfLow.find("snapper2.txt") != std::string::npos);
+
+    RA2_REQUIRE(p12 != nullptr);
+    RA2_CHECK_LT(std::fabs(p12->world.m[3][0]), 0.02f);
+    RA2_CHECK_GT(p12->world.m[3][1], 0.15f);
 }
 
 RA2_TEST(combat, gib_hud_layouts_and_alert_blink, Unit) {

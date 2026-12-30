@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <vector>
 
 #include "core/math.hpp"
@@ -302,6 +304,103 @@ inline bool upgradeWav8To16IfNeeded(std::vector<unsigned char>& bytes) {
 
     bytes = std::move(out);
     return true;
+}
+
+// Fast RIFF/WAVE header duration probe from an in-memory buffer.
+inline float probeWavDurationFromHeader(const unsigned char* data, size_t size) {
+    if (!data || size < 12) return 0.0f;
+    if (std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "WAVE", 4) != 0) {
+        return 0.0f;
+    }
+    auto rd16 = [&](size_t off) -> std::uint16_t {
+        return static_cast<std::uint16_t>(data[off]) |
+               (static_cast<std::uint16_t>(data[off + 1]) << 8);
+    };
+    auto rd32 = [&](size_t off) -> std::uint32_t {
+        return static_cast<std::uint32_t>(data[off]) |
+               (static_cast<std::uint32_t>(data[off + 1]) << 8) |
+               (static_cast<std::uint32_t>(data[off + 2]) << 16) |
+               (static_cast<std::uint32_t>(data[off + 3]) << 24);
+    };
+    std::uint32_t byteRate = 0;
+    std::uint32_t dataSize = 0;
+    size_t pos = 12;
+    while (pos + 8 <= size) {
+        const std::uint32_t csz = rd32(pos + 4);
+        const size_t payload = pos + 8;
+        if (std::memcmp(data + pos, "fmt ", 4) == 0 && csz >= 16 && payload + 16 <= size) {
+            byteRate = rd32(payload + 8);
+            if (byteRate == 0) {
+                const std::uint16_t ch = rd16(payload + 2);
+                const std::uint32_t sr = rd32(payload + 4);
+                const std::uint16_t bps = rd16(payload + 14);
+                if (ch > 0 && sr > 0 && bps >= 8) {
+                    byteRate = sr * ch * (bps / 8u);
+                }
+            }
+        } else if (std::memcmp(data + pos, "data", 4) == 0) {
+            dataSize = csz;
+        }
+        if (byteRate > 0 && dataSize > 0) {
+            return static_cast<float>(dataSize) / static_cast<float>(byteRate);
+        }
+        const size_t step = 8 + static_cast<size_t>(csz) + (static_cast<size_t>(csz) & 1u);
+        if (step < 8 || pos + step <= pos) break;
+        pos += step;
+    }
+    return 0.0f;
+}
+
+// Fast RIFF/WAVE duration probe from disk (seeks past chunk payloads without reading the file).
+inline float probeWavFileDurationSec(const std::string& diskPath) {
+    if (diskPath.empty()) return 0.0f;
+    std::ifstream f(diskPath, std::ios::binary);
+    if (!f) return 0.0f;
+    unsigned char riff[12]{};
+    if (!f.read(reinterpret_cast<char*>(riff), sizeof(riff))) return 0.0f;
+    if (std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
+        return 0.0f;
+    }
+    auto rd16 = [](const unsigned char* p) -> std::uint16_t {
+        return static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8);
+    };
+    auto rd32 = [](const unsigned char* p) -> std::uint32_t {
+        return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+               (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+    };
+    std::uint32_t byteRate = 0;
+    std::uint32_t dataSize = 0;
+    unsigned char chdr[8]{};
+    while (f.read(reinterpret_cast<char*>(chdr), sizeof(chdr))) {
+        const std::uint32_t csz = rd32(chdr + 4);
+        const std::streamoff pad = static_cast<std::streamoff>(csz & 1u);
+        if (std::memcmp(chdr, "fmt ", 4) == 0 && csz >= 16) {
+            unsigned char fmt[16]{};
+            if (!f.read(reinterpret_cast<char*>(fmt), sizeof(fmt))) return 0.0f;
+            byteRate = rd32(fmt + 8);
+            if (byteRate == 0) {
+                const std::uint16_t ch = rd16(fmt + 2);
+                const std::uint32_t sr = rd32(fmt + 4);
+                const std::uint16_t bps = rd16(fmt + 14);
+                if (ch > 0 && sr > 0 && bps >= 8) {
+                    byteRate = sr * ch * (bps / 8u);
+                }
+            }
+            const std::streamoff rem = static_cast<std::streamoff>(csz - 16u) + pad;
+            if (rem > 0) f.seekg(rem, std::ios::cur);
+        } else if (std::memcmp(chdr, "data", 4) == 0) {
+            dataSize = csz;
+            if (byteRate == 0) {
+                f.seekg(static_cast<std::streamoff>(csz) + pad, std::ios::cur);
+            }
+        } else {
+            f.seekg(static_cast<std::streamoff>(csz) + pad, std::ios::cur);
+        }
+        if (byteRate > 0 && dataSize > 0) {
+            return static_cast<float>(dataSize) / static_cast<float>(byteRate);
+        }
+    }
+    return 0.0f;
 }
 
 }  // namespace ra2::audio
