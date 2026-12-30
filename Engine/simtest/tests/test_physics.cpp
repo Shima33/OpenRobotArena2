@@ -3134,3 +3134,141 @@ RA2_TEST(physics, tank_turn_agility_and_no_drift, Unit) {
     ctx.setNote(fmtNote("turnDeg=%.1f peakWy=%.2f stopWy=%.2f maxSide=%.3f",
                         turnDeg, peakWy, wyAfterStop, maxSideSlip));
 }
+
+RA2_TEST(physics, magic_mobility_angular_brake_stability, Unit) {
+    auto makeBox = [](float hx, float hy, float hz, float mass, float fric) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = fric;
+        p.xyz = {
+            -hx, -hy, -hz,   hx, -hy, -hz,   hx,  hy, -hz,  -hx,  hy, -hz,
+            -hx, -hy,  hz,   hx, -hy,  hz,   hx,  hy,  hz,  -hx,  hy,  hz,
+        };
+        return p;
+    };
+    auto makeWheel = [](float r, float hw, float mass, float fric) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = fric;
+        constexpr int kSides = 12;
+        for (int s = 0; s < kSides; ++s) {
+            const float a = (2.f * 3.14159265f * static_cast<float>(s)) / static_cast<float>(kSides);
+            const float x = std::cos(a) * r;
+            const float y = std::sin(a) * r;
+            p.xyz.insert(p.xyz.end(), {x, y, -hw, x, y, hw});
+        }
+        return p;
+    };
+
+    // High attached mass (heavy 294 kg shell) over a compact light chassis (Tempest / BW-Robokilase regime).
+    // Before clamping the grounded quadratic brake (b1=3) and 10 rad/s cap in applyMagicDrive(),
+    // |w| > 5 rad/s triggered explicit-Euler sign-flip explosions past 200+ rad/s and 55+ m/s.
+    PhysicsWorld w;
+    w.addStaticBox({60.f, 0.5f, 60.f}, {0.f, -0.5f, 0.f});
+    const BodyId ch = w.addDynamicCompound({makeBox(0.28f, 0.08f, 0.25f, 35.f, 0.5f)}, {0.f, 0.20f, 0.f}, 1.f, 0, 0);
+    const BodyId shell = w.addDynamicCompound({makeBox(0.55f, 0.12f, 0.55f, 294.f, 0.3f)}, {0.f, 0.45f, 0.f}, 1.f, 0, 1);
+    const auto sh = w.addHinge(ch, shell, {0.f, 0.32f, 0.f}, {0.f, 1.f, 0.f});
+    RA2_REQUIRE_GE(sh, 0);
+
+    const float wzOff[2] = {-0.26f, 0.26f};
+    for (int i = 0; i < 2; ++i) {
+        const float axisSign = (wzOff[i] < 0.f) ? -1.f : 1.f;
+        const BodyId wb = w.addDynamicCompound({makeWheel(0.18f, 0.05f, 8.f, 0.1f)},
+                                               {0.f, 0.18f, wzOff[i]}, 1.f, 0, i + 2);
+        const auto h = w.addHinge(ch, wb, {0.f, 0.18f, wzOff[i]}, {0.f, 0.f, axisSign});
+        const auto mw = w.addMagicWheel(ch, wb, {0.f, 0.18f, wzOff[i]}, {0.f, 0.f, axisSign},
+                                        h, 1.0f, true, 20.f, -1, 0.61f, 0.2f);
+        RA2_REQUIRE_GE(mw, 0);
+    }
+    for (int i = 0; i < 40; ++i) w.advance(PhysicsWorld::kStep);
+
+    w.setAngularVelocity(ch, {8.f, 16.f, -8.f});
+    float maxLinSpd = 0.f;
+    float maxAngSpd = 0.f;
+    for (int i = 0; i < 120; ++i) {
+        w.advance(PhysicsWorld::kStep);
+        const V3 lv = w.linearVelocity(ch);
+        const V3 av = w.angularVelocity(ch);
+        RA2_REQUIRE(std::isfinite(lv.x) && std::isfinite(lv.y) && std::isfinite(lv.z));
+        RA2_REQUIRE(std::isfinite(av.x) && std::isfinite(av.y) && std::isfinite(av.z));
+        maxLinSpd = std::max(maxLinSpd, std::sqrt(lv.x * lv.x + lv.y * lv.y + lv.z * lv.z));
+        maxAngSpd = std::max(maxAngSpd, std::sqrt(av.x * av.x + av.y * av.y + av.z * av.z));
+    }
+    const V3 avEnd = w.angularVelocity(ch);
+    const float endAng = std::sqrt(avEnd.x * avEnd.x + avEnd.y * avEnd.y + avEnd.z * avEnd.z);
+    RA2_CHECK_LT(maxLinSpd, 10.f);
+    RA2_CHECK_LT(maxAngSpd, 25.f);
+    RA2_CHECK_LT(endAng, 2.0f);
+    ctx.setNote(fmtNote("maxV=%.2f maxW=%.2f endW=%.2f", maxLinSpd, maxAngSpd, endAng));
+}
+
+RA2_TEST(physics, offset_axle_wheel_traction_center, Unit) {
+    auto makeBox = [](float cx, float cy, float cz, float hx, float hy, float hz, float mass, float fric) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = fric;
+        p.xyz = {
+            cx - hx, cy - hy, cz - hz,  cx + hx, cy - hy, cz - hz,
+            cx + hx, cy + hy, cz - hz,  cx - hx, cy + hy, cz - hz,
+            cx - hx, cy - hy, cz + hz,  cx + hx, cy - hy, cz + hz,
+            cx + hx, cy + hy, cz + hz,  cx - hx, cy + hy, cz + hz,
+        };
+        return p;
+    };
+    auto makeWheelBox = [](float cx, float cy, float cz, float r, float hw, float mass, float fric) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = fric;
+        constexpr int kSides = 12;
+        for (int s = 0; s < kSides; ++s) {
+            const float a = (2.f * 3.14159265f * static_cast<float>(s)) / static_cast<float>(kSides);
+            const float x = cx + std::cos(a) * r;
+            const float y = cy + std::sin(a) * r;
+            p.xyz.insert(p.xyz.end(), {x, y, cz - hw, x, y, cz + hw});
+        }
+        return p;
+    };
+
+    // Synthetic BW-True Love / slim body geometry: motor axle pivots sit only 0.064 m apart (±0.032 m),
+    // while actual wheel_traction tires sit 0.70 m apart (±0.35 m). At drive = 900 N/wheel, pivot-based
+    // turn torque is ~58 N*m (locked below the retail 145 N*m deadzone), whereas traction-center torque
+    // is ~630 N*m and spins briskly.
+    PhysicsWorld w;
+    w.addStaticBox({60.f, 0.5f, 60.f}, {0.f, -0.5f, 0.f});
+    const BodyId ch = w.addDynamicCompound({makeBox(0.f, 0.16f, 0.f, 0.30f, 0.10f, 0.25f, 120.f, 0.5f)},
+                                           {0.f, 0.05f, 0.f}, 1.f, 0, 0);
+    const float pivotZ[2] = {-0.032f, 0.032f};
+    const float tireZ[2] = {-0.35f, 0.35f};
+    PhysicsWorld::WheelId mw[2] = {-1, -1};
+    for (int i = 0; i < 2; ++i) {
+        const float axisSign = (tireZ[i] < 0.f) ? -1.f : 1.f;
+        const BodyId wb = w.addDynamicCompound({makeWheelBox(0.f, 0.16f, tireZ[i], 0.16f, 0.05f, 6.f, 0.05f)},
+                                               {0.f, 0.05f, 0.f}, 1.f, 0, i + 1);
+        const auto h = w.addHinge(ch, wb, {0.f, 0.21f, pivotZ[i]}, {0.f, 0.f, axisSign});
+        mw[i] = w.addMagicWheel(ch, wb, {0.f, 0.21f, pivotZ[i]}, {0.f, 0.f, axisSign},
+                                h, 1.0f, true, 22.f, -1, 0.61f, 0.2f);
+        w.setWheelGripShape(mw[i], {makeWheelBox(0.f, 0.16f, tireZ[i], 0.16f, 0.05f, 0.f, 0.f).xyz});
+    }
+    for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);
+
+    auto yawFromQuat = [](const Quat4& q) {
+        return std::atan2(2.f * (q.w * q.y + q.x * q.z), 1.f - 2.f * (q.y * q.y + q.z * q.z));
+    };
+    const float yaw0 = yawFromQuat(w.orientation(ch));
+    w.setWheelDrive(mw[0], 900.f, 1.f);
+    w.setWheelDrive(mw[1], 900.f, 1.f);
+    float totalYaw = 0.f;
+    float prevYaw = yaw0;
+    for (int i = 0; i < 360; ++i) {
+        w.advance(PhysicsWorld::kStep);
+        const float cur = yawFromQuat(w.orientation(ch));
+        float d = cur - prevYaw;
+        while (d > 3.14159265f) d -= 6.2831853f;
+        while (d < -3.14159265f) d += 6.2831853f;
+        totalYaw += std::fabs(d);
+        prevYaw = cur;
+    }
+    const float turnDeg = totalYaw * (180.f / 3.14159265f);
+    RA2_CHECK_GT(turnDeg, 90.f);
+    ctx.setNote(fmtNote("turnDeg=%.1f", turnDeg));
+}

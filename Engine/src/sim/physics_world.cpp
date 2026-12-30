@@ -516,7 +516,9 @@ struct PhysicsWorld::Impl {
         int allWheelCount = 0;
         int groundedCount = 0;
         float mass = 1.f;
+        float invMass = 0.f;
         float invIy = 0.f;
+        float invImax = 0.f;
         bool isCar = false;
         bool hasSteered = false;
         bool anyDrive = false;
@@ -840,7 +842,9 @@ void PhysicsWorld::Impl::applyMagicDrive() {
                 rot = wb.GetRotation();
                 myGroup = wb.GetCollisionGroup().GetGroupID();
             }
-            wc.center = pos + rot * w.localPoint;
+            // Use the actual wheel traction mesh center (or wheel body COM), not the motor's inner hinge anchor,
+            // so lever arms match the real track width on offset-axle motors (e.g. slim body, awcopal).
+            wc.center = Vec3(wheelTm.GetTranslation());
             wc.axis = (rot * w.localAxis).Normalized();
 
             struct WheelSupportFilter final : public BodyFilter {
@@ -932,7 +936,11 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             ag.com = Vec3(cb.GetCenterOfMassPosition());
             ag.pv = cb.GetLinearVelocity();
             ag.av = cb.GetAngularVelocity();
-            ag.invIy = cb.GetMotionProperties()->GetInverseInertiaDiagonal().GetY();
+            const MotionProperties* mp = cb.GetMotionProperties();
+            const Vec3 invIDiag = mp->GetInverseInertiaDiagonal();
+            ag.invMass = mp->GetInverseMass();
+            ag.invIy = cb.GetInverseInertia()(1, 1);
+            ag.invImax = std::max({invIDiag.GetX(), invIDiag.GetY(), invIDiag.GetZ()});
         }
     }
     for (int wi = 0; wi < nWheels; ++wi) {
@@ -1055,6 +1063,8 @@ void PhysicsWorld::Impl::applyMagicDrive() {
     for (size_t ci = 0; ci < nChassis; ++ci) {
         const ChassisAgg& gc = im.chassisAggs[ci];
         const BodyID cid(gc.id);
+        const float maxKAng = (gc.invImax > 0.f) ? (0.5f / (gc.invImax * kStep)) : 0.f;
+        const float maxKLin = (gc.invMass > 0.f) ? (0.5f / (gc.invMass * kStep)) : 0.f;
         // 1) Turn torque deadzone (0x00485C32, 145 N*m) + grounded quadratic angular brake (0x00485CB5 -> 0x00485EC0, 0.05 * 60 = 3.0).
         if (gc.driveTorqueSum.Length() > 145.f) {
             bi.AddTorque(cid, gc.driveTorqueSum);
@@ -1075,7 +1085,10 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             const float wMag = gc.av.Length();
             if (wMag > 1e-4f && gc.allWheelCount > 0) {
                 const float gFrac = static_cast<float>(gc.groundedCount) / static_cast<float>(gc.allWheelCount);
-                bi.AddTorque(cid, -gc.av * ((wMag * 3.0f + 4.0f) * gc.mass * gFrac * surfGrip));
+                // Cap explicit-Euler gain so eigenvalues of (I - k*dt*I^-1) stay in [0.5, 1) even for
+                // heavy-shell/light-chassis bots (Tempest) and small AW/BW chassis (BW-Robokilase).
+                const float kBrake = std::min((wMag * 3.0f + 4.0f) * gc.mass * gFrac * surfGrip, maxKAng);
+                bi.AddTorque(cid, -gc.av * kBrake);
             }
         }
 
@@ -1085,9 +1098,11 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             const Vec3 cenOff(avgCen.GetX() - gc.com.GetX(), 0.f, avgCen.GetZ() - gc.com.GetZ());
             const Vec3 avgSup = gc.supportVelSum / static_cast<float>(gc.groundedCount);
             const Vec3 v = gc.pv + gc.av.Cross(cenOff) - avgSup;
-            bi.AddForce(cid, Vec3(-v.GetX() * gc.mass * surfGrip, -v.GetY() * gc.mass, -v.GetZ() * gc.mass * surfGrip));
+            const float kLinX = std::min(gc.mass * surfGrip, maxKLin);
+            const float kLinY = std::min(gc.mass, maxKLin);
+            bi.AddForce(cid, Vec3(-v.GetX() * kLinX, -v.GetY() * kLinY, -v.GetZ() * kLinX));
         } else {
-            bi.AddForce(cid, -gc.pv * (0.10f * gc.mass));
+            bi.AddForce(cid, -gc.pv * std::min(0.10f * gc.mass, maxKLin));
         }
 
         // 3) Speed downforce (0x00485D6E - 0x00485DF3): F_y = -2.0 * |v| * |g|.
@@ -1101,7 +1116,8 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             const float wMag = gc.av.Length();
             if (wMag > 10.f) {
                 const Vec3 excess = gc.av - gc.av * (10.f / wMag);
-                bi.AddTorque(cid, -excess * (6.0f * gc.mass));
+                const float kLim = std::min(6.0f * gc.mass, maxKAng);
+                bi.AddTorque(cid, -excess * kLim);
             }
         }
     }
