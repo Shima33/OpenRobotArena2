@@ -9834,6 +9834,15 @@ int main(int argc, char** argv) {
                             rlEnableDepthTest();
                         }
                     }
+                    auto drawAttachNormalArrow = [&](Vec3 wp, Vec3 wn, float startOff, float shaftLen, float tipLen,
+                                                     Color shaftCol, Color tipCol) {
+                        auto toRl = [](Vec3 p) -> Vector3 { return {p.x, p.y, -p.z}; };
+                        const Vec3 p0{wp.x + wn.x * startOff, wp.y + wn.y * startOff, wp.z + wn.z * startOff};
+                        const Vec3 p1{p0.x + wn.x * shaftLen, p0.y + wn.y * shaftLen, p0.z + wn.z * shaftLen};
+                        const Vec3 p2{p1.x + wn.x * tipLen,   p1.y + wn.y * tipLen,   p1.z + wn.z * tipLen};
+                        DrawCylinderEx(toRl(p0), toRl(p1), 0.0055f, 0.0055f, 6, shaftCol);
+                        DrawCylinderEx(toRl(p1), toRl(p2), 0.0135f, 0.001f, 8, tipCol);
+                    };
                     if (compMode && ws.placingActive) {
                         for (size_t si = 0; si < wsHostSlots.size(); ++si) {
                             const auto& sl = wsHostSlots[si];
@@ -9843,6 +9852,9 @@ int main(int argc, char** argv) {
                             const Vector3 pos{sl.worldPos.x, sl.worldPos.y, -sl.worldPos.z};
                             DrawCube(pos, sz, sz, sz, c);
                             DrawCubeWires(pos, sz, sz, sz, isSnap ? ORANGE : Color{20, 90, 30, 255});
+                            drawAttachNormalArrow(sl.worldPos, sl.worldNormal, sz * 0.5f, 0.048f, 0.024f,
+                                                  isSnap ? YELLOW : Color{70, 240, 105, 225},
+                                                  isSnap ? ORANGE : Color{170, 255, 185, 255});
                         }
                     }
                     if (compMode && ws.placingActive && (ws.mirrorX || ws.mirrorZ) && !ws.loadedBot.components.empty()) {
@@ -9993,6 +10005,27 @@ int main(int argc, char** argv) {
                                     *ws.compPreviewModel, item.world, nullptr, cst);
                                 for (const auto& o : obbs) {
                                     if (!o.passthru && !o.isMotorAxle) drawObbWireframe(o, Color{255, 70, 70, 220});
+                                }
+                            }
+                            const std::string candMaster = catalog.masterFor(ws.compActiveFile);
+                            for (size_t itemIdx = 0; itemIdx < ws.placeGroup.items.size(); ++itemIdx) {
+                                const auto& item = ws.placeGroup.items[itemIdx];
+                                const auto candAps = ra2::placer::computeCandidateAttachPoints(
+                                    *ws.compPreviewModel, candMaster, item.world, item.comp.mount);
+                                for (const auto& ap : candAps) {
+                                    const Vector3 pos{ap.worldPos.x, ap.worldPos.y, -ap.worldPos.z};
+                                    if (!ap.isSelectedMount && ap.canHostChild) {
+                                        constexpr float sz = 0.036f;
+                                        DrawCube(pos, sz, sz, sz, Color{55, 220, 255, 235});
+                                        DrawCubeWires(pos, sz, sz, sz, Color{10, 85, 120, 255});
+                                        drawAttachNormalArrow(ap.worldPos, ap.worldNormal, sz * 0.5f, 0.056f, 0.028f,
+                                                              Color{55, 220, 255, 240},
+                                                              Color{175, 248, 255, 255});
+                                    } else if (ap.isSelectedMount && (item.comp.parent == 0 || itemIdx > 0)) {
+                                        constexpr float sz = 0.028f;
+                                        DrawCube(pos, sz, sz, sz, YELLOW);
+                                        DrawCubeWires(pos, sz, sz, sz, ORANGE);
+                                    }
                                 }
                             }
                         }

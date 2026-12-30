@@ -38,6 +38,15 @@ struct HostAttachSlot {
     std::uint32_t flags = kAttachNone;
 };
 
+struct CandidateAttachPoint {
+    int id = 0;
+    std::uint32_t flags = kAttachNone;
+    Vec3 worldPos{};
+    Vec3 worldNormal{0.f, 0.f, 1.f};
+    bool isSelectedMount = false;
+    bool canHostChild = false;
+};
+
 struct Obb {
     Vec3 center{};
     Vec3 axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
@@ -98,6 +107,12 @@ bool isAttachPointOccupied(const Bot& bot, int compIdx, int attachId);
 std::vector<HostAttachSlot> findCompatibleHostSlots(const Bot& bot,
                                                     const AssembledBot& assembled,
                                                     std::uint32_t childMountFlags);
+
+std::vector<CandidateAttachPoint> computeCandidateAttachPoints(
+    const GmfModel& candModel,
+    const std::string& masterName,
+    const Mat4& candWorld,
+    int selectedMountId);
 
 std::vector<Obb> extractComponentObbs(const GmfModel& model,
                                       const Mat4& world,

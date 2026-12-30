@@ -390,6 +390,30 @@ std::vector<HostAttachSlot> findCompatibleHostSlots(const Bot& bot,
     return out;
 }
 
+std::vector<CandidateAttachPoint> computeCandidateAttachPoints(
+    const GmfModel& candModel,
+    const std::string& masterName,
+    const Mat4& candWorld,
+    int selectedMountId) {
+    std::vector<CandidateAttachPoint> out;
+    for (const GmfObject& o : candModel.objects) {
+        if (o.type != 21 || o.attachId < 0) continue;
+        const Mat4 apWorld = computeParentAttachTm(candModel, masterName, &o, "", Mat4{}) * candWorld;
+        CandidateAttachPoint cap;
+        cap.id = o.attachId;
+        cap.flags = parseAttachFlags(o.attachKind);
+        cap.worldPos = {apWorld.m[3][0], apWorld.m[3][1], apWorld.m[3][2]};
+        cap.worldNormal = norm3({apWorld.m[2][0], apWorld.m[2][1], apWorld.m[2][2]});
+        cap.isSelectedMount = (o.attachId == selectedMountId);
+        cap.canHostChild = (cap.flags & (kAttachGenericM | kAttachGenericF | kAttachAxleM | kAttachAxleF)) != 0;
+        out.push_back(cap);
+    }
+    std::sort(out.begin(), out.end(), [](const CandidateAttachPoint& a, const CandidateAttachPoint& b) {
+        return a.id < b.id;
+    });
+    return out;
+}
+
 std::vector<Obb> extractComponentObbs(const GmfModel& model,
                                       const Mat4& world,
                                       const PlacedPart* placedPart,

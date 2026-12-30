@@ -3045,3 +3045,89 @@ RA2_TEST(workshop, team_hq_per_install_isolation, Unit) {
         ctx.setNote(fmtNote("stock=%zu dsl21=%zu", liveStock.teams().size(), liveDsl.teams().size()));
     }
 }
+
+RA2_TEST(workshop, candidate_attach_points_preview, Unit) {
+    using namespace ra2::placer;
+    constexpr float kPiLocal = 3.14159265358979323846f;
+
+    ra2::GmfModel mdl;
+    auto addAp = [&](int id, const char* kind, ra2::Vec3 pos, ra2::Vec3 zAxis) {
+        ra2::GmfObject o;
+        o.type = 21;
+        o.attachId = id;
+        o.attachKind = kind;
+        ra2::Mat4 tm;
+        // Build orthonormal basis with row 2 = zAxis.
+        const ra2::Vec3 z = zAxis;
+        ra2::Vec3 x{0.f, 0.f, 0.f};
+        if (std::fabs(z.z) > 0.9f) x = {1.f, 0.f, 0.f};
+        else if (std::fabs(z.x) > 0.9f) x = {0.f, 1.f, 0.f};
+        else x = {1.f, 0.f, 0.f};
+        const ra2::Vec3 y{z.y * x.z - z.z * x.y, z.z * x.x - z.x * x.z, z.x * x.y - z.y * x.x};
+        tm.m[0][0] = x.x; tm.m[0][1] = x.y; tm.m[0][2] = x.z;
+        tm.m[1][0] = y.x; tm.m[1][1] = y.y; tm.m[1][2] = y.z;
+        tm.m[2][0] = z.x; tm.m[2][1] = z.y; tm.m[2][2] = z.z;
+        tm.m[3][0] = pos.x; tm.m[3][1] = pos.y; tm.m[3][2] = pos.z;
+        o.tm = tm;
+        mdl.objects.push_back(o);
+    };
+    addAp(3, "Axle_M", {0.f, 0.f, -0.3f}, {0.f, 0.f, -1.f});
+    addAp(1, "Base_F", {0.f, 0.f, 0.f}, {0.f, 0.f, 1.f});
+    addAp(2, "Generic_M, Generic_F, Axle_F", {0.2f, 0.f, 0.f}, {1.f, 0.f, 0.f});
+
+    const auto pts0 = computeCandidateAttachPoints(mdl, "", ra2::Mat4{}, 1);
+    RA2_REQUIRE_EQ(pts0.size(), size_t{3});
+    RA2_CHECK_EQ(pts0[0].id, 1);
+    RA2_CHECK(pts0[0].isSelectedMount);
+    RA2_CHECK(!pts0[0].canHostChild);
+
+    RA2_CHECK_EQ(pts0[1].id, 2);
+    RA2_CHECK(!pts0[1].isSelectedMount);
+    RA2_CHECK(pts0[1].canHostChild);
+    RA2_CHECK(std::fabs(pts0[1].worldPos.x - 0.2f) < 1e-5f);
+    RA2_CHECK(std::fabs(pts0[1].worldNormal.x - 1.f) < 1e-5f);
+
+    RA2_CHECK_EQ(pts0[2].id, 3);
+    RA2_CHECK(!pts0[2].isSelectedMount);
+    RA2_CHECK(pts0[2].canHostChild);
+    RA2_CHECK(std::fabs(pts0[2].worldPos.z + 0.3f) < 1e-5f);
+    RA2_CHECK(std::fabs(pts0[2].worldNormal.z + 1.f) < 1e-5f);
+
+    const ra2::Mat4 rot90 = ra2::rotationZ(kPiLocal * 0.5f);
+    const auto ptsR = computeCandidateAttachPoints(mdl, "", rot90, 1);
+    RA2_REQUIRE_EQ(ptsR.size(), size_t{3});
+    const float nLen = std::sqrt(ptsR[1].worldNormal.x * ptsR[1].worldNormal.x +
+                                 ptsR[1].worldNormal.y * ptsR[1].worldNormal.y +
+                                 ptsR[1].worldNormal.z * ptsR[1].worldNormal.z);
+    const float nDot = ptsR[1].worldNormal.x * pts0[1].worldNormal.x +
+                       ptsR[1].worldNormal.y * pts0[1].worldNormal.y +
+                       ptsR[1].worldNormal.z * pts0[1].worldNormal.z;
+    RA2_CHECK(std::fabs(nLen - 1.f) < 1e-5f);
+    RA2_CHECK(std::fabs(nDot) < 1e-4f);
+    RA2_CHECK(std::fabs(ptsR[1].worldNormal.y - 1.f) < 1e-4f);
+
+    if (ctx.env.hasStock()) {
+        const std::string extPath = (ctx.env.stockRoot / "Components" / "extender_square" / "sq_extender1.gmf").string();
+        if (std::filesystem::is_regular_file(extPath)) {
+            const ra2::GmfModel extMdl = ra2::loadGmfFile(extPath);
+            const auto e0 = computeCandidateAttachPoints(extMdl, "", ra2::Mat4{}, 1);
+            const auto eR = computeCandidateAttachPoints(extMdl, "", rot90, 1);
+            RA2_REQUIRE(e0.size() >= size_t{4});
+            RA2_REQUIRE_EQ(e0.size(), eR.size());
+            size_t hostCount = 0;
+            for (size_t i = 0; i < e0.size(); ++i) {
+                if (e0[i].canHostChild) ++hostCount;
+                const float l0 = std::sqrt(e0[i].worldNormal.x * e0[i].worldNormal.x +
+                                           e0[i].worldNormal.y * e0[i].worldNormal.y +
+                                           e0[i].worldNormal.z * e0[i].worldNormal.z);
+                const float lR = std::sqrt(eR[i].worldNormal.x * eR[i].worldNormal.x +
+                                           eR[i].worldNormal.y * eR[i].worldNormal.y +
+                                           eR[i].worldNormal.z * eR[i].worldNormal.z);
+                RA2_CHECK(std::fabs(l0 - 1.f) < 1e-4f);
+                RA2_CHECK(std::fabs(lR - 1.f) < 1e-4f);
+            }
+            RA2_CHECK(hostCount >= size_t{3});
+            ctx.setNote(fmtNote("sq_extender1 aps=%zu hosts=%zu", e0.size(), hostCount));
+        }
+    }
+}
