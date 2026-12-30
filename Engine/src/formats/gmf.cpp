@@ -442,10 +442,42 @@ const GmfObject* GmfModel::attachPoint(int id) const {
     return first;
 }
 
+namespace {
+
+bool ieqGmf(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 Vec3 GmfModel::canonicalMotorAxis(const GmfHinge& hg) const {
     // Retail HingeController::Tick() (0x00481450) checks the hinge axis in Body2's local frame
-    // and negates motor velocity when any component < -0.5f. Retail never inspects Axle_M attach points.
-    if (hg.axis.x < -0.5f || hg.axis.y < -0.5f || hg.axis.z < -0.5f) {
+    // (hkHinge+0x60..+0x68 = m_axisB) and negates motor velocity when any component < -0.5f.
+    Vec3 axisB = hg.axis;
+    const float len = std::sqrt(axisB.x * axisB.x + axisB.y * axisB.y + axisB.z * axisB.z);
+    if (len > 1e-6f) {
+        axisB = {axisB.x / len, axisB.y / len, axisB.z / len};
+    }
+    for (const GmfBodyTm& b : allBodies) {
+        if (ieqGmf(b.name, hg.b2)) {
+            const Mat4 r = orthonormalizeRigid(b.tm);
+            // Row-vector convention: model = local * R => local = model * R^T.
+            axisB = {
+                axisB.x * r.m[0][0] + axisB.y * r.m[0][1] + axisB.z * r.m[0][2],
+                axisB.x * r.m[1][0] + axisB.y * r.m[1][1] + axisB.z * r.m[1][2],
+                axisB.x * r.m[2][0] + axisB.y * r.m[2][1] + axisB.z * r.m[2][2],
+            };
+            break;
+        }
+    }
+    if (axisB.x < -0.5f || axisB.y < -0.5f || axisB.z < -0.5f) {
         return {-hg.axis.x, -hg.axis.y, -hg.axis.z};
     }
     return hg.axis;
@@ -468,17 +500,6 @@ Vec3 GmfModel::canonicalMotorAxis(const GmfHinge& hg, bool mountedOnB2, const Ma
 }
 
 namespace {
-
-bool ieqGmf(const std::string& a, const std::string& b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
 
 Mat4 resolveObjectTmImpl(const GmfModel& model, const GmfObject& o, int depth) {
     if (o.type != 2 && o.type != 24) return o.tm;

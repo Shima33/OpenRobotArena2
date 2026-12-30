@@ -138,7 +138,8 @@ struct GmfModel {
     bool hasConstraints = false;
     const GmfObject* attachPoint(int id) const;
     const GmfMaterial* findMaterial(int ref) const;
-    // Retail HingeController::Tick() (0x00481450) motor axis polarity: negates when any component < -0.5f.
+    // Retail HingeController::Tick() (0x00481450) motor axis polarity: negates when any component
+    // of the hinge axis in Body2's (hg.b2) local rigid-body frame is < -0.5f.
     Vec3 canonicalMotorAxis(const GmfHinge& hg) const;
     Vec3 canonicalMotorAxis(const GmfHinge& hg, bool mountedOnB2, const Mat4& partWorld) const;
     // Retail FUN_004afd30 / FUN_004b0650 / FUN_004031c0 rigid-body object transform:

@@ -1244,19 +1244,71 @@ RA2_TEST(integration, motor_axis_canonicalization, StockAssets) {
     const auto mAng = ra2::loadGmfFile((stockComp / "anglemotor" / "anglemotor1.gmf").string());
     const auto mZ1 = ra2::loadGmfFile((stockComp / "ztek" / "ztek1.gmf").string());
     const auto mZ2 = ra2::loadGmfFile((stockComp / "ztek" / "ztek2.gmf").string());
+    const auto mRed = ra2::loadGmfFile((stockComp / "redbird" / "redbird1.gmf").string());
 
-    // Retail HingeController::Tick() (0x00481450): negate when any axis component < -0.5f.
+    // Retail HingeController::Tick() (0x00481450): negate when any component of the hinge axis
+    // transformed into Body2's (hg.b2) local rigid-body frame is < -0.5f.
     RA2_REQUIRE(!mAng.hinges.empty());
     RA2_CHECK_LT(mAng.hinges[0].axis.z, -0.9f);
-    RA2_CHECK_GT(mAng.canonicalMotorAxis(mAng.hinges[0]).z, 0.9f);
+    RA2_CHECK_LT(mAng.canonicalMotorAxis(mAng.hinges[0]).z, -0.9f);  // inB2 = (0, +1, 0) -> keep
 
     RA2_REQUIRE(!mZ1.hinges.empty());
     RA2_CHECK_GT(mZ1.hinges[0].axis.z, 0.9f);
-    RA2_CHECK_GT(mZ1.canonicalMotorAxis(mZ1.hinges[0]).z, 0.9f);
+    RA2_CHECK_LT(mZ1.canonicalMotorAxis(mZ1.hinges[0]).z, -0.9f);   // inB2 = (0, -1, 0) -> flip
 
     RA2_REQUIRE(!mZ2.hinges.empty());
     RA2_CHECK_GT(mZ2.hinges[0].axis.z, 0.9f);
-    RA2_CHECK_GT(mZ2.canonicalMotorAxis(mZ2.hinges[0]).z, 0.9f);
+    RA2_CHECK_LT(mZ2.canonicalMotorAxis(mZ2.hinges[0]).z, -0.9f);   // inB2 = (0, -1, 0) -> flip
+
+    RA2_REQUIRE(!mRed.hinges.empty());
+    RA2_CHECK_LT(mRed.hinges[0].axis.z, -0.9f);
+    RA2_CHECK_LT(mRed.canonicalMotorAxis(mRed.hinges[0]).z, -0.9f);  // inB2 = (0, +1, 0) -> keep
+
+    // Live Stock bot check: Ripblade (comp 23 ztek1, On/Off CCW) must upwardcut at front edge (-Z RA2 / +Z Jolt),
+    // and Backyard Ripper (comp 10 ztek1) must align with outward Axle_M (-Z).
+    {
+        std::error_code stockEc;
+        const fs::path pRip = ctx.env.stockRoot / "AI" / "Team14" / "Bot1.bot";
+        const fs::path pByd = ctx.env.stockRoot / "AI" / "Team14" / "Bot2.bot";
+        const fs::path stockCfz = ctx.env.stockRoot / "Components.cfz";
+        if (fs::is_regular_file(pRip, stockEc) && fs::is_regular_file(pByd, stockEc) &&
+            fs::is_regular_file(stockCfz, stockEc)) {
+            ra2::ComponentCatalog stockCat;
+            stockCat.loadCfz(stockCfz.string());
+
+            const ra2::Bot bRip = ra2::loadBotFile(pRip.string());
+            const ra2::AssembledBot aRip = ra2::assembleBot(bRip, stockCat, stockComp.string());
+            const ra2::PlacedPart* zRip = nullptr;
+            for (const auto& pp : aRip.parts) {
+                if (pp.componentIndex == 23) { zRip = &pp; break; }
+            }
+            RA2_REQUIRE(zRip != nullptr && zRip->model && !zRip->model->hinges.empty());
+            const auto& hgRip = zRip->model->hinges[0];
+            const auto* stRip = stockCat.statsFor(bRip.components[23].file);
+            const std::string mRip = (stRip && !stRip->masterBody.empty()) ? stRip->masterBody : stockCat.masterFor(bRip.components[23].file);
+            const bool b2Rip = ra2::isHingedComponentMountedOnB2(*zRip->model, mRip, hgRip);
+            const ra2::Vec3 localAx = zRip->model->canonicalMotorAxis(hgRip, b2Rip, zRip->world);
+            const ra2::Vec3 axRa2{
+                localAx.x * zRip->world.m[0][0] + localAx.y * zRip->world.m[1][0] + localAx.z * zRip->world.m[2][0],
+                localAx.x * zRip->world.m[0][1] + localAx.y * zRip->world.m[1][1] + localAx.z * zRip->world.m[2][1],
+                localAx.x * zRip->world.m[0][2] + localAx.y * zRip->world.m[1][2] + localAx.z * zRip->world.m[2][2],
+            };
+            // Z-reflection to Jolt space; Ripblade comp 23 is wired "On/Off Counter-clockwise" (t = -1), motorSign = -1 => omega = +speed * axJ.
+            const ra2::Vec3 axJ{axRa2.x, axRa2.y, -axRa2.z};
+            const ra2::Vec3 rFront{0.f, 0.f, 1.f};  // front edge of disc (RA2 -Z => Jolt +Z)
+            const float vy = axJ.z * rFront.x - axJ.x * rFront.z;
+            RA2_CHECK_GT(vy, 0.5f);
+
+            const ra2::Bot bByd = ra2::loadBotFile(pByd.string());
+            const ra2::AssembledBot aByd = ra2::assembleBot(bByd, stockCat, stockComp.string());
+            const ra2::PlacedPart* zByd = nullptr;
+            for (const auto& pp : aByd.parts) {
+                if (pp.componentIndex == 10) { zByd = &pp; break; }
+            }
+            RA2_REQUIRE(zByd != nullptr && zByd->model && !zByd->model->hinges.empty());
+            RA2_CHECK_LT(zByd->model->canonicalMotorAxis(zByd->model->hinges[0]).z, -0.9f);
+        }
+    }
 
     bool dslChecked = false;
     bool rwChecked = false;
