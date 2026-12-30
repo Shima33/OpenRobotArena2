@@ -4441,6 +4441,20 @@ int main(int argc, char** argv) {
         }
         return sig;
     };
+    auto pollPlayerSwitchInputs = [&](int slot) {
+        if (slot < 0 || slot >= static_cast<int>(slots.size()) || slot >= static_cast<int>(sim.size())) return;
+        std::map<int, bool>& swState = sim[slot].switchStates;
+        for (const BotControl& c : slots[slot].bot.controls) {
+            if (c.kind[2] != ra2::wiring::kCtrlSwitch) continue;
+            const int id = c.kind[0], ax = c.kind[1] & 0xF;
+            if (id < 0 || id > 64) continue;
+            const int idx = (id << 4) | ax;
+            if (!c.keys.empty() && c.keys[0] > 0) {
+                const int rk = diToRaylib(c.keys[0]);
+                if (rk != KEY_NULL && IsKeyPressed(rk)) swState[idx] = !swState[idx];
+            }
+        }
+    };
     auto keySignals = [&](int slot) -> const std::vector<float>& {
         std::vector<float>& sig = sim[slot].cmdSignals;
         std::fill(sig.begin(), sig.end(), 0.f);
@@ -4451,10 +4465,6 @@ int main(int argc, char** argv) {
             const int idx = (id << 4) | ax;
             if (static_cast<int>(sig.size()) <= idx) sig.resize(idx + 1, 0.f);
             if (c.kind[2] == ra2::wiring::kCtrlSwitch) {
-                if (!c.keys.empty() && c.keys[0] > 0) {
-                    const int rk = diToRaylib(c.keys[0]);
-                    if (rk != KEY_NULL && IsKeyPressed(rk)) swState[idx] = !swState[idx];
-                }
                 sig[idx] = swState[idx] ? 1.f : 0.f;
             } else {
                 auto down = [&](size_t k) { return k < c.keys.size() && c.keys[k] > 0 && IsKeyDown(diToRaylib(c.keys[k])); };
@@ -5918,6 +5928,7 @@ int main(int argc, char** argv) {
                 int elimPts = 0;
                 for (const auto& sn : snaps) if (sn.slot == elimSlot) { elimPts = sn.points; break; }
                 annih.finishRound(elimSlot, slots[elimSlot].bot.name, reason, elimPts);
+                if (clockExpired) matchElapsed = effectiveTimeLimit;
                 matchOver = true;
                 timeUp = clockExpired;
                 winnerSlot = annih.tournamentOver ? annih.championSlot : -1;
@@ -5952,6 +5963,7 @@ int main(int argc, char** argv) {
         }
         const float effectiveTimeLimit = headless ? headlessTimeLimit : static_cast<float>(kTimeLimits[timeLimitIdx]);
         if (effectiveTimeLimit > 0.f && matchElapsed >= effectiveTimeLimit - 1e-3f) {
+            matchElapsed = effectiveTimeLimit;
             matchOver = true;
             timeUp = true;
             if (matchType == MatchType::KingOfTheHill) {
@@ -6961,6 +6973,10 @@ int main(int argc, char** argv) {
                     for (size_t k = 0; k < sim.size(); ++k) {
                         if (sim[k].eliminated) sim[k].elimAge += dt;
                     }
+                }
+                if (!headless && liveArenaSim && !slots.empty() && !sim.empty() && slots[0].loaded &&
+                    !slots[0].isAi && (inTestRobot || !autoDrive) && !sim[0].eliminated && (!matchOver || winnerSlot == 0)) {
+                    pollPlayerSwitchInputs(0);
                 }
                 if (doSimStep && liveArenaSim) {
                     if (inTestRobot) {
@@ -10010,8 +10026,16 @@ int main(int argc, char** argv) {
                             const std::string candMaster = catalog.masterFor(ws.compActiveFile);
                             for (size_t itemIdx = 0; itemIdx < ws.placeGroup.items.size(); ++itemIdx) {
                                 const auto& item = ws.placeGroup.items[itemIdx];
+                                std::string candHingeHost;
+                                ra2::Mat4 candHingeDelta;
+                                if (item.comp.type == "BurstMotor" && !ws.compPreviewModel->hinges.empty()) {
+                                    const auto& hg = ws.compPreviewModel->hinges[0];
+                                    candHingeHost = hg.b2;
+                                    candHingeDelta = ra2::computeBurstHingeDelta(*ws.compPreviewModel, hg, item.world, item.comp.burstStart);
+                                }
                                 const auto candAps = ra2::placer::computeCandidateAttachPoints(
-                                    *ws.compPreviewModel, candMaster, item.world, item.comp.mount);
+                                    *ws.compPreviewModel, candMaster, item.world, item.comp.mount,
+                                    candHingeHost, candHingeDelta);
                                 for (const auto& ap : candAps) {
                                     const Vector3 pos{ap.worldPos.x, ap.worldPos.y, -ap.worldPos.z};
                                     if (!ap.isSelectedMount && ap.canHostChild) {
@@ -13812,8 +13836,9 @@ int main(int argc, char** argv) {
         } else {
             lastZoneMsgT = std::max(0.f, lastZoneMsgT - dt);
             const int lim = kTimeLimits[timeLimitIdx];
-            const int dispSecs = lim > 0 ? std::max(0, static_cast<int>(std::ceil(lim - matchElapsed)))
-                                         : static_cast<int>(matchElapsed);
+            const int dispSecs = lim > 0
+                ? (timeUp ? 0 : std::max(0, static_cast<int>(std::ceil(lim - matchElapsed))))
+                : static_cast<int>(matchElapsed);
             const char* tStr = TextFormat("Time: %d:%02d", dispSecs / 60, dispSecs % 60);
             const int tFs = 16;
             const int tw = MeasureText(tStr, tFs);

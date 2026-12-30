@@ -374,10 +374,7 @@ std::vector<HostAttachSlot> findCompatibleHostSlots(const Bot& bot,
             if (isAttachPointOccupied(bot, p.componentIndex, o.attachId)) continue;
             const std::uint32_t pFlags = parseAttachFlags(o.attachKind);
             if (!attachPointsCompatible(pFlags, childMountFlags)) continue;
-            Mat4 ow = p.objectWorld(o);
-            if (o.attachHost.empty()) {
-                ow = (o.tm * masterBodyTmFor(*p.model, "")) * p.world;
-            }
+            const Mat4 ow = computeParentAttachTm(*p.model, "", &o, p.hingeHost, p.hingeDelta) * p.world;
             HostAttachSlot slot;
             slot.parentComp = p.componentIndex;
             slot.parentMount = o.attachId;
@@ -394,11 +391,13 @@ std::vector<CandidateAttachPoint> computeCandidateAttachPoints(
     const GmfModel& candModel,
     const std::string& masterName,
     const Mat4& candWorld,
-    int selectedMountId) {
+    int selectedMountId,
+    const std::string& hingeHost,
+    const Mat4& hingeDelta) {
     std::vector<CandidateAttachPoint> out;
     for (const GmfObject& o : candModel.objects) {
         if (o.type != 21 || o.attachId < 0) continue;
-        const Mat4 apWorld = computeParentAttachTm(candModel, masterName, &o, "", Mat4{}) * candWorld;
+        const Mat4 apWorld = computeParentAttachTm(candModel, masterName, &o, hingeHost, hingeDelta) * candWorld;
         CandidateAttachPoint cap;
         cap.id = o.attachId;
         cap.flags = parseAttachFlags(o.attachKind);
@@ -1189,7 +1188,9 @@ MirroredPlacementGroup buildAndValidateMirroredPlacement(
         bool foundPrimaryHost = false;
         if (const PlacedPart* pp = findPlacedPart(assembled, primary.parent); pp && pp->model) {
             if (const GmfObject* ap = pp->model->attachPoint(primary.parentMount)) {
-                const Mat4 ow = pp->objectWorld(*ap);
+                const Mat4 ow = computeParentAttachTm(
+                    *pp->model, catalog.masterFor(bot.components[primary.parent].file),
+                    ap, pp->hingeHost, pp->hingeDelta) * pp->world;
                 hPos = {ow.m[3][0], ow.m[3][1], ow.m[3][2]};
                 foundPrimaryHost = true;
             }

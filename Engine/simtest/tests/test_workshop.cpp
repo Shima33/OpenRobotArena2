@@ -3131,3 +3131,88 @@ RA2_TEST(workshop, candidate_attach_points_preview, Unit) {
         }
     }
 }
+
+RA2_TEST(workshop, burst_motor_attach_rotation, Unit) {
+    using namespace ra2::placer;
+    constexpr float kPiLocal = 3.14159265358979323846f;
+
+    // Synthetic check: attach point hosted on bmotor_axle rotates with hingeDelta while unhosted point stays fixed.
+    ra2::GmfModel mdl;
+    {
+        ra2::GmfObject unhosted;
+        unhosted.type = 21;
+        unhosted.attachId = 1;
+        unhosted.attachKind = "Base_F";
+        unhosted.tm = ra2::Mat4{};
+        mdl.objects.push_back(unhosted);
+
+        ra2::GmfObject hosted;
+        hosted.type = 21;
+        hosted.attachId = 4;
+        hosted.attachKind = "Generic_M";
+        hosted.attachHost = "bmotor_axle";
+        hosted.tm.m[0][0] = 0.f; hosted.tm.m[0][1] = 1.f; hosted.tm.m[0][2] = 0.f;
+        hosted.tm.m[1][0] = 0.f; hosted.tm.m[1][1] = 0.f; hosted.tm.m[1][2] = 1.f;
+        hosted.tm.m[2][0] = 1.f; hosted.tm.m[2][1] = 0.f; hosted.tm.m[2][2] = 0.f;
+        mdl.objects.push_back(hosted);
+    }
+
+    const auto pts0 = computeCandidateAttachPoints(mdl, "", ra2::Mat4{}, 1);
+    const auto ptsRot = computeCandidateAttachPoints(
+        mdl, "", ra2::Mat4{}, 1, "bmotor_axle", ra2::rotationZ(kPiLocal * 0.5f));
+    RA2_REQUIRE_EQ(pts0.size(), size_t{2});
+    RA2_REQUIRE_EQ(ptsRot.size(), size_t{2});
+    // ID 1 (unhosted) stays at (0, 0, 1).
+    RA2_CHECK(std::fabs(ptsRot[0].worldNormal.z - 1.f) < 1e-4f);
+    // ID 4 (bmotor_axle) rotates from (1, 0, 0) to (0, 1, 0).
+    RA2_CHECK(std::fabs(pts0[1].worldNormal.x - 1.f) < 1e-4f);
+    RA2_CHECK(std::fabs(ptsRot[1].worldNormal.x) < 1e-4f);
+    RA2_CHECK(std::fabs(ptsRot[1].worldNormal.y - 1.f) < 1e-4f);
+
+    if (ctx.env.hasStock()) {
+        ra2::ComponentCatalog cat;
+        RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+        const std::string bmFile = cat.canonicalFileFor("Components\\burstmotor.txt");
+        if (!bmFile.empty() && !cat.modelFor(bmFile).empty()) {
+            const std::string compDir = (ctx.env.stockRoot / "Components").string();
+            ScopedTempDir tmp("bm_attach_rot");
+            const auto botPath = tmp / "bm.bot";
+            RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "BurstTest"));
+            ra2::Bot bot = ra2::loadBotFile(botPath.string());
+            ra2::BotComponent bm = makeChassisPlacement("BurstMotor", bmFile, 1, {0.f, 0.f, 0.f}, 0.f, 0.f);
+            bm.hasBurstLimits = true;
+            bm.burstStart = 0.f;
+            bm.burstEnd = kPiLocal * 0.5f;
+            bot.components.push_back(bm);
+
+            const ra2::AssembledBot asm0 = ra2::assembleBot(bot, cat, compDir);
+            const auto slots0 = findCompatibleHostSlots(bot, asm0, kAttachGenericF);
+
+            bot.components[1].burstStart = kPiLocal * 0.5f;
+            const ra2::AssembledBot asm90 = ra2::assembleBot(bot, cat, compDir);
+            const auto slots90 = findCompatibleHostSlots(bot, asm90, kAttachGenericF);
+
+            auto findSlot = [](const std::vector<HostAttachSlot>& sls, int pc, int pm) -> const HostAttachSlot* {
+                for (const auto& s : sls) if (s.parentComp == pc && s.parentMount == pm) return &s;
+                return nullptr;
+            };
+            const HostAttachSlot* s0 = findSlot(slots0, 1, 4);
+            const HostAttachSlot* s90 = findSlot(slots90, 1, 4);
+            RA2_REQUIRE(s0 != nullptr);
+            RA2_REQUIRE(s90 != nullptr);
+            const float l0 = std::sqrt(s0->worldNormal.x * s0->worldNormal.x +
+                                       s0->worldNormal.y * s0->worldNormal.y +
+                                       s0->worldNormal.z * s0->worldNormal.z);
+            const float l90 = std::sqrt(s90->worldNormal.x * s90->worldNormal.x +
+                                        s90->worldNormal.y * s90->worldNormal.y +
+                                        s90->worldNormal.z * s90->worldNormal.z);
+            const float dot = s0->worldNormal.x * s90->worldNormal.x +
+                              s0->worldNormal.y * s90->worldNormal.y +
+                              s0->worldNormal.z * s90->worldNormal.z;
+            RA2_CHECK(std::fabs(l0 - 1.f) < 1e-4f);
+            RA2_CHECK(std::fabs(l90 - 1.f) < 1e-4f);
+            RA2_CHECK(std::fabs(dot) < 1e-3f);
+            ctx.setNote(fmtNote("burstmotor mount4 dot=%.4f", dot));
+        }
+    }
+}

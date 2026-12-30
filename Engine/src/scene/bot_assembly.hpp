@@ -145,6 +145,9 @@ struct PlacedPart {
                 }
             }
         }
+        if (!onHinge && !hingeHost.empty() && o.type == 21 && !o.attachHost.empty() && ieq(o.attachHost, hingeHost)) {
+            onHinge = true;
+        }
         return (onHinge ? objTm * hingeDelta : objTm) * world;
     }
 };

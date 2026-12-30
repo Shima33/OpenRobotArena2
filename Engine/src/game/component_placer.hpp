@@ -112,7 +112,9 @@ std::vector<CandidateAttachPoint> computeCandidateAttachPoints(
     const GmfModel& candModel,
     const std::string& masterName,
     const Mat4& candWorld,
-    int selectedMountId);
+    int selectedMountId,
+    const std::string& hingeHost = {},
+    const Mat4& hingeDelta = Mat4{});
 
 std::vector<Obb> extractComponentObbs(const GmfModel& model,
                                       const Mat4& world,
