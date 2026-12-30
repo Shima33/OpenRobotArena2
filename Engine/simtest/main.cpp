@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         int targetFps = 0;
         if (benchSecs > 0.f || !shot.empty()) targetFps = 0;
         else if (idleOrMenu) targetFps = 60;
-        else targetFps = effVsync ? 0 : 240;
+        else targetFps = effVsync ? 0 : ra2::RA2Config::normalizeFrameCap(ra2Cfg.frameCap);
         if (targetFps != appliedTargetFps) {
             SetTargetFPS(targetFps);
             appliedTargetFps = targetFps;
@@ -1290,7 +1290,7 @@ int main(int argc, char** argv) {
     bool optionsFromPause = false;
     int optionsTab = 0;  // 0: Video, 1: Audio
     ra2::RA2Config draftCfg = ra2Cfg;
-    bool optScreenDrop = false, optCamDrop = false;
+    bool optScreenDrop = false, optCamDrop = false, optFpsDrop = false;
     bool dragSfxVol = false, dragMusVol = false, dragCrowdVol = false, dragAnnVol = false;
     bool musicPreviewActive = false;
     float musicPreviewT = 0.f;
@@ -1308,7 +1308,7 @@ int main(int argc, char** argv) {
         draftCfg = ra2Cfg;
         showOptions = true;
         optionsFromPause = fromPause;
-        optScreenDrop = optCamDrop = false;
+        optScreenDrop = optCamDrop = optFpsDrop = false;
         dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
         stopMusicPreview();
     };
@@ -1317,7 +1317,7 @@ int main(int argc, char** argv) {
         if (screen != Scr::Match || optionsFromPause) audio.stopAnnouncer();
         applyAudioConfig(ra2Cfg);
         showOptions = false;
-        optScreenDrop = optCamDrop = false;
+        optScreenDrop = optCamDrop = optFpsDrop = false;
         dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
     };
     auto commitOptions = [&]() {
@@ -1329,7 +1329,7 @@ int main(int argc, char** argv) {
         applyFramePacing(ra2Cfg.vsync, true);
         ra2::saveRA2ConfigFile(cfgPath, ra2Cfg);
         showOptions = false;
-        optScreenDrop = optCamDrop = false;
+        optScreenDrop = optCamDrop = optFpsDrop = false;
         dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
     };
     bool showChassis = !noChassis;
@@ -14563,7 +14563,7 @@ int main(int argc, char** argv) {
         }
         if (showOptions) {
             DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 115});
-            const float dw = 520.f, dh = 360.f;
+            const float dw = 520.f, dh = 404.f;
             const float dx = std::floor((sw - dw) * 0.5f), dy = std::floor((sh - dh) * 0.5f);
             drawTiledDialogBg(texDialogPat, {dx, dy, dw, dh});
             if (texWashers.id) DrawTexture(texWashers, static_cast<int>(dx + 12.f), static_cast<int>(dy + 8.f), WHITE);
@@ -14592,26 +14592,28 @@ int main(int argc, char** argv) {
                 return uiRa2Button(r, lbl, sel, true, 16);
             };
             if (drawOptTab({dx + 214.f, dy + 14.f, 100.f, 40.f}, "Video", optionsTab == 0, texOptVidOn, texOptVidOff)) {
-                optionsTab = 0; optScreenDrop = optCamDrop = false;
+                optionsTab = 0; optScreenDrop = optCamDrop = optFpsDrop = false;
                 stopMusicPreview();
                 if (screen != Scr::Match || optionsFromPause) audio.stopAnnouncer();
             }
             if (drawOptTab({dx + 324.f, dy + 14.f, 100.f, 40.f}, "Audio", optionsTab == 1, texOptAudOn, texOptAudOff)) {
-                optionsTab = 1; optScreenDrop = optCamDrop = false;
+                optionsTab = 1; optScreenDrop = optCamDrop = optFpsDrop = false;
             }
 
             const float cx = dx + 92.f, rx = dx + 276.f;
             const Rectangle screenDropRec{rx, dy + 90.f, 198.f, 26.f};
             const Rectangle camDropRec{rx, dy + 232.f, 198.f, 26.f};
+            const Rectangle fpsDropRec{rx, dy + 316.f, 198.f, 26.f};
             if (optionsTab == 0) {
                 drawTextOutlined("Screen Type", static_cast<int>(cx), static_cast<int>(dy + 94.f), 16, WHITE);
                 if (uiDropdownButton(screenDropRec, draftCfg.borderless ? "Borderless" : "Windowed", texDownArrow, optScreenDrop)) {
                     optScreenDrop = !optScreenDrop;
                     optCamDrop = false;
+                    optFpsDrop = false;
                 }
 
                 const bool prevBlock = gUiInputBlocked;
-                gUiInputBlocked = (optScreenDrop || optCamDrop);
+                gUiInputBlocked = (optScreenDrop || optCamDrop || optFpsDrop);
                 drawTextOutlined("Effects", static_cast<int>(cx), static_cast<int>(dy + 144.f), 16, WHITE);
                 if (uiRadio({rx, dy + 140.f, 70.f, 26.f}, "Off", !draftCfg.graphicEffects, texRadioOn, texRadioOff, 16))
                     draftCfg.graphicEffects = false;
@@ -14629,16 +14631,30 @@ int main(int argc, char** argv) {
                 if (uiDropdownButton(camDropRec, draftCfg.defaultCamera.c_str(), texDownArrow, optCamDrop)) {
                     optCamDrop = !optCamDrop;
                     optScreenDrop = false;
+                    optFpsDrop = false;
                 }
 
                 const bool prevVsBlock = gUiInputBlocked;
-                gUiInputBlocked = (optScreenDrop || optCamDrop);
+                gUiInputBlocked = (optScreenDrop || optCamDrop || optFpsDrop);
                 drawTextOutlined("VSync", static_cast<int>(cx), static_cast<int>(dy + 280.f), 16, WHITE);
                 if (uiRadio({rx, dy + 276.f, 70.f, 26.f}, "Off", !draftCfg.vsync, texRadioOn, texRadioOff, 16))
                     draftCfg.vsync = false;
                 if (uiRadio({rx + 96.f, dy + 276.f, 70.f, 26.f}, "On", draftCfg.vsync, texRadioOn, texRadioOff, 16))
                     draftCfg.vsync = true;
                 gUiInputBlocked = prevVsBlock;
+
+                const bool prevFpsBlock = gUiInputBlocked;
+                gUiInputBlocked = (optScreenDrop || optCamDrop);
+                drawTextOutlined("Frame Cap", static_cast<int>(cx), static_cast<int>(dy + 320.f), 16, WHITE);
+                const char* fpsLabel = (draftCfg.frameCap <= 0)
+                    ? "Uncapped"
+                    : TextFormat("%d FPS", ra2::RA2Config::normalizeFrameCap(draftCfg.frameCap));
+                if (uiDropdownButton(fpsDropRec, fpsLabel, texDownArrow, optFpsDrop)) {
+                    optFpsDrop = !optFpsDrop;
+                    optScreenDrop = false;
+                    optCamDrop = false;
+                }
+                gUiInputBlocked = prevFpsBlock;
             } else {
                 drawTextOutlined("Volume:", static_cast<int>(rx - 14.f), static_cast<int>(dy + 66.f), 15, WHITE);
 
@@ -14720,7 +14736,7 @@ int main(int argc, char** argv) {
             }
 
             const bool prevBtnBlock = gUiInputBlocked;
-            gUiInputBlocked = (optionsTab == 0 && (optScreenDrop || optCamDrop));
+            gUiInputBlocked = (optionsTab == 0 && (optScreenDrop || optCamDrop || optFpsDrop));
             if (uiRa2Button({dx + dw - 214.f, dy + dh - 44.f, 96.f, 28.f}, "OK", false, true, 16)) {
                 commitOptions();
             }
@@ -14760,6 +14776,24 @@ int main(int argc, char** argv) {
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         draftCfg.defaultCamera = kCamOpts[ci];
                         optCamDrop = false;
+                        playUiClick();
+                    }
+                }
+            } else if (optionsTab == 0 && optFpsDrop) {
+                static constexpr int kFpsVals[7] = {0, 60, 120, 144, 240, 360, 480};
+                static constexpr const char* kFpsOpts[7] = {"Uncapped", "60 FPS", "120 FPS", "144 FPS", "240 FPS", "360 FPS", "480 FPS"};
+                const Rectangle listRec{fpsDropRec.x, fpsDropRec.y + fpsDropRec.height, fpsDropRec.width, 7.f * 25.f + 2.f};
+                DrawRectangleRec(listRec, Color{10, 12, 16, 252});
+                DrawRectangleLinesEx(listRec, 1.f, Color{180, 185, 195, 255});
+                for (int fi = 0; fi < 7; ++fi) {
+                    const Rectangle itemRec{listRec.x + 1.f, listRec.y + fi * 25.f + 1.f, listRec.width - 2.f, 24.f};
+                    const bool hov = CheckCollisionPointRec(mouse, itemRec);
+                    const bool sel = (ra2::RA2Config::normalizeFrameCap(draftCfg.frameCap) == kFpsVals[fi]);
+                    if (hov || sel) DrawRectangleRec(itemRec, hov ? Color{85, 72, 155, 245} : Color{42, 46, 70, 240});
+                    DrawText(kFpsOpts[fi], static_cast<int>(itemRec.x) + 8, static_cast<int>(itemRec.y) + 4, 15, WHITE);
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        draftCfg.frameCap = kFpsVals[fi];
+                        optFpsDrop = false;
                         playUiClick();
                     }
                 }

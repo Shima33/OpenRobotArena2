@@ -182,6 +182,7 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
 
     const ra2::RA2Config defCfg{};
     RA2_CHECK(defCfg.vsync);
+    RA2_CHECK_EQ(defCfg.frameCap, 0);
     RA2_CHECK_EQ(defCfg.soundVolumeDb, -2000);
     RA2_CHECK_EQ(defCfg.musicVolumeDb, -2000);
     RA2_CHECK_EQ(defCfg.crowdVolumeDb, -2000);
@@ -205,6 +206,7 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
     ra2::RA2Config mod = p1;
     mod.borderless = true;
     mod.vsync = false;
+    mod.frameCap = 240;
     mod.graphicEffects = false;
     mod.statusMessages = false;
     mod.arenaIntros = true;
@@ -231,6 +233,12 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
 
     RA2_CHECK(p2.borderless && !p2.vsync && !p2.graphicEffects && !p2.statusMessages && p2.arenaIntros);
     RA2_CHECK(updated.find("VSync=0") != std::string::npos);
+    RA2_CHECK_EQ(p2.frameCap, 240);
+    RA2_CHECK(updated.find("FrameCap=240") != std::string::npos);
+    RA2_CHECK_EQ(ra2::RA2Config::normalizeFrameCap(-5), 0);
+    RA2_CHECK_EQ(ra2::RA2Config::normalizeFrameCap(0), 0);
+    RA2_CHECK_EQ(ra2::RA2Config::normalizeFrameCap(10), 30);
+    RA2_CHECK_EQ(ra2::RA2Config::normalizeFrameCap(2000), 1000);
     RA2_CHECK_EQ(p2.soundVolumeDb, -600);
     RA2_CHECK_EQ(p2.musicVolumeDb, -1200);
     RA2_CHECK_EQ(p2.crowdVolumeDb, -850);
