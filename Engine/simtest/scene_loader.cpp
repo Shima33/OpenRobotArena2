@@ -2680,6 +2680,51 @@ bool loadBotScene(const std::string& botPath, const ComponentCatalog& catalog, c
             for (auto& h : hulls) if (h.comp == static_cast<int>(c)) h.friction = kRolledWheelFriction;
         }
         a.isWheel = hasWheel;
+        if (hasWheel && !a.isSteering && !a.isBurst && !a.isServo && a.comp >= 0 &&
+            a.comp < static_cast<int>(bot.components.size())) {
+            // Drive-wheel Magic Mobility aligns with the motor's outward Axle_M normal so mixed-motor
+            // drivetrains (e.g. NPC-fast + TWM3R2drive, TWM + TWM3Rdrive) push in the same direction
+            // matching retail bot wiring (while weapon/non-wheel hinges keep retail 0x00481450 polarity).
+            const ComponentStats* mSt = catalog.statsFor(bot.components[a.comp].file);
+            const std::string mBody = (mSt && !mSt->masterBody.empty())
+                                          ? mSt->masterBody
+                                          : catalog.masterFor(bot.components[a.comp].file);
+            for (const PlacedPart& pp : assembled.parts) {
+                if (pp.componentIndex != a.comp || !pp.model || pp.model->hinges.empty()) continue;
+                const GmfHinge& hg = pp.model->hinges[0];
+                Vec3 axleMLocal = hg.axis;
+                bool hasAxleM = false;
+                for (const GmfObject& o : pp.model->objects) {
+                    if (o.type != 21 || o.attachKind.empty()) continue;
+                    std::string lk;
+                    lk.reserve(o.attachKind.size());
+                    for (char ch : o.attachKind) lk += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (lk.find("axle_m") != std::string::npos) {
+                        const float dot = hg.axis.x * o.tm.m[2][0] + hg.axis.y * o.tm.m[2][1] + hg.axis.z * o.tm.m[2][2];
+                        if (dot < -1e-4f) axleMLocal = {-hg.axis.x, -hg.axis.y, -hg.axis.z};
+                        hasAxleM = true;
+                        break;
+                    }
+                }
+                if (!hasAxleM) break;
+                if (isHingedComponentMountedOnB2(*pp.model, mBody, hg)) {
+                    axleMLocal = {-axleMLocal.x, -axleMLocal.y, -axleMLocal.z};
+                }
+                Mat4 wr = pp.world;
+                wr.m[3][0] = wr.m[3][1] = wr.m[3][2] = 0.f;
+                const Vec3 desiredAx = transformPt(wr, axleMLocal);
+                const float axDot = a.axis.x * desiredAx.x + a.axis.y * desiredAx.y + a.axis.z * desiredAx.z;
+                if (axDot < 0.f) {
+                    a.axis = {-a.axis.x, -a.axis.y, -a.axis.z};
+                    if (a.hingeLimited && !a.hingeLocked) {
+                        const float oldMin = a.hingeMinLimit;
+                        a.hingeMinLimit = -a.hingeMaxLimit;
+                        a.hingeMaxLimit = -oldMin;
+                    }
+                }
+                break;
+            }
+        }
         if (a.grip <= 0.f) a.grip = 1.f;
         a.resistance = resCnt > 0 ? (resSum / static_cast<float>(resCnt)) : 0.2f;
     }

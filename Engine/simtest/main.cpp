@@ -6922,14 +6922,20 @@ int main(int argc, char** argv) {
                 const int sec = static_cast<int>(std::ceil(countdownRem));
                 if (sec >= 1 && sec <= 3 && sec != countdownLastSec) {
                     countdownLastSec = sec;
-                    if (audio.isEnabled()) audio.play2DNoOverlap("sounds\\match_countdown.wav", 0.78f, 1.0f);
+                    if (audio.isEnabled()) {
+                        const char* cdClip = "sounds\\match_countdown.wav";
+                        if (ra2::audio::isLongSingleCountdownClip(audio.clipDurationSec(cdClip)))
+                            audio.play2DNoOverlap(cdClip, 0.78f, 1.0f);
+                        else
+                            audio.play2D(cdClip, 0.78f, 1.0f);
+                    }
                 }
                 if (countdownRem <= 0.f) {
                     matchPhase = MatchPhase::Fighting;
                     countdownRem = 0.f;
                     if (arenaScript.isLoaded()) arenaScript.activate(true);
                     if (audio.isEnabled()) {
-                        audio.play2DNoOverlap("sounds\\match_countdown_high.wav", 0.88f, 1.0f);
+                        audio.play2D("sounds\\match_countdown_high.wav", 0.88f, 1.0f);
                         announcerQueue.enqueue(pickAudioVariant(ra2::audio::beginLines()),
                                                ra2::audio::AnnouncerPriority::High, 0.92f, 4.0f, true);
                     }

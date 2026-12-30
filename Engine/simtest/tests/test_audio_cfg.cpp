@@ -656,4 +656,8 @@ RA2_TEST(audio, long_sound_routes_to_music_bus, Unit) {
         RA2_CHECK_GT(normalDur, 1.0f);
         RA2_CHECK_LT(normalDur, 20.0f);
     }
+    RA2_CHECK(!ra2::audio::isLongSingleCountdownClip(0.232f));  // Stock
+    RA2_CHECK(!ra2::audio::isLongSingleCountdownClip(0.901f));  // DSL
+    RA2_CHECK(!ra2::audio::isLongSingleCountdownClip(1.295f));  // slightly > 1s
+    RA2_CHECK(ra2::audio::isLongSingleCountdownClip(5.170f));   // RW2004 / RW Mod+
 }

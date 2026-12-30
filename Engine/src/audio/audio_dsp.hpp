@@ -403,4 +403,10 @@ inline float probeWavFileDurationSec(const std::string& diskPath) {
     return 0.0f;
 }
 
+// Stock/DSL match_countdown.wav fires once per second (0.23s–0.90s, occasionally overlapping slightly
+// past 1.0s due to buffer tail), while RW2004/RW Mod+ packs the full "3-2-1-Activate" into one ~5.17s clip.
+inline bool isLongSingleCountdownClip(float durationSec) {
+    return durationSec > 2.5f;
+}
+
 }  // namespace ra2::audio
