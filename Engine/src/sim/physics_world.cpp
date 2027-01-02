@@ -96,7 +96,10 @@ constexpr CollisionGroup::GroupID kArenaCollisionGroup = 65000u;
 
 class ArenaPairFilter final : public GroupFilter {
 public:
+    static constexpr size_t kFastCap = 64;
     std::mutex mutex;
+    std::atomic<uint64_t> fastMask[kFastCap]{};
+    std::atomic<bool> hasOverflow{false};
     std::unordered_set<std::uint64_t> disabledPairs;
 
     static std::uint64_t makeKey(CollisionGroup::SubGroupID a, CollisionGroup::SubGroupID b) {
@@ -106,15 +109,27 @@ public:
     }
 
     void disablePair(CollisionGroup::SubGroupID a, CollisionGroup::SubGroupID b) {
+        if (a < kFastCap && b < kFastCap) {
+            fastMask[a].fetch_or(1ULL << b, std::memory_order_release);
+            fastMask[b].fetch_or(1ULL << a, std::memory_order_release);
+            return;
+        }
         std::lock_guard<std::mutex> lk(mutex);
         disabledPairs.insert(makeKey(a, b));
+        hasOverflow.store(true, std::memory_order_release);
     }
 
     bool CanCollide(const CollisionGroup& g1, const CollisionGroup& g2) const override {
         if (g1.GetGroupID() != g2.GetGroupID()) return true;
         if (g1.GetGroupFilter() != g2.GetGroupFilter()) return true;
-        if (g1.GetSubGroupID() == g2.GetSubGroupID()) return false;
-        return disabledPairs.find(makeKey(g1.GetSubGroupID(), g2.GetSubGroupID())) == disabledPairs.end();
+        const auto s1 = g1.GetSubGroupID();
+        const auto s2 = g2.GetSubGroupID();
+        if (s1 == s2) return false;
+        if (s1 < kFastCap && s2 < kFastCap) {
+            return (fastMask[s1].load(std::memory_order_acquire) & (1ULL << s2)) == 0;
+        }
+        if (!hasOverflow.load(std::memory_order_acquire)) return true;
+        return disabledPairs.find(makeKey(s1, s2)) == disabledPairs.end();
     }
 };
 
@@ -260,7 +275,6 @@ struct PhysicsWorld::Impl {
         float timer = 0.f;
     };
     std::vector<DebrisGrace> debrisGrace;
-    std::mutex impactMutex;
     struct RawImpact {
         ImpactEvent ev;
         float freqA = 1.f;
@@ -297,7 +311,36 @@ struct PhysicsWorld::Impl {
         float freq = 1.f;
         V3 point{};
     };
+    static constexpr int kMaxImpactShards = 64;
+    struct alignas(64) ImpactShard {
+        std::vector<RawImpact> items;
+    };
+    ImpactShard impactShards[kMaxImpactShards];
+    std::atomic<int> numImpactShards{0};
     std::vector<RawImpact> stepRawImpacts;
+    std::atomic<std::uint64_t> impactOwnerEpoch{0};
+    std::mutex overflowImpactMutex;
+
+    void pushRawImpact(const RawImpact& raw) {
+        // Assign each worker thread a dedicated cache-line-aligned shard on first contact
+        // so OnContactAdded/OnContactPersisted avoid cross-thread mutex contention.
+        thread_local const Impl* tlsOwner = nullptr;
+        thread_local std::uint64_t tlsEpoch = 0;
+        thread_local int tlsShard = -1;
+        const std::uint64_t ep = impactOwnerEpoch.load(std::memory_order_relaxed);
+        if (tlsOwner != this || tlsEpoch != ep) {
+            tlsOwner = this;
+            tlsEpoch = ep;
+            const int s = numImpactShards.fetch_add(1, std::memory_order_release);
+            tlsShard = (s < kMaxImpactShards) ? s : -1;
+        }
+        if (tlsShard >= 0) {
+            impactShards[tlsShard].items.push_back(raw);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(overflowImpactMutex);
+        stepRawImpacts.push_back(raw);
+    }
     std::vector<std::pair<std::uint64_t, RawImpact>> pairImpactScratch;
     std::vector<CompPairEntry> compPairScratch;
     std::vector<BiteCand> biteScratch;
@@ -308,6 +351,18 @@ struct PhysicsWorld::Impl {
     std::unordered_map<std::uint64_t, std::uint64_t> lastCompPairStep;
     std::unordered_map<std::uint64_t, std::uint64_t> lastBumpStep;
     int impactCooldownOverrideSteps = 0;  // 0 = retail 0x0052d4f0 OR-gate + 0x0045ad10 bidirectional dispatch
+
+    struct PhysProf {
+        bool enabled = (std::getenv("RA2_PHYS_PROF") != nullptr);
+        std::uint64_t winSteps = 0;
+        double prevPoseMs = 0.0, debrisMs = 0.0, powerMs = 0.0, magicMs = 0.0;
+        double hoverMs = 0.0, magnetMs = 0.0, burstMs = 0.0, pistonMs = 0.0;
+        double dashpotMs = 0.0, arenaJointMs = 0.0, flatDragMs = 0.0;
+        double joltMs = 0.0, flushMs = 0.0;
+        double magicP1Ms = 0.0, magicP3Ms = 0.0;
+        std::atomic<std::uint64_t> cAdded{0}, cPersisted{0}, cPassSpd{0}, cPassGate{0};
+        std::uint64_t cEmitted = 0, cBiteCasts = 0, cCompPairs = 0;
+    } prof;
 
     struct RA2ContactListener final : public JPH::ContactListener {
         Impl* owner = nullptr;
@@ -322,6 +377,10 @@ struct PhysicsWorld::Impl {
         }
         void recordContact(const Body& b1, const Body& b2, const ContactManifold& manifold, bool isPersisted) const {
             if (!owner) return;
+            if (owner->prof.enabled) {
+                if (isPersisted) owner->prof.cPersisted.fetch_add(1, std::memory_order_relaxed);
+                else owner->prof.cAdded.fetch_add(1, std::memory_order_relaxed);
+            }
             const uint32_t idx1 = b1.GetID().GetIndex();
             const uint32_t idx2 = b2.GetID().GetIndex();
             if (idx1 >= owner->bodyMeta.size() || idx2 >= owner->bodyMeta.size()) return;
@@ -350,6 +409,7 @@ struct PhysicsWorld::Impl {
             // Suppress resting solver jitter only; retail 0x0052d740 uses minSpeed=0 and relies on 1/freq + >=10 dmg gate.
             (void)isPersisted;
             if (closingSpeed < 0.05f) return;
+            if (owner->prof.enabled) owner->prof.cPassSpd.fetch_add(1, std::memory_order_relaxed);
 
             const bool useRetailGate = (owner->impactCooldownOverrideSteps == 0);
             const bool isStandaloneTestPair = (m1.subShapeDmgScale.empty() && m2.subShapeDmgScale.empty() &&
@@ -438,11 +498,11 @@ struct PhysicsWorld::Impl {
             ev.closingSpeed = closingSpeed;
             ev.impulseJ = impulseJ;
 
-            std::lock_guard<std::mutex> lk(owner->impactMutex);
-            owner->stepRawImpacts.push_back(RawImpact{ev, freqA, freqB, wepA || wepB,
-                                                      dmgScaleA, piercingA, concussionA,
-                                                      dmgScaleB, piercingB, concussionB,
-                                                      siA, siB});
+            if (owner->prof.enabled) owner->prof.cPassGate.fetch_add(1, std::memory_order_relaxed);
+            owner->pushRawImpact(RawImpact{ev, freqA, freqB, wepA || wepB,
+                                           dmgScaleA, piercingA, concussionA,
+                                           dmgScaleB, piercingB, concussionB,
+                                           siA, siB});
         }
         void applySurfaceFrictionOverrides(const Body& b1, const Body& b2, const ContactManifold& manifold,
                                            ContactSettings& ioSettings) const {
@@ -513,6 +573,8 @@ struct PhysicsWorld::Impl {
         Vec3 pv = Vec3::sZero();
         Vec3 av = Vec3::sZero();
         Vec3 driveTorqueSum = Vec3::sZero();
+        Vec3 accumForce = Vec3::sZero();
+        Vec3 accumTorque = Vec3::sZero();
         int allWheelCount = 0;
         int groundedCount = 0;
         float mass = 1.f;
@@ -761,6 +823,7 @@ struct PhysicsWorld::Impl {
     };
     std::vector<MagnetActuator> magnets;
     std::vector<BodyID> flatDragBodies;
+    std::vector<std::pair<BodyID, EMotionQuality>> motionQualityFlips;
     void parallelFor(int count, int minChunk, const std::function<void(int, int)>& fn);
     void stepPowerPools();
     void applyMagicDrive();
@@ -806,13 +869,21 @@ void PhysicsWorld::Impl::applyMagicDrive() {
     Impl& im = *this;
     if (im.wheels.empty()) return;
     BodyInterface& bi = im.system.GetBodyInterface();
-    const NarrowPhaseQuery& nq = im.system.GetNarrowPhaseQuery();
-    const BodyLockInterface& bli = im.system.GetBodyLockInterface();
+    // Phase 1 runs strictly read-only before system.Update() with no concurrent body mutations,
+    // so the lockless query/body-lock interfaces eliminate cross-thread read-lock contention.
+    const NarrowPhaseQuery& nq = im.system.GetNarrowPhaseQueryNoLock();
+    const BodyLockInterface& bli = im.system.GetBodyLockInterfaceNoLock();
     const int nWheels = static_cast<int>(im.wheels.size());
     im.wheelContacts.resize(nWheels);
+    const auto mT0 = im.prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     // Phase 1: Parallel read-only wheel ground contact detection across Jolt's thread pool.
     im.parallelFor(nWheels, 8, [&](int b, int e) {
+        struct CollidableObjFilter final : public ObjectLayerFilter {
+            bool ShouldCollide(ObjectLayer l) const override { return l != Layers::kNoCollide; }
+        } objFilter;
+        CollideShapeSettings csBase;
+        csBase.mBackFaceMode = EBackFaceMode::IgnoreBackFaces;
         for (int wi = b; wi < e; ++wi) {
             const MagicWheel& w = im.wheels[wi];
             WheelContact& wc = im.wheelContacts[wi];
@@ -825,7 +896,6 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             RefConst<Shape> wheelShape;
             RMat44 wheelTm;
             Quat rot = Quat::sIdentity();
-            Vec3 pos = Vec3::sZero();
             CollisionGroup::GroupID myGroup = CollisionGroup::cInvalidGroup;
             {
                 BodyLockRead lock(bli, wid);
@@ -838,7 +908,6 @@ void PhysicsWorld::Impl::applyMagicDrive() {
                     wheelShape = wb.GetShape();
                     wheelTm = wb.GetCenterOfMassTransform();
                 }
-                pos = Vec3(wb.GetPosition());
                 rot = wb.GetRotation();
                 myGroup = wb.GetCollisionGroup().GetGroupID();
             }
@@ -862,36 +931,48 @@ void PhysicsWorld::Impl::applyMagicDrive() {
                 }
             } bodyFilter(wid, cid, myGroup);
 
-            CollideShapeSettings cs;
-            cs.mMaxSeparationDistance = w.gripShape ? 0.01f : 0.04f;
-            cs.mBackFaceMode = EBackFaceMode::IgnoreBackFaces;
-            AllHitCollisionCollector<CollideShapeCollector> col;
-            nq.CollideShape(wheelShape, Vec3::sReplicate(1.f), wheelTm, cs, RVec3::sZero(), col, {}, {}, bodyFilter);
-            float bestY = 0.2f;
-            BodyID bestSup;
-            for (const CollideShapeResult& hit : col.mHits) {
-                const Vec3 hn = -hit.mPenetrationAxis.Normalized();
-                if (hn.GetY() >= bestY) {
-                    bestY = hn.GetY();
-                    wc.normal = hn;
-                    bestSup = hit.mBodyID2;
-                    wc.supportPt = RVec3(hit.mContactPointOn2);
-                    wc.grounded = true;
+            struct BestSupportCollector final : public CollideShapeCollector {
+                float bestY = 0.2f;
+                bool grounded = false;
+                Vec3 normal = Vec3::sAxisY();
+                BodyID bestSup;
+                RVec3 supportPt = RVec3::sZero();
+                void AddHit(const CollideShapeResult& hit) override {
+                    const Vec3 hn = -hit.mPenetrationAxis.Normalized();
+                    if (hn.GetY() >= bestY) {
+                        bestY = hn.GetY();
+                        normal = hn;
+                        bestSup = hit.mBodyID2;
+                        supportPt = RVec3(hit.mContactPointOn2);
+                        grounded = true;
+                    }
                 }
-            }
-            if (wc.grounded && !bestSup.IsInvalid()) {
-                wc.supportId = bestSup.GetIndexAndSequenceNumber();
-                BodyLockRead sl(bli, bestSup);
-                if (sl.Succeeded() && sl.GetBody().GetMotionType() == EMotionType::Dynamic) {
-                    wc.dynamicSupport = true;
-                    wc.supportVel = sl.GetBody().GetPointVelocity(wc.supportPt);
-                } else {
-                    wc.supportVel = Vec3::sZero();
+            } col;
+
+            csBase.mMaxSeparationDistance = w.gripShape ? 0.01f : 0.04f;
+            nq.CollideShape(wheelShape, Vec3::sReplicate(1.f), wheelTm, csBase, RVec3::sZero(), col, {}, objFilter, bodyFilter);
+            if (col.grounded) {
+                wc.grounded = true;
+                wc.normal = col.normal;
+                wc.supportPt = col.supportPt;
+                if (!col.bestSup.IsInvalid()) {
+                    wc.supportId = col.bestSup.GetIndexAndSequenceNumber();
+                    BodyLockRead sl(bli, col.bestSup);
+                    if (sl.Succeeded() && sl.GetBody().GetMotionType() == EMotionType::Dynamic) {
+                        wc.dynamicSupport = true;
+                        wc.supportVel = sl.GetBody().GetPointVelocity(wc.supportPt);
+                    } else {
+                        wc.supportVel = Vec3::sZero();
+                    }
                 }
             }
         }
     });
 
+    const auto mT1 = im.prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (im.prof.enabled) {
+        im.prof.magicP1Ms += std::chrono::duration<double, std::milli>(mT1 - mT0).count();
+    }
     // Phase 2: O(W) + O(C) chassis centroid & cached total attached robot mass gather
     // (sums all currently-attached bodies per botSlot only when botMassDirty; detached debris has botSlot == -1).
     const size_t nChassis = im.chassisIds.size();
@@ -1017,7 +1098,7 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             const float latRate = 12.5f * w.grip;
             const float latF = std::clamp(-contactV.Dot(side) * wheelLoad * latRate * surfGrip, -latMaxF, latMaxF);
             force = side * latF;
-            bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(force).GetY(), 0.f));
+            gc.accumTorque += Vec3(0.f, (wc.center - cen).Cross(force).GetY(), 0.f);
         } else {
             // Retail RA2 MagicMobility (0x00485987 -> 0x00485C04 applyImpulseAtCOM):
             // 1) Centroid sideways drift cancellation kills mecanum/tail-out sliding.
@@ -1029,7 +1110,7 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             const float scrubVel = (contactV - relCenV).Dot(side);
             const float scrubRate = std::clamp(w.resistance * 6.0f, 0.8f, 2.5f);
             const float scrubF = std::clamp(-scrubVel * wheelLoad * scrubRate * surfGrip, -latMaxF, latMaxF);
-            bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(side * scrubF).GetY(), 0.f));
+            gc.accumTorque += Vec3(0.f, (wc.center - cen).Cross(side * scrubF).GetY(), 0.f);
         }
         // Retail RA2 velocity-proportional rolling resistance (0x00485AA1) along wheel forward axis,
         // using wheel contact velocity and applying arm x F torque (0x00485AF4 - 0x00485B26).
@@ -1040,7 +1121,7 @@ void PhysicsWorld::Impl::applyMagicDrive() {
         }
         const Vec3 fwdDrag = fwd * fwdDragMag;
         force += fwdDrag;
-        bi.AddTorque(cid, Vec3(0.f, (wc.center - cen).Cross(fwdDrag).GetY(), 0.f));
+        gc.accumTorque += Vec3(0.f, (wc.center - cen).Cross(fwdDrag).GetY(), 0.f);
         Vec3 push = Vec3::sZero();
         if (w.drive != 0.f) {
             const float sgn = w.drive < 0.f ? -1.f : 1.f;
@@ -1050,10 +1131,10 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             push = d * (std::abs(w.drive) * w.gripRaw * driveEff);
             const Vec3 arm = (wc.center - cen) + (cen - gc.com) * 0.25f;
             const Vec3 torque = arm.Cross(push);
-            bi.AddForce(cid, push);
+            gc.accumForce += push;
             gc.driveTorqueSum += torque;
         }
-        bi.AddForce(cid, force);
+        gc.accumForce += force;
         if (wc.dynamicSupport) bi.AddForce(BodyID(wc.supportId), -(push + force), wc.supportPt);
     }
 
@@ -1061,13 +1142,15 @@ void PhysicsWorld::Impl::applyMagicDrive() {
     // turn deadzone (145 N*m), grounded quadratic angular brake, mass-scaled ground/air drag,
     // speed-proportional downforce (-2 * |v| * |g|), and 10 rad/s grounded angular speed limiter.
     for (size_t ci = 0; ci < nChassis; ++ci) {
-        const ChassisAgg& gc = im.chassisAggs[ci];
+        ChassisAgg& gc = im.chassisAggs[ci];
         const BodyID cid(gc.id);
+        Vec3 totalF = gc.accumForce;
+        Vec3 totalT = gc.accumTorque;
         const float maxKAng = (gc.invImax > 0.f) ? (0.5f / (gc.invImax * kStep)) : 0.f;
         const float maxKLin = (gc.invMass > 0.f) ? (0.5f / (gc.invMass * kStep)) : 0.f;
         // 1) Turn torque deadzone (0x00485C32, 145 N*m) + grounded quadratic angular brake (0x00485CB5 -> 0x00485EC0, 0.05 * 60 = 3.0).
         if (gc.driveTorqueSum.Length() > 145.f) {
-            bi.AddTorque(cid, gc.driveTorqueSum);
+            totalT += gc.driveTorqueSum;
             const float driveYaw = gc.driveTorqueSum.GetY();
             const float wy = gc.av.GetY();
             if (gc.groundedCount > 0 && gc.allWheelCount > 0 &&
@@ -1079,7 +1162,7 @@ void PhysicsWorld::Impl::applyMagicDrive() {
                     const float maxYaw = 0.5f * std::fabs(wy) / (gc.invIy * kStep);
                     rawYaw = std::min(rawYaw, maxYaw);
                 }
-                bi.AddTorque(cid, Vec3(0.f, -std::copysign(rawYaw, wy), 0.f));
+                totalT += Vec3(0.f, -std::copysign(rawYaw, wy), 0.f);
             }
         } else if (gc.groundedCount > 0) {
             const float wMag = gc.av.Length();
@@ -1088,7 +1171,7 @@ void PhysicsWorld::Impl::applyMagicDrive() {
                 // Cap explicit-Euler gain so eigenvalues of (I - k*dt*I^-1) stay in [0.5, 1) even for
                 // heavy-shell/light-chassis bots (Tempest) and small AW/BW chassis (BW-Robokilase).
                 const float kBrake = std::min((wMag * 3.0f + 4.0f) * gc.mass * gFrac * surfGrip, maxKAng);
-                bi.AddTorque(cid, -gc.av * kBrake);
+                totalT += -gc.av * kBrake;
             }
         }
 
@@ -1100,15 +1183,15 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             const Vec3 v = gc.pv + gc.av.Cross(cenOff) - avgSup;
             const float kLinX = std::min(gc.mass * surfGrip, maxKLin);
             const float kLinY = std::min(gc.mass, maxKLin);
-            bi.AddForce(cid, Vec3(-v.GetX() * kLinX, -v.GetY() * kLinY, -v.GetZ() * kLinX));
+            totalF += Vec3(-v.GetX() * kLinX, -v.GetY() * kLinY, -v.GetZ() * kLinX);
         } else {
-            bi.AddForce(cid, -gc.pv * std::min(0.10f * gc.mass, maxKLin));
+            totalF += -gc.pv * std::min(0.10f * gc.mass, maxKLin);
         }
 
         // 3) Speed downforce (0x00485D6E - 0x00485DF3): F_y = -2.0 * |v| * |g|.
         const float spd = gc.pv.Length();
         if (spd > 1e-4f) {
-            bi.AddForce(cid, Vec3(0.f, -2.0f * spd * gMag, 0.f));
+            totalF += Vec3(0.f, -2.0f * spd * gMag, 0.f);
         }
 
         // 4) Grounded chassis angular velocity limiter (0x00485DFF - 0x00485E8C -> 0x00485EC0, 0.10 * 60 = 6.0): 10 rad/s cap.
@@ -1117,9 +1200,31 @@ void PhysicsWorld::Impl::applyMagicDrive() {
             if (wMag > 10.f) {
                 const Vec3 excess = gc.av - gc.av * (10.f / wMag);
                 const float kLim = std::min(6.0f * gc.mass, maxKAng);
-                bi.AddTorque(cid, -excess * kLim);
+                totalT += -excess * kLim;
             }
         }
+
+        // Single BodyLockWrite per chassis instead of 6-10 separate BodyInterface locks.
+        // Call bi.ActivateBody strictly outside the BodyLockWrite scope (it locks cid internally).
+        if (totalF.LengthSq() > 0.f || totalT.LengthSq() > 0.f) {
+            bool needActivate = false;
+            {
+                BodyLockWrite cl(im.system.GetBodyLockInterface(), cid);
+                if (cl.Succeeded()) {
+                    Body& cb = cl.GetBody();
+                    if (cb.IsDynamic()) {
+                        if (totalF.LengthSq() > 0.f) cb.AddForce(totalF);
+                        if (totalT.LengthSq() > 0.f) cb.AddTorque(totalT);
+                        needActivate = !cb.IsActive();
+                    }
+                }
+            }
+            if (needActivate) bi.ActivateBody(cid);
+        }
+    }
+    if (im.prof.enabled) {
+        const auto mT2 = std::chrono::steady_clock::now();
+        im.prof.magicP3Ms += std::chrono::duration<double, std::milli>(mT2 - mT1).count();
     }
 }
 
@@ -1146,6 +1251,9 @@ PhysicsWorld::PhysicsWorld() {
     m->prevPos.assign(kMaxBodies, RVec3::sZero());
     m->prevRot.assign(kMaxBodies, Quat::sIdentity());
     m->prevPoseValid.assign(kMaxBodies, 0);
+    // Guard against address reuse across PhysicsWorld instances in the same process.
+    static std::atomic<std::uint64_t> gNextImpactEpoch{1};
+    m->impactOwnerEpoch.store(gNextImpactEpoch.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
     m->contactListener.owner = m.get();
     m->system.SetContactListener(&m->contactListener);
 }
@@ -1175,6 +1283,10 @@ int PhysicsWorld::advance(float dt, int maxSteps) {
     const int estSteps = std::min(cap, static_cast<int>(std::floor(m->accumulator / kStep)));
     int n = 0;
     while (m->accumulator >= kStep && n < cap) {
+        auto tNow = []() { return std::chrono::steady_clock::now(); };
+        auto tMs = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const bool doProf = m->prof.enabled;
+        auto p0 = doProf ? tNow() : std::chrono::steady_clock::time_point{};
         if (n == estSteps - 1) {
             m->activeBodiesScratch.clear();
             m->system.GetActiveBodies(EBodyType::RigidBody, m->activeBodiesScratch);
@@ -1189,20 +1301,66 @@ int PhysicsWorld::advance(float dt, int maxSteps) {
                 }
             }
         }
-        m->stepDebrisGrace();
-        m->stepPowerPools();
-        m->applyMagicDrive();
-        m->stepHovercrafts();
-        m->stepMagnets();
-        m->stepBurstMotors();
-        m->stepBurstPistons();
-        m->stepAngularDashpots();
-        m->stepArenaJoints();
-        m->stepFlatDrag();
-        m->system.Update(kStep, 1, &m->temp, &m->jobs);
-        m->accumulator -= kStep;
-        ++m->steps;
-        m->flushStepImpacts();
+        if (doProf) {
+            auto p1 = tNow(); m->prof.prevPoseMs += tMs(p0, p1); p0 = p1;
+            m->stepDebrisGrace(); p1 = tNow(); m->prof.debrisMs += tMs(p0, p1); p0 = p1;
+            m->stepPowerPools(); p1 = tNow(); m->prof.powerMs += tMs(p0, p1); p0 = p1;
+            m->applyMagicDrive(); p1 = tNow(); m->prof.magicMs += tMs(p0, p1); p0 = p1;
+            m->stepHovercrafts(); p1 = tNow(); m->prof.hoverMs += tMs(p0, p1); p0 = p1;
+            m->stepMagnets(); p1 = tNow(); m->prof.magnetMs += tMs(p0, p1); p0 = p1;
+            m->stepBurstMotors(); p1 = tNow(); m->prof.burstMs += tMs(p0, p1); p0 = p1;
+            m->stepBurstPistons(); p1 = tNow(); m->prof.pistonMs += tMs(p0, p1); p0 = p1;
+            m->stepAngularDashpots(); p1 = tNow(); m->prof.dashpotMs += tMs(p0, p1); p0 = p1;
+            m->stepArenaJoints(); p1 = tNow(); m->prof.arenaJointMs += tMs(p0, p1); p0 = p1;
+            m->stepFlatDrag(); p1 = tNow(); m->prof.flatDragMs += tMs(p0, p1); p0 = p1;
+            m->system.Update(kStep, 1, &m->temp, &m->jobs); p1 = tNow(); m->prof.joltMs += tMs(p0, p1); p0 = p1;
+            m->accumulator -= kStep;
+            ++m->steps;
+            m->flushStepImpacts(); p1 = tNow(); m->prof.flushMs += tMs(p0, p1);
+            ++m->prof.winSteps;
+            if (m->prof.winSteps >= 120u) {
+                const double inv = 1.0 / static_cast<double>(m->prof.winSteps);
+                const double tot = m->prof.prevPoseMs + m->prof.debrisMs + m->prof.powerMs + m->prof.magicMs +
+                                   m->prof.hoverMs + m->prof.magnetMs + m->prof.burstMs + m->prof.pistonMs +
+                                   m->prof.dashpotMs + m->prof.arenaJointMs + m->prof.flatDragMs +
+                                   m->prof.joltMs + m->prof.flushMs;
+                const auto cA = m->prof.cAdded.exchange(0, std::memory_order_relaxed);
+                const auto cP = m->prof.cPersisted.exchange(0, std::memory_order_relaxed);
+                const auto cS = m->prof.cPassSpd.exchange(0, std::memory_order_relaxed);
+                const auto cG = m->prof.cPassGate.exchange(0, std::memory_order_relaxed);
+                std::fprintf(stderr,
+                    "[PHYS_PROF] steps=%llu..%llu tot=%.2fms/step | jolt=%.2f magic=%.2f(p1=%.2f,p3=%.2f) flush=%.2f power=%.2f drag=%.2f burst=%.2f piston=%.2f pose=%.2f | added=%.0f pers=%.0f spd=%.0f gate=%.0f emitted=%.1f bite=%.1f\n",
+                    static_cast<unsigned long long>(m->steps - m->prof.winSteps + 1),
+                    static_cast<unsigned long long>(m->steps),
+                    tot * inv, m->prof.joltMs * inv, m->prof.magicMs * inv, m->prof.magicP1Ms * inv, m->prof.magicP3Ms * inv, m->prof.flushMs * inv,
+                    m->prof.powerMs * inv, m->prof.flatDragMs * inv, m->prof.burstMs * inv, m->prof.pistonMs * inv,
+                    m->prof.prevPoseMs * inv,
+                    cA * inv, cP * inv, cS * inv, cG * inv,
+                    m->prof.cEmitted * inv, m->prof.cBiteCasts * inv);
+                m->prof.winSteps = 0;
+                m->prof.prevPoseMs = m->prof.debrisMs = m->prof.powerMs = m->prof.magicMs = 0.0;
+                m->prof.magicP1Ms = m->prof.magicP3Ms = 0.0;
+                m->prof.hoverMs = m->prof.magnetMs = m->prof.burstMs = m->prof.pistonMs = 0.0;
+                m->prof.dashpotMs = m->prof.arenaJointMs = m->prof.flatDragMs = 0.0;
+                m->prof.joltMs = m->prof.flushMs = 0.0;
+                m->prof.cEmitted = m->prof.cBiteCasts = m->prof.cCompPairs = 0;
+            }
+        } else {
+            m->stepDebrisGrace();
+            m->stepPowerPools();
+            m->applyMagicDrive();
+            m->stepHovercrafts();
+            m->stepMagnets();
+            m->stepBurstMotors();
+            m->stepBurstPistons();
+            m->stepAngularDashpots();
+            m->stepArenaJoints();
+            m->stepFlatDrag();
+            m->system.Update(kStep, 1, &m->temp, &m->jobs);
+            m->accumulator -= kStep;
+            ++m->steps;
+            m->flushStepImpacts();
+        }
         ++n;
     }
     if (n == cap) m->accumulator = 0.f;  // fell behind: drop the backlog
@@ -1384,18 +1542,27 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
         }
         if (!builtShape) {
             // Single QuickHull build at density=1.0, then SetDensity() once volume is known (eliminates double Create()).
-            ConvexHullShapeSettings hull(pts.data(), static_cast<int>(pts.size()), 0.005f);
-            hull.mDensity = 1.f;
-            hull.mMaterial = new FrictionMaterial(partFriction);
-            ShapeSettings::ShapeResult r = hull.Create();
-            if (!r.HasError()) {
-                Ref<Shape> sh = r.Get();
-                const float volume = std::max(sh->GetVolume(), 1e-5f);
-                const float mass = std::clamp(part.mass > 0.f ? part.mass : volume * defaultDensity, 0.25f, 2000.f);
-                const float density = std::clamp(mass / volume, 1.f, 250000.f);
-                static_cast<ConvexShape*>(sh.GetPtr())->SetDensity(density);
-                builtShape = sh;
-            } else {
+            // Flat/zero-thickness hulls (e.g. DSL-IRL 2.6's 1.4 cm x 0.0000 m invisible chassis squares) produce
+            // ConvexHullShape::mInnerRadius == 0, which violates Jolt's LinearCast invariant and triggers bogus CCD.
+            const Vec3 sz = hi - lo;
+            const bool tooFlat = (sz.GetX() < 0.002f || sz.GetY() < 0.002f || sz.GetZ() < 0.002f);
+            if (!tooFlat) {
+                ConvexHullShapeSettings hull(pts.data(), static_cast<int>(pts.size()), 0.005f);
+                hull.mDensity = 1.f;
+                hull.mMaterial = new FrictionMaterial(partFriction);
+                ShapeSettings::ShapeResult r = hull.Create();
+                if (!r.HasError()) {
+                    Ref<Shape> sh = r.Get();
+                    if (sh->GetInnerRadius() >= 0.001f) {
+                        const float volume = std::max(sh->GetVolume(), 1e-5f);
+                        const float mass = std::clamp(part.mass > 0.f ? part.mass : volume * defaultDensity, 0.25f, 2000.f);
+                        const float density = std::clamp(mass / volume, 1.f, 250000.f);
+                        static_cast<ConvexShape*>(sh.GetPtr())->SetDensity(density);
+                        builtShape = sh;
+                    }
+                }
+            }
+            if (!builtShape) {
                 Vec3 he = Vec3::sMax((hi - lo) * 0.5f, Vec3::sReplicate(0.01f));
                 BoxShapeSettings box(he, 0.005f);
                 box.mDensity = 1.f;
@@ -1487,7 +1654,11 @@ BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 o
         }
     }
     s.mUseManifoldReduction = !hasMultiComp;
-    s.mMotionQuality = EMotionQuality::LinearCast;
+    // Start in Discrete for normal-speed spawns; stepFlatDrag() promotes bodies to LinearCast
+    // (outside all body locks) whenever |v| >= 6.0 m/s (2.5 cm/step) and demotes below 4.5 m/s.
+    // This eliminates catastrophic false CCD sweeps caused by thin IRLEXT plates lowering
+    // StaticCompoundShape::mInnerRadius to ~0-2 mm while preserving full CCD for fast impacts.
+    s.mMotionQuality = EMotionQuality::Discrete;
     sanitizeDynamicBodySettings(s, shape.GetPtr());
     if (group >= 0) {
         constexpr int kMaxSub = 32;
@@ -2924,6 +3095,14 @@ void PhysicsWorld::Impl::stepPowerPools() {
 }
 
 void PhysicsWorld::Impl::stepFlatDrag() {
+    motionQualityFlips.clear();
+    // Hysteresis thresholds for adaptive LinearCast CCD:
+    //   promote at >= 12.0 m/s (5.0 cm per 240 Hz step)
+    //   demote  at <   9.0 m/s (3.75 cm per 240 Hz step)
+    // Normal driving (< 12 m/s) cannot tunnel thin walls at 240 Hz, while fast launches/impacts
+    // still get full LinearCast CCD.
+    constexpr float kPromoteCcdSq = 12.0f * 12.0f;
+    constexpr float kDemoteCcdSq = 9.0f * 9.0f;
     for (size_t i = 0; i < flatDragBodies.size(); ) {
         const BodyID bid = flatDragBodies[i];
         BodyLockWrite lock(system.GetBodyLockInterface(), bid);
@@ -2951,8 +3130,23 @@ void PhysicsWorld::Impl::stepFlatDrag() {
                 const float kAng = std::min(0.3f, 0.5f / std::max(invImax * kStep, 1e-6f));
                 b.AddTorque(-kAng * av);
             }
+            const float spdSq = lv.LengthSq();
+            const EMotionQuality curQ = mp->GetMotionQuality();
+            if (curQ == EMotionQuality::Discrete && spdSq >= kPromoteCcdSq) {
+                motionQualityFlips.emplace_back(bid, EMotionQuality::LinearCast);
+            } else if (curQ == EMotionQuality::LinearCast && spdSq < kDemoteCcdSq) {
+                motionQualityFlips.emplace_back(bid, EMotionQuality::Discrete);
+            }
         }
         ++i;
+    }
+    // Apply MotionQuality flips strictly outside every BodyLockWrite to avoid self-deadlock
+    // (BodyInterface::SetMotionQuality acquires its own BodyLockWrite).
+    if (!motionQualityFlips.empty()) {
+        BodyInterface& bi = system.GetBodyInterface();
+        for (const auto& flip : motionQualityFlips) {
+            bi.SetMotionQuality(flip.first, flip.second);
+        }
     }
 }
 
@@ -2962,6 +3156,27 @@ void PhysicsWorld::Impl::stepBurstMotors() {
         if (bm.disabled || bm.constraint < 0 || bm.constraint >= static_cast<int>(constraints.size()) || !constraints[bm.constraint]) continue;
         auto* h = static_cast<HingeConstraint*>(constraints[bm.constraint].GetPtr());
         const float cur = h->GetCurrentAngle();
+        auto setMotorLock = [&](bool lock) {
+            if (lock) {
+                h->SetLimits(0.f, 0.f);
+                h->SetMotorState(EMotorState::Off);
+            } else {
+                h->SetLimits(std::min(0.f, bm.target), std::max(0.f, bm.target));
+            }
+            h->ResetWarmStart();
+            bm.locked = lock;
+        };
+        if (bm.fireLimit <= 0.f && bm.retractLimit <= 0.f) {
+            if (bm.locked && bm.fireRequested && std::fabs(bm.target) >= 1e-3f) {
+                setMotorLock(false);
+                if (bm.bodyA != kInvalidBody) bi.ActivateBody(BodyID(bm.bodyA));
+                if (bm.bodyB != kInvalidBody) bi.ActivateBody(BodyID(bm.bodyB));
+            }
+            bm.fireRequested = false;
+            bm.state = BurstState::Idle;
+            h->SetMotorState(EMotorState::Off);
+            continue;
+        }
         const float latchTol = std::clamp(std::fabs(bm.target) * 0.05f, 0.02f, 0.06f);
         const float fireScale = (bm.botSlot >= 0 && bm.powerRate > 0.f) ? botElecScale(bm.botSlot) : 1.f;
         const float rawBatScale = (bm.botSlot >= 0 && bm.powerRate > 0.f) ? botLiveOutRatio(bm.botSlot, bm.powerRate) : 1.f;
@@ -2984,16 +3199,6 @@ void PhysicsWorld::Impl::stepBurstMotors() {
                 }
             }
         }
-        auto setMotorLock = [&](bool lock) {
-            if (lock) {
-                h->SetLimits(0.f, 0.f);
-                h->SetMotorState(EMotorState::Off);
-            } else {
-                h->SetLimits(std::min(0.f, bm.target), std::max(0.f, bm.target));
-            }
-            h->ResetWarmStart();
-            bm.locked = lock;
-        };
         if (bm.state == BurstState::Idle && bm.lifeless) {
             bm.fireRequested = false;
             h->SetMotorState(EMotorState::Off);
@@ -3255,7 +3460,19 @@ float PhysicsWorld::ra2Mass(BodyId id) const {
 }
 
 void PhysicsWorld::Impl::flushStepImpacts() {
-    if (stepRawImpacts.empty()) return;
+    const int nShards = std::min(numImpactShards.load(std::memory_order_acquire), kMaxImpactShards);
+    bool anyRaw = !stepRawImpacts.empty();
+    for (int s = 0; s < nShards; ++s) {
+        if (!impactShards[s].items.empty()) { anyRaw = true; break; }
+    }
+    if (!anyRaw) return;
+    for (int s = 0; s < nShards; ++s) {
+        auto& shard = impactShards[s].items;
+        if (!shard.empty()) {
+            stepRawImpacts.insert(stepRawImpacts.end(), shard.begin(), shard.end());
+            shard.clear();
+        }
+    }
 
     if (impactCooldownOverrideSteps > 0) {
         pairImpactScratch.clear();
@@ -3303,6 +3520,7 @@ void PhysicsWorld::Impl::flushStepImpacts() {
             outEv.step = steps;
             outEv.unidirectional = false;
             emittedImpacts.push_back(outEv);
+            if (prof.enabled) ++prof.cEmitted;
         }
     } else {
         // Retail 0x0052d4f0 / 0x00414d80: per-component asymmetric 1/freq cooldown, no whole-body collapse.
@@ -3383,6 +3601,7 @@ void PhysicsWorld::Impl::flushStepImpacts() {
                 outEv.step = steps;
                 outEv.unidirectional = false;
                 emittedImpacts.push_back(outEv);
+            if (prof.enabled) ++prof.cEmitted;
                 continue;
             }
 
@@ -3406,6 +3625,7 @@ void PhysicsWorld::Impl::flushStepImpacts() {
             outEv.step = steps;
             outEv.unidirectional = false;
             emittedImpacts.push_back(outEv);
+            if (prof.enabled) ++prof.cEmitted;
 
             // Virtual 60 Hz Bite (default RA2 parity): cast the colliding weapon sub-shape forward along the
             // contact normal by the extra distance a 60 Hz discrete Havok step would travel (capped at 22 cm),
@@ -3434,6 +3654,7 @@ void PhysicsWorld::Impl::flushStepImpacts() {
                 }
                 biteCastSeenScratch.push_back(castKey);
                 ++biteCastsThisStep;
+                if (prof.enabled) ++prof.cBiteCasts;
 
                 RefConst<Shape> castShape;
                 RMat44 subComWorldTm = RMat44::sIdentity();

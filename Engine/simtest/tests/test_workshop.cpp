@@ -2310,6 +2310,152 @@ RA2_TEST(workshop, auto_wire, StockAssets) {
     ctx.setNote(fmtNote("ctrls=%zu comboCtrls=%zu", bot.controls.size(), combo.controls.size()));
 }
 
+RA2_TEST(workshop, auto_wire_jolt_drive_polarity, StockAssets) {
+    using namespace ra2::wiring;
+    using namespace ra2::placer;
+    namespace fs = std::filesystem;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+
+    auto verifyDriveBot = [&](const ra2::ComponentCatalog& useCat, const std::string& useCompDir,
+                              const std::string& motorSpec, const std::string& wheelSpec, const char* tag,
+                              bool& outRan) {
+        outRan = false;
+        const std::string cbFile = useCat.canonicalFileFor("Components\\controlboard.txt");
+        const std::string mFile = useCat.canonicalFileFor(motorSpec);
+        const std::string wFile = useCat.canonicalFileFor(wheelSpec);
+        if (cbFile.empty() || mFile.empty() || wFile.empty()) return;
+        const std::string mRel = useCat.modelFor(mFile);
+        const std::string wRel = useCat.modelFor(wFile);
+        if (mRel.empty() || wRel.empty()) return;
+        const ra2::GmfModel cbMdl = ra2::loadGmfFile(useCompDir + "/" + useCat.modelFor(cbFile));
+        const ra2::GmfModel mMdl = ra2::loadGmfFile(useCompDir + "/" + mRel);
+        const ra2::GmfModel wMdl = ra2::loadGmfFile(useCompDir + "/" + wRel);
+        int amAxleM = -1, whlAxleF = -1;
+        for (const auto& ap : listAttachPoints(mMdl)) if (ap.flags & kAttachAxleM) { amAxleM = ap.id; break; }
+        for (const auto& ap : listAttachPoints(wMdl)) if (ap.flags & kAttachAxleF) { whlAxleF = ap.id; break; }
+        if (amAxleM < 0 || whlAxleF < 0 || mMdl.hinges.empty()) return;
+
+        ScopedTempDir tmp(tag);
+        const auto botPath = tmp / "drive.bot";
+        RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), tag));
+        const std::vector<ra2::BotPoint2> sq = {{200, 200}, {800, 200}, {800, 800}, {200, 800}};
+        const ra2::BotArmorSpec alum{1, 12.f, 100.f};
+        RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), sq, sq, 0.55f, alum, 0));
+
+        const float angles[4] = {0.f, 1.5707963f, 3.14159265f, 4.712389f};
+        for (int ai = 0; ai < 4; ++ai) {
+            const float ori = angles[ai];
+            const bool zMounted = (ai == 1 || ai == 3);
+            ra2::Bot b = ra2::loadBotFile(botPath.string());
+            b.orientation = ori;
+            b.components.push_back(makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {0.f, 0.f, 0.f}, 0.f, 0.f));
+            const int rMot = static_cast<int>(b.components.size());
+            b.components.push_back(makeChassisPlacement(
+                "SpinMotor", mFile, defaultMountId(mMdl),
+                zMounted ? ra2::Vec3{0.f, 0.f, 0.5f} : ra2::Vec3{0.5f, 0.f, 0.f},
+                0.f, zMounted ? 0.f : 270.f));
+            const int rWhl = static_cast<int>(b.components.size());
+            b.components.push_back(makeAttachedPlacement("Wheel", wFile, rMot, amAxleM, whlAxleF, 0.f));
+            const int lMot = static_cast<int>(b.components.size());
+            b.components.push_back(makeChassisPlacement(
+                "SpinMotor", mFile, defaultMountId(mMdl),
+                zMounted ? ra2::Vec3{0.f, 0.f, -0.5f} : ra2::Vec3{-0.5f, 0.f, 0.f},
+                0.f, zMounted ? 180.f : 90.f));
+            const int lWhl = static_cast<int>(b.components.size());
+            b.components.push_back(makeAttachedPlacement("Wheel", wFile, lMot, amAxleM, whlAxleF, 0.f));
+
+            const ra2::AssembledBot assembled = ra2::assembleBot(b, useCat, useCompDir);
+            autoWireBot(b, assembled, useCat);
+            // Compute exact scene_loader.cpp Axle_M + wheelAxisSign axes in Jolt space for Forward & LeftRight.
+            const ra2::Mat4 noseTm = ra2::rotationAxisAngle({0.f, 1.f, 0.f}, -ori);
+            auto evalMotorThrust = [&](int motIdx, int whlIdx, int ctrlCol, ra2::Vec3& outP, ra2::Vec3& outF) {
+                const ra2::PlacedPart* pp = nullptr;
+                const ra2::PlacedPart* wp = nullptr;
+                for (const auto& p : assembled.parts) {
+                    if (p.componentIndex == motIdx) pp = &p;
+                    if (p.componentIndex == whlIdx) wp = &p;
+                }
+                RA2_REQUIRE(pp && pp->model && wp && wp->model);
+                const ra2::GmfHinge& hg = pp->model->hinges[0];
+                const auto* st = useCat.statsFor(b.components[motIdx].file);
+                const std::string master = (st && !st->masterBody.empty()) ? st->masterBody : useCat.masterFor(b.components[motIdx].file);
+                const bool onB2 = ra2::isHingedComponentMountedOnB2(*pp->model, master, hg);
+                ra2::Vec3 localAx = pp->model->canonicalMotorAxis(hg, onB2, pp->world);
+                for (const auto& o : pp->model->objects) {
+                    if (o.type != 21 || o.attachKind.empty()) continue;
+                    std::string lk = o.attachKind;
+                    for (char& ch : lk) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (lk.find("axle_m") != std::string::npos) {
+                        ra2::Vec3 axM = hg.axis;
+                        const float dot = hg.axis.x * o.tm.m[2][0] + hg.axis.y * o.tm.m[2][1] + hg.axis.z * o.tm.m[2][2];
+                        if (dot < -1e-4f) axM = {-hg.axis.x, -hg.axis.y, -hg.axis.z};
+                        if (onB2) axM = {-axM.x, -axM.y, -axM.z};
+                        if (localAx.x * axM.x + localAx.y * axM.y + localAx.z * axM.z < 0.f) localAx = {-localAx.x, -localAx.y, -localAx.z};
+                        break;
+                    }
+                }
+                float wSign = 1.f;
+                if (const auto* wMount = wp->model->attachPoint(b.components[whlIdx].mount)) {
+                    if (wMount->tm.m[2][2] < -0.5f) wSign = -1.f;
+                }
+                auto xform = [](const ra2::Mat4& m, ra2::Vec3 v) {
+                    return ra2::Vec3{
+                        v.x * m.m[0][0] + v.y * m.m[1][0] + v.z * m.m[2][0],
+                        v.x * m.m[0][1] + v.y * m.m[1][1] + v.z * m.m[2][1],
+                        v.x * m.m[0][2] + v.y * m.m[1][2] + v.z * m.m[2][2]};
+                };
+                auto xformPt = [](const ra2::Mat4& m, ra2::Vec3 v) {
+                    return ra2::Vec3{
+                        v.x * m.m[0][0] + v.y * m.m[1][0] + v.z * m.m[2][0] + m.m[3][0],
+                        v.x * m.m[0][1] + v.y * m.m[1][1] + v.z * m.m[2][1] + m.m[3][1],
+                        v.x * m.m[0][2] + v.y * m.m[1][2] + v.z * m.m[2][2] + m.m[3][2]};
+                };
+                const ra2::Vec3 pr = xformPt(noseTm, xformPt(pp->world, hg.point));
+                const ra2::Vec3 dr = xform(noseTm, xform(pp->world, localAx));
+                const ra2::Vec3 pJ{pr.x, pr.y, -pr.z};
+                const ra2::Vec3 aJ{dr.x * wSign, dr.y * wSign, -dr.z * wSign};
+                // motorSign = -1, dir = aJ x (0,1,0) = (-aJ.z, 0, aJ.x) -> thrustCw = (aJ.z, 0, -aJ.x)
+                const std::string act = getLinkAction(b, motIdx, ctrlCol, 0, 0);
+                const float cmd = (act == "Spin Clockwise") ? 1.f : (act == "Spin Counter-clockwise" ? -1.f : 0.f);
+                outP = pJ;
+                outF = {cmd * aJ.z, 0.f, -cmd * aJ.x};
+            };
+            ra2::Vec3 pR{}, fRFwd{}, pL{}, fLFwd{}, pRt{}, fRTurn{}, pLt{}, fLTurn{};
+            evalMotorThrust(rMot, rWhl, 0, pR, fRFwd);
+            evalMotorThrust(lMot, lWhl, 0, pL, fLFwd);
+            const float netFwdZ = fRFwd.z + fLFwd.z;  // Jolt forward is -Z!
+            RA2_CHECK_MSG(netFwdZ < -0.5f, tag << " ori=" << ori << " netFwdZ=" << netFwdZ);
+            evalMotorThrust(rMot, rWhl, 1, pRt, fRTurn);
+            evalMotorThrust(lMot, lWhl, 1, pLt, fLTurn);
+            const float cx = 0.5f * (pRt.x + pLt.x), cz = 0.5f * (pRt.z + pLt.z);
+            const float yawCw = (pRt.z - cz) * fRTurn.x - (pRt.x - cx) * fRTurn.z +
+                                (pLt.z - cz) * fLTurn.x - (pLt.x - cx) * fLTurn.z;
+            RA2_CHECK_MSG(yawCw > 0.1f, tag << " ori=" << ori << " yawCw=" << yawCw);
+        }
+        outRan = true;
+    };
+
+    bool ranStock = false;
+    verifyDriveBot(cat, compDir, "Components\\anglemotor1.txt", "Components\\miniwheel.txt", "aw_stock_ori", ranStock);
+    RA2_REQUIRE(ranStock);
+    int packsChecked = 1;
+    if (ctx.env.hasDsl()) {
+        ra2::ComponentCatalog dslCat;
+        if (dslCat.loadCfz((ctx.env.dslRoot / "Components.cfz").string())) {
+            const std::string dslComp = (ctx.env.dslRoot / "Components").string();
+            bool r1 = false, r2 = false, r3 = false;
+            verifyDriveBot(dslCat, dslComp, "Components\\redbird1.txt", "Components\\miniwheel.txt", "aw_dsl_redbird", r1);
+            verifyDriveBot(dslCat, dslComp, "Components\\Styles\\TWM3Rdrive.txt", "Components\\miniwheel.txt", "aw_dsl_twm", r2);
+            verifyDriveBot(dslCat, dslComp, "Components\\Styles\\npc-t64fast.txt", "Components\\miniwheel.txt", "aw_dsl_npc", r3);
+            packsChecked += (r1 ? 1 : 0) + (r2 ? 1 : 0) + (r3 ? 1 : 0);
+        }
+    }
+    ctx.setNote(fmtNote("packsChecked=%d", packsChecked));
+}
+
 RA2_TEST(workshop, mass_cap_800kg_and_drop_shadow, StockAssets) {
     using namespace ra2::placer;
     RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
@@ -3215,4 +3361,107 @@ RA2_TEST(workshop, burst_motor_attach_rotation, Unit) {
             ctx.setNote(fmtNote("burstmotor mount4 dot=%.4f", dot));
         }
     }
+}
+
+RA2_TEST(workshop, max_sphere_bounds_and_rumble_default, StockAssets) {
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const MaxSphereBounds ms = loadMaxSphereBounds(ctx.env.stockRoot.string());
+    RA2_REQUIRE(ms.valid);
+    RA2_CHECK_NEAR(ms.halfExtentXZ, 1.873f, 0.05f);
+    RA2_CHECK_EQ(defaultRumbleClearanceTenthsFromMaxSphere(ms), 19);
+
+    MaxSphereBounds largeMs = ms;
+    largeMs.halfExtentXZ = 3.2f;
+    RA2_CHECK_EQ(defaultRumbleClearanceTenthsFromMaxSphere(largeMs), 32);
+
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+    const std::string cbFile = cat.canonicalFileFor("Components\\controlboard.txt");
+    RA2_REQUIRE(!cbFile.empty());
+    const ra2::GmfModel cbMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(cbFile));
+
+    ScopedTempDir tmp("max_sphere");
+    const auto botPath = tmp / "ms.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "MaxSphereBot"));
+    const std::vector<ra2::BotPoint2> sq = {{200, 200}, {800, 200}, {800, 800}, {200, 800}};
+    const ra2::BotArmorSpec alum{1, 12.f, 100.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), sq, sq, 0.55f, alum, 0));
+    const ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    const ra2::AssembledBot assembled = ra2::assembleBot(bot, cat, compDir);
+
+    // Normal placement at y = 0 inside max_sphere.gmf must pass (even though Box01.minY is +0.023 m).
+    const ra2::BotComponent inside = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {0.f, 0.f, 0.f}, 0.f, 0.f);
+    RA2_CHECK(validateComponentPlacement(bot, assembled, inside, cbMdl, cat, false, &ms).valid);
+
+    // Placement outside X or above Y must be rejected unless componentFreedom is active.
+    const ra2::BotComponent outsideX = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {3.5f, 0.f, 0.f}, 0.f, 0.f);
+    const PlacementValidation vOutX = validateComponentPlacement(bot, assembled, outsideX, cbMdl, cat, false, &ms);
+    RA2_CHECK(!vOutX.valid);
+    RA2_CHECK_EQ(vOutX.alert, std::string(kMaxSphereAlertMsg));
+    RA2_CHECK(validateComponentPlacement(bot, assembled, outsideX, cbMdl, cat, true, &ms).valid);
+
+    const ra2::BotComponent outsideY = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {0.f, 0.f, 0.f}, 3.5f, 0.f);
+    const PlacementValidation vOutY = validateComponentPlacement(bot, assembled, outsideY, cbMdl, cat, false, &ms);
+    RA2_CHECK(!vOutY.valid);
+    RA2_CHECK_EQ(vOutY.alert, std::string(kMaxSphereAlertMsg));
+    RA2_CHECK(validateComponentPlacement(bot, assembled, outsideY, cbMdl, cat, true, &ms).valid);
+
+    ctx.setNote(fmtNote("halfXZ=%.3f rumbleTenths=%d", ms.halfExtentXZ, defaultRumbleClearanceTenthsFromMaxSphere(ms)));
+}
+
+RA2_TEST(workshop, catalog_top_level_only_excludes_mesh_subdirs, Unit) {
+    ra2::ComponentCatalog cat;
+    cat.loadTxtMemory("Components\\sledgehammerblack.txt",
+                      "name = Coloured sledgehammers\n"
+                      "dir = sledgehammercoloured\n"
+                      "model = sledgehammerblack.gmf\n"
+                      "type = weapons\n"
+                      "base = Weapon\n"
+                      "hidden = 2\n"
+                      "styles = Black, sledgehammerwhite.txt, White\n");
+    cat.loadTxtMemory("Components\\styles\\sledgehammerwhite.txt",
+                      "name = Coloured sledgehammers\n"
+                      "dir = sledgehammercoloured\n"
+                      "model = sledgehammerwhite.gmf\n"
+                      "type = weapons\n"
+                      "base = Weapon\n");
+    cat.loadTxtMemory("Components\\sledgehammercoloured\\sledgehammeraqua.txt",
+                      "name = Coloured sledgehammers\n"
+                      "dir = sledgehammercoloured\n"
+                      "model = sledgehammeraqua.gmf\n"
+                      "type = weapons\n"
+                      "base = Weapon\n");
+    cat.loadTxtMemory("Components\\sledgehammercoloured\\sledgehammerblack.txt",
+                      "name = Coloured sledgehammers\n"
+                      "dir = sledgehammercoloured\n"
+                      "model = sledgehammerblack.gmf\n"
+                      "type = weapons\n"
+                      "base = Weapon\n");
+    cat.loadTxtMemory("Components\\sledgehammercoloured\\sledgehammerwhite.txt",
+                      "name = Coloured sledgehammers\n"
+                      "dir = sledgehammercoloured\n"
+                      "model = sledgehammerwhite.gmf\n"
+                      "type = weapons\n"
+                      "base = Weapon\n");
+    cat.loadTxtMemory("Components\\JDXReplicas\\panzer_part.txt",
+                      "name = Panzer Part\n"
+                      "dir = jdx\n"
+                      "model = panzer.gmf\n"
+                      "type = weapons\n"
+                      "base = Weapon\n");
+
+    const auto normalWeapons = cat.catalogItemsForCategory(5, false);
+    RA2_CHECK_EQ(normalWeapons.size(), size_t{0});
+
+    const auto cb2Weapons = cat.catalogItemsForCategory(5, true);
+    RA2_REQUIRE(cb2Weapons.size() == 1);
+    RA2_CHECK_EQ(cb2Weapons[0].canonicalFile, std::string("Components\\sledgehammerblack.txt"));
+    RA2_CHECK_EQ(cb2Weapons[0].stats->hiddenLevel, 2);
+    RA2_REQUIRE(cb2Weapons[0].stats->styleOptions.size() == 2);
+    RA2_CHECK_EQ(cb2Weapons[0].stats->styleOptions[1].canonicalFile, std::string("Components\\styles\\sledgehammerwhite.txt"));
+
+    RA2_CHECK(cat.statsFor("Components\\JDXReplicas\\panzer_part.txt") != nullptr);
+    RA2_CHECK_EQ(cat.modelFor("Components\\JDXReplicas\\panzer_part.txt"), std::string("jdx/panzer.gmf"));
 }

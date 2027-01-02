@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <queue>
 #include <unordered_set>
 
@@ -553,6 +554,76 @@ bool rayIntersectsObb(const Vec3& rayOrig, const Vec3& rayDir, const Obb& obb, f
     return outT >= 0.f;
 }
 
+namespace {
+bool obbsWithinMaxSphere(const std::vector<Obb>& obbs, const MaxSphereBounds& ms) {
+    if (!ms.valid) return true;
+    constexpr float kTol = 0.02f;
+    for (const Obb& obb : obbs) {
+        if (obb.isMotorAxle) continue;
+        for (int sx : {-1, 1}) {
+            for (int sy : {-1, 1}) {
+                for (int sz : {-1, 1}) {
+                    const Vec3 c = add3(
+                        obb.center,
+                        add3(mul3(obb.axes[0], obb.halfExtents.x * static_cast<float>(sx)),
+                             add3(mul3(obb.axes[1], obb.halfExtents.y * static_cast<float>(sy)),
+                                  mul3(obb.axes[2], obb.halfExtents.z * static_cast<float>(sz)))));
+                    if (c.x < ms.minPt.x - kTol || c.x > ms.maxPt.x + kTol ||
+                        c.z < ms.minPt.z - kTol || c.z > ms.maxPt.z + kTol ||
+                        c.y > ms.maxPt.y + kTol) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+MaxSphereBounds loadMaxSphereBounds(const std::string& assetsDir) {
+    namespace fs = std::filesystem;
+    MaxSphereBounds out;
+    if (assetsDir.empty()) return out;
+    std::error_code ec;
+    fs::path gmfPath = fs::path(assetsDir) / "max_sphere.gmf";
+    if (!fs::is_regular_file(gmfPath, ec)) {
+        gmfPath = fs::path(assetsDir) / "maxsphere.gmf";
+        if (!fs::is_regular_file(gmfPath, ec)) return out;
+    }
+    try {
+        const GmfModel model = loadGmfFile(gmfPath.string());
+        Vec3 mn{1e9f, 1e9f, 1e9f}, mx{-1e9f, -1e9f, -1e9f};
+        bool anyVert = false;
+        for (const GmfObject& o : model.objects) {
+            if ((o.type != 2 && o.type != 24) || o.mesh.verts.empty()) continue;
+            for (const Vec3& v : o.mesh.verts) {
+                const Vec3 w = transformPt(o.tm, v);
+                mn = {std::min(mn.x, w.x), std::min(mn.y, w.y), std::min(mn.z, w.z)};
+                mx = {std::max(mx.x, w.x), std::max(mx.y, w.y), std::max(mx.z, w.z)};
+                anyVert = true;
+            }
+        }
+        if (anyVert) {
+            out.valid = true;
+            out.minPt = mn;
+            out.maxPt = mx;
+            const float hx = 0.5f * (mx.x - mn.x);
+            const float hz = 0.5f * (mx.z - mn.z);
+            out.halfExtentXZ = std::max(hx, hz);
+            out.boundingRadiusXZ = std::hypot(hx, hz);
+        }
+    } catch (...) {
+    }
+    return out;
+}
+
+int defaultRumbleClearanceTenthsFromMaxSphere(const MaxSphereBounds& ms) {
+    const float r = ms.valid ? ms.halfExtentXZ : 1.5f;
+    return std::clamp(static_cast<int>(std::lround(r * 10.f)), 5, 100);
+}
+
 int componentChainDepth(const Bot& bot, int compIdx) {
     const int n = static_cast<int>(bot.components.size());
     int depth = 0;
@@ -569,7 +640,8 @@ PlacementValidation validateComponentPlacement(const Bot& bot,
                                                const BotComponent& candidate,
                                                const GmfModel& candModel,
                                                const ComponentCatalog& catalog,
-                                               bool componentFreedom) {
+                                               bool componentFreedom,
+                                               const MaxSphereBounds* maxSphere) {
     static constexpr const char* kIntersectMsg =
         "Components should not intersect the chassis or other components.";
 
@@ -606,6 +678,9 @@ PlacementValidation validateComponentPlacement(const Bot& bot,
     const bool candIsSmartZone = isSmartZoneComponent(candidate, catalog);
     const Mat4 candWorld = computeCandidateWorld(bot, assembled, candidate, candModel, catalog);
     const std::vector<Obb> candObbs = extractComponentObbs(candModel, candWorld, nullptr, candStats);
+    if (maxSphere && maxSphere->valid && !candIsSmartZone && !obbsWithinMaxSphere(candObbs, *maxSphere)) {
+        return {false, kMaxSphereAlertMsg};
+    }
 
     // Find chassis component.
     const BotComponent* chassisComp = nullptr;
@@ -826,7 +901,8 @@ SubtreeTransformPreview computeSubtreeTransformPreview(
     float newAngleDeg,
     const ComponentCatalog& catalog,
     float angleStepDeg,
-    bool componentFreedom) {
+    bool componentFreedom,
+    const MaxSphereBounds* maxSphere) {
     static constexpr const char* kIntersectMsg =
         "Components should not intersect the chassis or other components.";
 
@@ -970,6 +1046,12 @@ SubtreeTransformPreview computeSubtreeTransformPreview(
         const std::vector<Obb> candObbs = extractComponentObbs(*pp->model, pp->world, pp, cst);
         const bool isSz = isSmartZoneComponent(tc, catalog);
 
+        if (maxSphere && maxSphere->valid && !isSz && !obbsWithinMaxSphere(candObbs, *maxSphere)) {
+            ok = false;
+            alertMsg = kMaxSphereAlertMsg;
+            break;
+        }
+
         if (chassisComp && !candObbs.empty()) {
             if (tc.parent <= 0) {
                 const float shrink = 0.008f;
@@ -1063,9 +1145,10 @@ bool tryTransformComponentSubtree(Bot& bot,
                                   const ComponentCatalog& catalog,
                                   float angleStepDeg,
                                   std::string* outReason,
-                                  bool componentFreedom) {
+                                  bool componentFreedom,
+                                  const MaxSphereBounds* maxSphere) {
     const SubtreeTransformPreview pv = computeSubtreeTransformPreview(
-        bot, origAssembled, rootCompIdx, newPosXZ, newHeightM, newAngleDeg, catalog, angleStepDeg, componentFreedom);
+        bot, origAssembled, rootCompIdx, newPosXZ, newHeightM, newAngleDeg, catalog, angleStepDeg, componentFreedom, maxSphere);
     if (!pv.valid) {
         if (outReason) *outReason = pv.alert;
         return false;
@@ -1101,7 +1184,8 @@ MirroredPlacementGroup buildAndValidateMirroredPlacement(
     bool mirrorX,
     bool mirrorZ,
     float angleStepDeg,
-    bool componentFreedom) {
+    bool componentFreedom,
+    const MaxSphereBounds* maxSphere) {
     static constexpr const char* kIntersectMsg =
         "Components should not intersect the chassis or other components.";
 
@@ -1179,7 +1263,7 @@ MirroredPlacementGroup buildAndValidateMirroredPlacement(
             MirroredPlacementItem item;
             item.comp = std::move(c);
             item.world = computeCandidateWorld(bot, assembled, item.comp, candModel, catalog);
-            item.validation = validateComponentPlacement(bot, assembled, item.comp, candModel, catalog, componentFreedom);
+            item.validation = validateComponentPlacement(bot, assembled, item.comp, candModel, catalog, componentFreedom, maxSphere);
             group.items.push_back(std::move(item));
         }
     } else {

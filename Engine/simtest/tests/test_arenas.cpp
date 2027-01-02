@@ -3016,3 +3016,85 @@ RA2_TEST(arena, rwarena3_wall_normals_and_containment, ModAssets) {
 
     ctx.setNote("mixed-sign rejected + rwarena3 N/S/E/W walls & pit contained");
 }
+
+RA2_TEST(arena, rw_series1_fencecorner_solid_winding, ModAssets) {
+    namespace fs = std::filesystem;
+    using namespace ra2::sim;
+    const fs::path rw2004 = fs::path(ctx.env.stockRoot).parent_path() / "RA2 RW2004";
+    const fs::path gmfPath = rw2004 / "Arenas" / "robotwarsseries1" / "robotwars1.gmf";
+    std::error_code ec;
+    RA2_SKIP_IF(!fs::is_regular_file(gmfPath, ec), "RA2 RW2004 robotwars1.gmf not installed");
+
+    const ra2::GmfModel gm = ra2::loadGmfFile(gmfPath.string());
+    const ra2::GmfObject* fcObj = nullptr;
+    for (const ra2::GmfObject& o : gm.objects) {
+        if ((o.type == 2 || o.type == 24) && iequals(o.name, "fencecorner")) {
+            fcObj = &o;
+            break;
+        }
+    }
+    RA2_REQUIRE(fcObj != nullptr);
+
+    std::vector<float> colVerts;
+    std::vector<std::uint32_t> colIdx;
+    int instanceCount = 0;
+    for (const ra2::GmfBodyTm& b : gm.allBodies) {
+        if (!iequals(b.name, "fencecorner")) continue;
+        std::vector<ra2::Vec3> pv;
+        pv.reserve(fcObj->mesh.verts.size());
+        ra2::Vec3 ctr{0.f, 0.f, 0.f};
+        for (const ra2::Vec3& v : fcObj->mesh.verts) {
+            ra2::Vec3 p{
+                v.x * b.tm.m[0][0] + v.y * b.tm.m[1][0] + v.z * b.tm.m[2][0] + b.tm.m[3][0],
+                v.x * b.tm.m[0][1] + v.y * b.tm.m[1][1] + v.z * b.tm.m[2][1] + b.tm.m[3][1],
+                -(v.x * b.tm.m[0][2] + v.y * b.tm.m[1][2] + v.z * b.tm.m[2][2] + b.tm.m[3][2]),
+            };
+            ctr.x += p.x; ctr.y += p.y; ctr.z += p.z;
+            pv.push_back(p);
+        }
+        ctr.x /= static_cast<float>(pv.size());
+        ctr.y /= static_cast<float>(pv.size());
+        ctr.z /= static_cast<float>(pv.size());
+        // Closed watertight frustum with inverted front-wall normals must NOT trigger selective face flipping.
+        RA2_CHECK(!meshFaceNormalsCollinear(*fcObj, b.tm, pv));
+
+        double vol6 = 0.0;
+        const std::uint32_t base = static_cast<std::uint32_t>(colVerts.size() / 3);
+        for (const ra2::Vec3& p : pv) colVerts.insert(colVerts.end(), {p.x, p.y, p.z});
+        for (const auto& f : fcObj->mesh.faces) {
+            const ra2::Vec3 &pa = pv[f[0]], &pb = pv[f[1]], &pc = pv[f[2]];
+            const double ax = pa.x - ctr.x, ay = pa.y - ctr.y, az = pa.z - ctr.z;
+            const double bx = pb.x - ctr.x, by = pb.y - ctr.y, bz = pb.z - ctr.z;
+            const double cx = pc.x - ctr.x, cy = pc.y - ctr.y, cz = pc.z - ctr.z;
+            vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+            colIdx.insert(colIdx.end(), {
+                base + static_cast<std::uint32_t>(f[0]),
+                base + static_cast<std::uint32_t>(f[1]),
+                base + static_cast<std::uint32_t>(f[2]),
+            });
+        }
+        RA2_CHECK_GT(vol6 / 6.0, 8.0);
+        ++instanceCount;
+    }
+    RA2_CHECK_EQ(instanceCount, 4);
+
+    // Ensure a physics box pushed into each fencecorner front face cannot clip inside.
+    PhysicsWorld world;
+    RA2_REQUIRE_NE(world.addStaticMesh(colVerts, colIdx), kInvalidBody);
+    int blocked = 0;
+    for (const ra2::GmfBodyTm& b : gm.allBodies) {
+        if (!iequals(b.name, "fencecorner")) continue;
+        const float cx = b.tm.m[3][0], cy = b.tm.m[3][1] + 0.5f, cz = -b.tm.m[3][2];
+        const float dirToCorner = (cx > 0.f) ? 1.f : -1.f;
+        const BodyId box = world.addDynamicBox({0.2f, 0.2f, 0.2f}, {cx - dirToCorner * 3.0f, cy, cz}, 40.f);
+        for (int i = 0; i < 80; ++i) {
+            world.setLinearVelocity(box, {dirToCorner * 12.f, 0.f, 0.f});
+            world.advance(PhysicsWorld::kStep);
+        }
+        const float endX = world.position(box).x;
+        const float distFromCenter = std::fabs(endX - cx);
+        RA2_CHECK_GT(distFromCenter, 1.0f);
+        if (distFromCenter > 1.0f) ++blocked;
+    }
+    ctx.setNote(fmtNote("instances=%d blocked=%d", instanceCount, blocked));
+}

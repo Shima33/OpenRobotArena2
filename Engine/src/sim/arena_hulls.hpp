@@ -572,7 +572,41 @@ inline bool meshFaceNormalsCollinear(const GmfObject& o, const Mat4& w, const st
     }
     const int dominant = std::max(posCollinear, negCollinear);
     const int minor = std::min(posCollinear, negCollinear);
-    return dominant > 0 && dominant > (minor + nonCollinear) * 4;
+    if (!(dominant > 0 && dominant > (minor + nonCollinear) * 4)) return false;
+    // Never let mixed-sign exported normals flip individual faces inward on an already-closed,
+    // consistently oriented 2-manifold solid (e.g. RW Series 1 robotwars1.gmf fencecorner hazards,
+    // whose front wall exports inverted [0,0,-1] normals on a watertight outward-wound frustum).
+    if (minor > 0) {
+        std::unordered_map<std::uint64_t, int> edgeDirs;
+        edgeDirs.reserve(o.mesh.faces.size() * 3);
+        bool closedConsistent = true;
+        for (const auto& f : o.mesh.faces) {
+            if (f[0] < 0 || f[1] < 0 || f[2] < 0) { closedConsistent = false; break; }
+            const std::uint32_t tri[3] = {
+                static_cast<std::uint32_t>(f[0]),
+                static_cast<std::uint32_t>(f[1]),
+                static_cast<std::uint32_t>(f[2]),
+            };
+            for (int e = 0; e < 3; ++e) {
+                const std::uint32_t a = tri[e], b = tri[(e + 1) % 3];
+                if (a == b) { closedConsistent = false; break; }
+                const std::uint32_t lo = std::min(a, b), hi = std::max(a, b);
+                const std::uint64_t key = (static_cast<std::uint64_t>(lo) << 32) | hi;
+                const int bit = (a < b) ? 1 : 2;
+                int& mask = edgeDirs[key];
+                if ((mask & bit) != 0) { closedConsistent = false; break; }
+                mask |= bit;
+            }
+            if (!closedConsistent) break;
+        }
+        if (closedConsistent && !edgeDirs.empty()) {
+            for (const auto& kv : edgeDirs) {
+                if (kv.second != 3) { closedConsistent = false; break; }
+            }
+            if (closedConsistent) return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace ra2::sim

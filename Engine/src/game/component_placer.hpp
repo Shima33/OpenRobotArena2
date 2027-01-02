@@ -67,6 +67,18 @@ inline constexpr float kMaxBurstArcDeg   = 135.f;
 inline constexpr int   kMaxChainDepth    = 7;
 inline constexpr float kMaxRobotMassKg   = 800.f;
 inline constexpr const char* kOverweightAlertMsg = "Total mass of robot cannot exceed 800kgs";
+inline constexpr const char* kMaxSphereAlertMsg = "Component extends outside the maximum robot size envelope.";
+
+struct MaxSphereBounds {
+    bool valid = false;
+    Vec3 minPt{-1.514f, 0.023f, -1.920f};
+    Vec3 maxPt{ 1.819f, 3.007f,  1.825f};
+    float halfExtentXZ = 1.873f;
+    float boundingRadiusXZ = 2.507f;
+};
+
+MaxSphereBounds loadMaxSphereBounds(const std::string& assetsDir);
+int defaultRumbleClearanceTenthsFromMaxSphere(const MaxSphereBounds& ms);
 
 int componentChainDepth(const Bot& bot, int compIdx);
 
@@ -128,7 +140,8 @@ PlacementValidation validateComponentPlacement(const Bot& bot,
                                                const BotComponent& candidate,
                                                const GmfModel& candModel,
                                                const ComponentCatalog& catalog,
-                                               bool componentFreedom = false);
+                                               bool componentFreedom = false,
+                                               const MaxSphereBounds* maxSphere = nullptr);
 
 struct MirroredPlacementItem {
     BotComponent comp;
@@ -153,7 +166,8 @@ MirroredPlacementGroup buildAndValidateMirroredPlacement(
     bool mirrorX,
     bool mirrorZ,
     float angleStepDeg = ra2::chassis::kAngleLockStepDeg,
-    bool componentFreedom = false);
+    bool componentFreedom = false,
+    const MaxSphereBounds* maxSphere = nullptr);
 
 int removeComponentSubtree(Bot& bot, int compIdx);
 
@@ -191,7 +205,8 @@ SubtreeTransformPreview computeSubtreeTransformPreview(
     float newAngleDeg,
     const ComponentCatalog& catalog,
     float angleStepDeg = ra2::chassis::kAngleLockStepDeg,
-    bool componentFreedom = false);
+    bool componentFreedom = false,
+    const MaxSphereBounds* maxSphere = nullptr);
 
 bool tryTransformComponentSubtree(Bot& bot,
                                   const AssembledBot& origAssembled,
@@ -202,7 +217,8 @@ bool tryTransformComponentSubtree(Bot& bot,
                                   const ComponentCatalog& catalog,
                                   float angleStepDeg = ra2::chassis::kAngleLockStepDeg,
                                   std::string* outReason = nullptr,
-                                  bool componentFreedom = false);
+                                  bool componentFreedom = false,
+                                  const MaxSphereBounds* maxSphere = nullptr);
 
 float computeGmfComponentMassKg(const GmfModel& model, const ComponentStats* stats);
 float computeBotTotalMassKg(const Bot& bot,

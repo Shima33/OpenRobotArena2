@@ -684,6 +684,37 @@ RA2_TEST(physics, burst_total_active_window, Unit) {
     ctx.setNote(fmtNote("hold=%.3fs retract=%.3fs", holdTime, retractTime));
 }
 
+RA2_TEST(physics, zero_power_burst_motor_flops_lifelessly, Unit) {
+    // Zero-power BurstMotors (e.g. skirts_hinge.txt / UM_hinge.txt: burst = 0 0 0, power = 0 0)
+    // must stay locked until triggered, then unlock and flop lifelessly under gravity with no retract/loop.
+    PhysicsWorld w;
+    BodyId base = w.addStaticBox({0.8f, 0.35f, 0.8f}, {0.f, 2.0f, 0.f});
+    BodyId arm = w.addDynamicBox({0.10f, 0.08f, 0.65f}, {0.f, 2.0f, 1.50f}, 30.f);
+    // Axis +X, arm extends toward +Z -> gravity (-Y) pulls +Z downward, rotating right-hand +angle around +X.
+    auto hinge = w.addHinge(base, arm, {0.f, 2.0f, 0.85f}, {1.f, 0.f, 0.f});
+    auto bm = w.addBurstMotor(hinge, base, arm, +1.4f, 0.f, 0.f, 0.f, 0.f, 0.60f);
+    RA2_REQUIRE(hinge >= 0 && bm >= 0);
+
+    // 1. Before firing: stays locked near 0.
+    for (int i = 0; i < 60; ++i) w.advance(PhysicsWorld::kStep);
+    const float lockedAng = w.hingeAngle(hinge);
+    RA2_CHECK_LT(std::fabs(lockedAng), 0.03f);
+
+    // 2. Fire once: unlocks and falls under gravity without powering or cycling Firing/Holding/Retracting.
+    w.triggerBurstMotor(bm, true);
+    bool everNonIdle = false;
+    for (int i = 0; i < 240; ++i) {
+        w.advance(PhysicsWorld::kStep);
+        if (w.burstMotorState(bm) != PhysicsWorld::BurstState::Idle) everNonIdle = true;
+    }
+    const float flopAng = w.hingeAngle(hinge);
+    RA2_CHECK(!everNonIdle);
+    RA2_CHECK_GT(flopAng, 0.50f);
+    RA2_CHECK_LE(flopAng, 1.45f);
+    RA2_CHECK(w.burstMotorState(bm) == PhysicsWorld::BurstState::Idle);
+    ctx.setNote(fmtNote("locked=%.4f flop=%.3f", lockedAng, flopAng));
+}
+
 RA2_TEST(physics, servo_stiffness_and_half_axis, Unit) {
     // 1. Stiff Hinge Servo
     double restAngDbg = 0.0, movedAngDbg = 0.0, latchedAngDbg = 0.0;

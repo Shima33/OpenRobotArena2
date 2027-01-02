@@ -598,21 +598,28 @@ void WiringPreviewPose::step(const Bot& bot, const AssembledBot& assembled,
                 const float dir = target >= 0.f ? 1.f : -1.f;
                 const float rawFireSpeed = (st && st->burstSpeed > 0.f)
                     ? st->burstSpeed
-                    : std::max(st ? st->speed : 0.f, 10.f);
-                const float fireSpeed = ra2::sim::ra2EffectiveSpinSpeed(rawFireSpeed);
+                    : std::max(st ? st->speed : 0.f, 0.f);
+                const float fireSpeed = rawFireSpeed > 0.f ? ra2::sim::ra2EffectiveSpinSpeed(rawFireSpeed) : 0.f;
                 const float fireGain = (st && st->burstGain > 0.f)
                     ? st->burstGain
-                    : std::max(st ? st->gain : 0.f, 20.f);
+                    : std::max(st ? st->gain : 0.f, 0.f);
                 constexpr float kBurstTorqueScale = 40.f;
                 const float fireTorque = fireGain * kBurstTorqueScale;
                 const float retractSpeed = (st && st->speed > 0.f)
-                    ? std::min(st->speed, fireSpeed * 0.5f)
+                    ? (fireSpeed > 0.f ? std::min(st->speed, fireSpeed * 0.5f) : st->speed)
                     : (fireSpeed * 0.5f);
+                const float rawRetractTorque = (st ? st->gain : 0.f) * kBurstTorqueScale;
                 const float retractTorque = (st && st->gain > 0.f)
-                    ? std::min(st->gain * kBurstTorqueScale, fireTorque)
+                    ? (fireTorque > 0.f ? std::min(rawRetractTorque, fireTorque) : rawRetractTorque)
                     : (fireTorque * 0.5f);
                 constexpr float kHoldSecs = 0.50f;
                 const bool fire = evaluateFireSignal(bot, ci, signals);
+
+                if (fireTorque <= 0.f && retractTorque <= 0.f) {
+                    burstState[i] = PreviewBurstState::Idle;
+                    burstTimer[i] = 0.f;
+                    continue;
+                }
 
                 if (burstState[i] == PreviewBurstState::Idle) {
                     if (fire && absTarget > 1e-3f) {
@@ -947,13 +954,37 @@ AutoWireResult autoWireBot(Bot& bot,
                     const ComponentStats* st = catalog.statsFor(c.file);
                     const std::string masterBody = (st && !st->masterBody.empty()) ? st->masterBody : catalog.masterFor(c.file);
                     const bool flipMoving = isHingedComponentMountedOnB2(*pPart->model, masterBody, hg);
-                    const Vec3 localAx = pPart->model->canonicalMotorAxis(hg, flipMoving, pPart->world);
+                    Vec3 localAx = pPart->model->canonicalMotorAxis(hg, flipMoving, pPart->world);
+                    for (const GmfObject& o : pPart->model->objects) {
+                        if (o.type != 21 || o.attachKind.empty()) continue;
+                        if (toLowerStr(o.attachKind).find("axle_m") != std::string::npos) {
+                            Vec3 axleMLocal = hg.axis;
+                            const float dot = hg.axis.x * o.tm.m[2][0] + hg.axis.y * o.tm.m[2][1] + hg.axis.z * o.tm.m[2][2];
+                            if (dot < -1e-4f) axleMLocal = {-hg.axis.x, -hg.axis.y, -hg.axis.z};
+                            if (flipMoving) axleMLocal = {-axleMLocal.x, -axleMLocal.y, -axleMLocal.z};
+                            if (dot3(localAx, axleMLocal) < 0.f) localAx = {-localAx.x, -localAx.y, -localAx.z};
+                            break;
+                        }
+                    }
+                    float wheelAxisSign = 1.f;
+                    for (size_t ch : children[i]) {
+                        if (bot.components[ch].type != "Wheel") continue;
+                        if (!isChildAttachedToMovingBody(bot, pPart, st, bot.components[ch])) continue;
+                        const PlacedPart* wPart = partByComp[ch];
+                        if (!wPart || !wPart->model) continue;
+                        if (const GmfObject* wMount = wPart->model->attachPoint(bot.components[ch].mount)) {
+                            if (wMount->tm.m[2][2] < -0.5f) {
+                                wheelAxisSign = -1.f;
+                                break;
+                            }
+                        }
+                    }
                     const Vec3 pModel = transformPtLocal(pPart->world, hg.point);
                     const Vec3 dModel = normalizeLocal(transformDirLocal(pPart->world, localAx));
                     const Vec3 pRot = transformPtLocal(noseTm, pModel);
                     const Vec3 dRot = normalizeLocal(transformDirLocal(noseTm, dModel));
                     info.pJolt = {pRot.x, pRot.y, -pRot.z};
-                    const Vec3 dJolt{dRot.x, dRot.y, -dRot.z};
+                    const Vec3 dJolt{dRot.x * wheelAxisSign, dRot.y * wheelAxisSign, -dRot.z * wheelAxisSign};
                     // Matches simtest/main.cpp: motorSign = -1, rx = -a.axis.z, rz = a.axis.x -> thrustCw = (dJolt.z, 0, -dJolt.x).
                     info.thrustCw = {dJolt.z, 0.f, -dJolt.x};
                     // Forward in Jolt space is F_jolt = (0, 0, -1).

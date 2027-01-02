@@ -644,7 +644,7 @@ RA2_TEST(ai, camera_director, Unit) {
     rumblePts.push_back({-40.f, 0.f, 0.f});
     rumblePts.push_back({ 40.f, 0.f, 0.f});
     const auto orbRumble = computeOrbitFrame(rumblePts, 24.f);
-    RA2_CHECK(orbUneven.valid && std::fabs(orbUneven.target.x) < 0.1f && orbUneven.dist < 16.f);
+    RA2_CHECK(orbUneven.valid && std::fabs(orbUneven.target.x) < 0.1f && orbUneven.dist < 18.f);
     RA2_CHECK(orbTier.valid && std::fabs(orbTier.target.y - 2.0f) < 0.1f && orbTier.dist >= 8.f && orbTier.dist <= 16.f);
     RA2_CHECK(orbRumble.valid && orbRumble.dist >= 16.f && orbRumble.dist <= 28.f);
 }

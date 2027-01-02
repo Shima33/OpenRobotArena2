@@ -601,8 +601,16 @@ int main(int argc, char** argv) {
     int maxRumbleSpawns = 8;
     static constexpr int kMinRumbleClearanceTenths = 5;    // 0.5m
     static constexpr int kMaxRumbleClearanceTenths = 100;  // 10.0m
-    int rumbleClearanceTenths = 15;
-    float rumbleClearanceRadius = 1.5f;
+    const ra2::placer::MaxSphereBounds installMaxSphere = ra2::placer::loadMaxSphereBounds(assets);
+    int rumbleClearanceTenths = ra2::placer::defaultRumbleClearanceTenthsFromMaxSphere(installMaxSphere);
+    float rumbleClearanceRadius = rumbleClearanceTenths * 0.1f;
+    if (installMaxSphere.valid) {
+        std::fprintf(stderr, "[MAXSPHERE] size=(%.2fx%.2fx%.2f)m defaultRumbleClearance=%.1fm\n",
+                     installMaxSphere.maxPt.x - installMaxSphere.minPt.x,
+                     installMaxSphere.maxPt.y - installMaxSphere.minPt.y,
+                     installMaxSphere.maxPt.z - installMaxSphere.minPt.z,
+                     rumbleClearanceRadius);
+    }
     static constexpr int kKothLimits[] = {0, 100, 200, 300, 500};
     static constexpr const char* kKothLabels[] = {"No Limit", "100 Points", "200 Points", "300 Points", "500 Points"};
     int kothLimitIdx = 2;
@@ -1101,10 +1109,22 @@ int main(int argc, char** argv) {
         camMode = CamMode::Watch;
         watchCamIdx = shotWatch - 1;
     }
+    auto playerOrbitDist = [&](int slotIdx) -> float {
+        float r = 1.1f;
+        if (slotIdx >= 0 && slotIdx < static_cast<int>(slots.size()) && slots[slotIdx].loaded)
+            r = std::max(r, slots[slotIdx].boundRadius);
+        return std::clamp(std::max(6.5f, r * 4.8f), 6.5f, 11.5f);
+    };
+    bool frameInit = false;
     auto applyFocus = [&](int f) {
         camMode = CamMode::Orbit;
         focus = f;
-        if (f != -2) { dist = f < 0 ? overviewDist : 3.4f; camDistSmooth = dist; }
+        if (f == -2) {
+            frameInit = false;
+        } else {
+            dist = f < 0 ? overviewDist : ((!shot.empty() && shotDist <= 0.f) ? 3.4f : playerOrbitDist(f));
+            camDistSmooth = dist;
+        }
     };
     bool autoOrbit = false;
     auto applyDefaultCamera = [&]() {
@@ -1149,7 +1169,7 @@ int main(int argc, char** argv) {
         }
         if (playerAtStart) {
             applyFocus(0);
-            dist = 4.2f;
+            dist = playerOrbitDist(0);
             camDistSmooth = dist;
             pitch = 24.f;
         } else {
@@ -1160,7 +1180,6 @@ int main(int argc, char** argv) {
     };
     int hudMode = 0;
     Vector3 frameTarget{0, 0, 0};
-    bool frameInit = false;
     bool slot0Ai = (benchSecs > 0.f);
     auto clampRumbleSlots = [&]() {
         if (matchType == MatchType::Rumble || matchType == MatchType::Tabletop) {
@@ -1353,6 +1372,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> recentElims;
     int rumbleInspectSlot = -1;
     Rectangle rumbleInspectRect{0.f, 0.f, 0.f, 0.f};
+    Rectangle matchSpeedBtnRect{0.f, 0.f, 0.f, 0.f};
     static constexpr int kTimeLimits[] = {0, 60, 120, 180, 240, 300, 600, 900, 1200};
     static constexpr const char* kTimeLabels[] = {"No Limit", "1:00", "2:00", "3:00", "4:00", "5:00", "10:00", "15:00", "20:00"};
     int timeLimitIdx = 3;  // 3:00 default
@@ -1363,6 +1383,7 @@ int main(int argc, char** argv) {
     std::string introMusicTrack;
     float countdownRem = 0.f;
     int countdownLastSec = 4;
+    float beginAnnounceDelay = -1.f;
     bool matchEndAnnounced = false;
     bool matchEndMusicFailed = false;
     ra2::audio::AnnouncerQueue announcerQueue;
@@ -1370,6 +1391,7 @@ int main(int argc, char** argv) {
         matchPhase = MatchPhase::Countdown;
         countdownRem = 3.0f;
         countdownLastSec = 4;
+        beginAnnounceDelay = -1.f;
         if (fromIntro) {
             announcerQueue.clear();
             audio.stopAnnouncer();
@@ -2206,6 +2228,7 @@ int main(int argc, char** argv) {
         Vector3 cpCenter{0.f, 0.f, 0.f};
         float cpRadius = 0.35f;
         bool cpDragging = false;
+        bool cpPressLeft = false;
         Vector2 cpPressPos{0.f, 0.f};
         bool cpPressMoved = false;
         // Active placement ghost state.
@@ -2620,6 +2643,7 @@ int main(int argc, char** argv) {
             (ws.chassisSkinDirty && !ws.loadedBot.components.empty() && !ws.loadedBot.components[0].chassisTga.empty())
                 ? &ws.loadedBot.components[0].chassisTga
                 : nullptr;
+        ws.loadedBot.orientation = ws.orientation;
         if (ra2::updateBotOverviewFile(ws.botPath, ws.name, ws.stockClass, ws.orientation, thumbPtr, armorPtr, skinPtr)) {
             invalidateBotThumb(ws.botPath);
             ws.dirty = false;
@@ -2940,7 +2964,7 @@ int main(int argc, char** argv) {
     };
     // Placeholder tuning (see ENGINE_SPEC): motor torque limit = gain * kTorqueScale, speed in rad/s, sign flips the spin sense.
     // Magic Mobility tuning: push force per wheel = motor power (gain) * driveScale; the push fades out near maxSpeed.
-    float torqueScale = 70.f, motorSign = -1.f, maxSpeed = 24.f, burstTorqueScale = 1.f, wheelDriveScale = 2.f, pistonForceScale = 50.f;
+    float torqueScale = 70.f, motorSign = -1.f, maxSpeed = 24.f, burstTorqueScale = 1.08f, wheelDriveScale = 2.f, pistonForceScale = 50.f;
     if (const char* e = std::getenv("RA2_TORQUE")) torqueScale = static_cast<float>(std::atof(e));
     if (const char* e = std::getenv("RA2_MAXSPEED")) maxSpeed = static_cast<float>(std::atof(e));
     if (const char* e = std::getenv("RA2_MOTORSIGN")) motorSign = static_cast<float>(std::atof(e));
@@ -3046,6 +3070,7 @@ int main(int argc, char** argv) {
         announcerQueue.clear();
         audio.stopAnnouncer();
         audio.stopAllClips();
+        beginAnnounceDelay = -1.f;
         matchEndAnnounced = false;
         matchEndMusicFailed = false;
         if (!musicPreviewActive && audio.isEnabled() && !audio.currentMusicKey().empty()) {
@@ -3091,6 +3116,7 @@ int main(int argc, char** argv) {
         recentElims.clear();
         rumbleInspectSlot = -1;
         rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
+        matchSpeedBtnRect = {0.f, 0.f, 0.f, 0.f};
         showControls = false;
         kothSoleKing = -1; kothContested = false; kothScoreAccum = 0.f;
         for (int i = 0; i < nSlots; ++i) {
@@ -3099,8 +3125,8 @@ int main(int argc, char** argv) {
         }
         physics->setMagicMaxSpeed(maxSpeed);
         {
-            const std::string lowSrc = lowerStr(arena.sourcePath);
-            const bool isIceArena = (lowSrc.find("ice_arena.gmf") != std::string::npos);
+            const std::string arenaFile = lower(fs::path(arena.sourcePath).filename().string());
+            const bool isIceArena = (arenaFile == "ice_arena.gmf");
             physics->setArenaSurfaceGripScale(isIceArena ? 0.12f : 1.0f);
         }
         if (hazardsEnabled && (!arena.dynBodies.empty() || !arena.staticSubBodies.empty())) {
@@ -3456,13 +3482,15 @@ int main(int argc, char** argv) {
                     if (wheel >= 0 && !a.gripHulls.empty()) physics->setWheelGripShape(wheel, a.gripHulls);
                     ra2::sim::PhysicsWorld::BurstId burst = -1;
                     if (a.isBurst) {
-                        const float rawFireSpeed = a.burstSpeed > 0.f ? a.burstSpeed : std::max(a.speed, 10.f);
-                        const float fireSpeed = ra2::sim::ra2EffectiveSpinSpeed(rawFireSpeed);
-                        const float fireGain = a.burstGain > 0.f ? a.burstGain : std::max(a.gain, 20.f);
+                        const float rawFireSpeed = a.burstSpeed > 0.f ? a.burstSpeed : std::max(a.speed, 0.f);
+                        const float fireSpeed = rawFireSpeed > 0.f ? ra2::sim::ra2EffectiveSpinSpeed(rawFireSpeed) : 0.f;
+                        const float fireGain = a.burstGain > 0.f ? a.burstGain : std::max(a.gain, 0.f);
                         const float fireTorque = fireGain * (torqueScale * kMotorPowerFrac) * burstTorqueScale;
-                        const float retractSpeed = a.speed > 0.f ? std::min(a.speed, fireSpeed * 0.5f) : fireSpeed * 0.5f;
-                        const float retractTorque = a.gain > 0.f ? std::min(a.gain * (torqueScale * kMotorPowerFrac) * burstTorqueScale, fireTorque)
-                                                                 : fireTorque * 0.5f;
+                        const float retractSpeed = a.speed > 0.f ? (fireSpeed > 0.f ? std::min(a.speed, fireSpeed * 0.5f) : a.speed)
+                                                                 : (fireSpeed * 0.5f);
+                        const float rawRetractTorque = a.gain * (torqueScale * kMotorPowerFrac) * burstTorqueScale;
+                        const float retractTorque = a.gain > 0.f ? (fireTorque > 0.f ? std::min(rawRetractTorque, fireTorque) : rawRetractTorque)
+                                                                 : (fireTorque * 0.5f);
                         burst = physics->addBurstMotor(hinge, st.simBodies[st.bodyOfComp[a.comp]], st.simBodies[st.axleIdx[a.comp]],
                                                        a.burstSweep, fireSpeed, fireTorque, retractSpeed, retractTorque,
                                                        0.60f, i, a.elecRate);
@@ -4101,6 +4129,13 @@ int main(int argc, char** argv) {
                 if (l.control < 0 || l.function.find("Fire") == std::string::npos) continue;
                 const int idx = (l.control << 4) | (l.axis & 0xF);
                 if (idx < 0 || idx >= st.sigSize) continue;
+                auto inVec = [](const std::vector<int>& v, int x) {
+                    return std::find(v.begin(), v.end(), x) != v.end();
+                };
+                if (inVec(st.ctrlSpinIdxs, idx) || inVec(st.ctrlFwdIdxs, idx) ||
+                    inVec(st.ctrlTurnIdxs, idx) || inVec(st.ctrlAlwaysOnIdxs, idx)) {
+                    continue;
+                }
                 std::string ctlName;
                 for (const BotControl& ctl : s.bot.controls) {
                     if (ctl.kind[0] == l.control && (ctl.kind[1] & 0xF) == (l.axis & 0xF)) {
@@ -6309,7 +6344,7 @@ int main(int argc, char** argv) {
         focus = 0;
         yaw = -24.f;
         pitch = 16.f;
-        dist = 5.4f;
+        dist = playerOrbitDist(0);
         camDistSmooth = dist;
         autoOrbit = false;
         driverCam.reset();
@@ -6601,10 +6636,14 @@ int main(int argc, char** argv) {
         const bool overRumbleInspect = (screen == Scr::Match && rumbleInspectSlot >= 0 &&
                                         rumbleInspectRect.width > 0.f &&
                                         CheckCollisionPointRec(mouse, rumbleInspectRect));
+        const bool overSpeedBtn = (screen == Scr::Match && hudMode >= 1 &&
+                                   matchSpeedBtnRect.width > 0.f &&
+                                   CheckCollisionPointRec(mouse, matchSpeedBtnRect));
+        const bool overMatchHudBtn = overRumbleInspect || overSpeedBtn;
         if (screen == Scr::Match && !showControls && !showPauseMenu && !showOptions) {
             if (camMode == CamMode::Orbit) {
                 dist = std::clamp(dist - wheel * (focus < 0 ? 0.75f : 0.25f), 0.8f, 60.f);
-                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overRumbleInspect) {
+                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overMatchHudBtn) {
                     Vector2 d = GetMouseDelta();
                     yaw -= d.x * 0.4f; pitch = std::clamp(pitch + d.y * 0.4f, -10.f, 89.f);
                     autoOrbit = false;
@@ -6613,7 +6652,7 @@ int main(int argc, char** argv) {
                 if (std::abs(wheel) > 1e-6f) {
                     driverCam.userZoomScale = std::clamp(driverCam.userZoomScale - wheel * 0.08f, 0.65f, 2.2f);
                 }
-                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overRumbleInspect) {
+                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overMatchHudBtn) {
                     Vector2 d = GetMouseDelta();
                     driverCam.applyOrbitDrag(d.x, d.y);
                 }
@@ -6641,7 +6680,7 @@ int main(int argc, char** argv) {
                 autoOrbit = false;
             }
             if (IsKeyPressed(KEY_F2)) {
-                dist = 5.4f;
+                dist = playerOrbitDist(0);
                 camDistSmooth = dist;
                 autoOrbit = false;
             }
@@ -6698,7 +6737,7 @@ int main(int argc, char** argv) {
                 if (IsKeyPressed(KEY_F2)) {
                     if (playerActive) {
                         applyFocus(0);
-                        dist = 4.2f;
+                        dist = playerOrbitDist(0);
                         camDistSmooth = dist;
                         showCamToast("Orbit Camera (Player)");
                     } else {
@@ -6885,8 +6924,12 @@ int main(int argc, char** argv) {
         applyFramePacing(ra2Cfg.vsync, !liveArenaSim || matchPaused || (!headless && !IsWindowFocused()));
         const bool freeCamActive = (screen == Scr::Match && camMode == CamMode::Free &&
                                     !matchPaused && !matchOver && IsWindowFocused());
-        if (freeCamActive && matchPhase != MatchPhase::Intro && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        bool freeCamToggledThisFrame = false;
+        const bool freeCamHudClick = (!freeMouselook && overMatchHudBtn);
+        if (freeCamActive && matchPhase != MatchPhase::Intro && !freeCamHudClick &&
+            IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             freeMouselook = !freeMouselook;
+            freeCamToggledThisFrame = true;
             showCamToast(freeMouselook ? "Free Camera: Mouselook ON" : "Free Camera: Mouselook OFF");
         }
         const bool wantFreeCursorLock = freeCamActive && freeMouselook;
@@ -6910,9 +6953,11 @@ int main(int argc, char** argv) {
             crowdAudio.destroyAll(audio);
             announcerQueue.clear();
             audio.stopAnnouncer();
+            beginAnnounceDelay = -1.f;
             matchPhase = MatchPhase::Fighting;
             rumbleInspectSlot = -1;
             rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
+            matchSpeedBtnRect = {0.f, 0.f, 0.f, 0.f};
             physics.reset();
         }
         if (physics && !matchPaused) {
@@ -6959,14 +7004,27 @@ int main(int argc, char** argv) {
                 if (countdownRem <= 0.f) {
                     matchPhase = MatchPhase::Fighting;
                     countdownRem = 0.f;
+                    beginAnnounceDelay = 1.0f;
                     if (arenaScript.isLoaded()) arenaScript.activate(true);
                     if (audio.isEnabled()) {
                         audio.play2D("sounds\\match_countdown_high.wav", 0.88f, 1.0f);
-                        announcerQueue.enqueue(pickAudioVariant(ra2::audio::beginLines()),
-                                               ra2::audio::AnnouncerPriority::High, 0.92f, 4.0f, true);
                     }
                 }
             } else {
+                if (beginAnnounceDelay >= 0.f) {
+                    if (screen != Scr::Match || matchOver) {
+                        beginAnnounceDelay = -1.f;
+                    } else {
+                        beginAnnounceDelay -= std::min(dt, 0.1f);
+                        if (beginAnnounceDelay <= 0.f) {
+                            beginAnnounceDelay = -1.f;
+                            if (audio.isEnabled()) {
+                                announcerQueue.enqueue(pickAudioVariant(ra2::audio::beginLines()),
+                                                       ra2::audio::AnnouncerPriority::High, 0.92f, 4.0f, true);
+                            }
+                        }
+                    }
+                }
                 stepDtAcc += simDt;
                 const bool doSimStep = physics->willStep(simDt);
                 if (liveArenaSim && screen == Scr::Match) {
@@ -7322,6 +7380,7 @@ int main(int argc, char** argv) {
                 const auto c = physics->position(sim[focus].dropBody);
                 target = {c.x, c.y, c.z};
             }
+            bool snapOrbitDist = false;
             if (focus == -2) {
                 std::vector<Vector3>& pts = camPtsScratch;
                 auto collectOrbit = [&](bool inPlayOnly) {
@@ -7347,10 +7406,12 @@ int main(int argc, char** argv) {
                     p.y = std::max(p.y, arena.deathY + 0.5f);
                     const float want = std::clamp(slots[winnerSlot].boundRadius * 3.0f, 4.5f, 12.f);
                     const float a = frameInit ? std::min(1.f, dt * 3.5f) : 1.f;
+                    if (!frameInit) snapOrbitDist = true;
                     frameTarget = frameInit ? Vector3{frameTarget.x + (p.x - frameTarget.x) * a,
                                                       frameTarget.y + (p.y - frameTarget.y) * a,
                                                       frameTarget.z + (p.z - frameTarget.z) * a} : p;
                     dist += (want - dist) * a;
+                    if (snapOrbitDist) camDistSmooth = dist;
                     frameInit = true;
                 } else {
                     collectOrbit(true);
@@ -7363,10 +7424,12 @@ int main(int argc, char** argv) {
                         if (fr.valid) {
                             const Vector3 c{fr.target.x, fr.target.y, fr.target.z};
                             const float a = frameInit ? std::min(1.f, dt * 3.f) : 1.f;
+                            if (!frameInit) snapOrbitDist = true;
                             frameTarget = frameInit ? Vector3{frameTarget.x + (c.x - frameTarget.x) * a,
                                                               frameTarget.y + (c.y - frameTarget.y) * a,
                                                               frameTarget.z + (c.z - frameTarget.z) * a} : c;
                             dist += (fr.dist - dist) * a;
+                            if (snapOrbitDist) camDistSmooth = dist;
                             frameInit = true;
                         }
                     }
@@ -7400,7 +7463,7 @@ int main(int argc, char** argv) {
                     hitDist = std::min(hitDist, raycastCamMeshes(arena, o, rayDir, dist, ignoreFlat));
                 }
                 const float targetDist = (hitDist < dist) ? std::max(0.8f, hitDist - 0.35f) : dist;
-                if (!shot.empty()) camDistSmooth = targetDist;
+                if (!shot.empty() || snapOrbitDist) camDistSmooth = targetDist;
                 else {
                     const float rate = (targetDist < camDistSmooth) ? 10.f : 4.5f;
                     camDistSmooth += (targetDist - camDistSmooth) * (1.f - std::exp(-rate * dt));
@@ -10140,7 +10203,7 @@ int main(int argc, char** argv) {
                     }
                     if (drawGridAndArrow && !compMode) {
                         const float axLen = std::max(1.2f, ws.radius * 1.45f);
-                        const float fx = -std::sin(ws.orientation);
+                        const float fx = std::sin(ws.orientation);
                         const float fz = -std::cos(ws.orientation);
                         const Vector3 a0{ws.center.x, ws.center.y, ws.center.z};
                         const Vector3 a1{ws.center.x + fx * axLen, ws.center.y, ws.center.z + fz * axLen};
@@ -10412,7 +10475,7 @@ int main(int argc, char** argv) {
                             default: break;
                         }
                         ws.gizmoPreview = ra2::placer::computeSubtreeTransformPreview(
-                            ws.loadedBot, ws.assembled, ws.selPlacedComp, np, nh, na, catalog, wsAngleStep, ws.componentFreedom);
+                            ws.loadedBot, ws.assembled, ws.selPlacedComp, np, nh, na, catalog, wsAngleStep, ws.componentFreedom, &installMaxSphere);
                         ws.compEditX = TextFormat("%.3f", ws.gizmoPreview.appliedPosXZ.x);
                         ws.compEditY = TextFormat("%.3f", ws.gizmoPreview.appliedHeightM);
                         ws.compEditZ = TextFormat("%.3f", ws.gizmoPreview.appliedPosXZ.z);
@@ -10480,7 +10543,7 @@ int main(int argc, char** argv) {
                             }
                             ws.gizmoPreview = ra2::placer::computeSubtreeTransformPreview(
                                 ws.loadedBot, ws.assembled, ws.selPlacedComp,
-                                ws.gizmoOrigPosXZ, ws.gizmoOrigHeight, ws.gizmoOrigAngleDeg, catalog, wsAngleStep, ws.componentFreedom);
+                                ws.gizmoOrigPosXZ, ws.gizmoOrigHeight, ws.gizmoOrigAngleDeg, catalog, wsAngleStep, ws.componentFreedom, &installMaxSphere);
                             activeTextInputId = -1;
                         } else {
                             ws.dragging = true;
@@ -10618,24 +10681,60 @@ int main(int argc, char** argv) {
                     const Vector2 localM{mouse.x - vpRect.x, mouse.y - vpRect.y};
                     // Only update XZ / host snap when neither Shift (rotate) nor Ctrl (height) is held.
                     if (!shiftHeld && !ctrlHeld && mouseInVp) {
-                        float bestPx = 28.f;
+                        const Ray hostRay = GetScreenToWorldRayEx(localM, wcam, targetRtW, targetRtH);
+                        auto rayBoxHit = [](const Ray& r, Vector3 center, float half) -> float {
+                            float tmin = 0.f, tmax = 1e9f;
+                            const float o[3] = {r.position.x, r.position.y, r.position.z};
+                            const float d[3] = {r.direction.x, r.direction.y, r.direction.z};
+                            const float c[3] = {center.x, center.y, center.z};
+                            for (int a = 0; a < 3; ++a) {
+                                const float mn = c[a] - half, mx = c[a] + half;
+                                if (std::fabs(d[a]) < 1e-6f) {
+                                    if (o[a] < mn || o[a] > mx) return -1.f;
+                                } else {
+                                    float t1 = (mn - o[a]) / d[a], t2 = (mx - o[a]) / d[a];
+                                    if (t1 > t2) std::swap(t1, t2);
+                                    tmin = std::max(tmin, t1);
+                                    tmax = std::min(tmax, t2);
+                                    if (tmin > tmax) return -1.f;
+                                }
+                            }
+                            return (tmin >= 0.f) ? tmin : -1.f;
+                        };
                         int bestSlot = -1;
+                        float bestRayT = 1e9f;
                         for (size_t si = 0; si < wsHostSlots.size(); ++si) {
                             const Vector3 wp{wsHostSlots[si].worldPos.x, wsHostSlots[si].worldPos.y, -wsHostSlots[si].worldPos.z};
-                            const Vector2 sp = GetWorldToScreenEx(wp, wcam, targetRtW, targetRtH);
-                            const float d = std::hypot(localM.x - sp.x, localM.y - sp.y);
-                            if (d < bestPx) { bestPx = d; bestSlot = static_cast<int>(si); }
+                            const float hitT = rayBoxHit(hostRay, wp, 0.042f);
+                            if (hitT >= 0.f && hitT < bestRayT) {
+                                bestRayT = hitT;
+                                bestSlot = static_cast<int>(si);
+                            }
+                        }
+                        if (bestSlot < 0) {
+                            float bestPx = 32.f;
+                            float bestDepth = 1e9f;
+                            for (size_t si = 0; si < wsHostSlots.size(); ++si) {
+                                const Vector3 wp{wsHostSlots[si].worldPos.x, wsHostSlots[si].worldPos.y, -wsHostSlots[si].worldPos.z};
+                                const Vector2 sp = GetWorldToScreenEx(wp, wcam, targetRtW, targetRtH);
+                                const float d = std::hypot(localM.x - sp.x, localM.y - sp.y);
+                                const float depth = Vector3Distance(wcam.position, wp);
+                                if (d < bestPx || (std::fabs(d - bestPx) < 1e-2f && depth < bestDepth)) {
+                                    bestPx = d;
+                                    bestDepth = depth;
+                                    bestSlot = static_cast<int>(si);
+                                }
+                            }
                         }
                         if (bestSlot >= 0) {
                             ws.placeSnapHostSlot = bestSlot;
                         } else {
                             ws.placeSnapHostSlot = -1;
-                            const Ray ray = GetScreenToWorldRayEx(localM, wcam, targetRtW, targetRtH);
-                            if (std::fabs(ray.direction.y) > 1e-4f) {
-                                const float t = (ws.placeHeightM - ray.position.y) / ray.direction.y;
+                            if (std::fabs(hostRay.direction.y) > 1e-4f) {
+                                const float t = (ws.placeHeightM - hostRay.position.y) / hostRay.direction.y;
                                 if (t > 0.f && t < 20.f) {
-                                    const float hx = ray.position.x + ray.direction.x * t;
-                                    const float hz = ray.position.z + ray.direction.z * t;
+                                    const float hx = hostRay.position.x + hostRay.direction.x * t;
+                                    const float hz = hostRay.position.z + hostRay.direction.z * t;
                                     ws.placePosXZ = {hx, 0.f, -hz};
                                     ws.placeHasPos = true;
                                 }
@@ -10658,7 +10757,7 @@ int main(int argc, char** argv) {
                     if (ws.placeHasCandidate) {
                         ws.placeGroup = ra2::placer::buildAndValidateMirroredPlacement(
                             ws.loadedBot, ws.assembled, ws.placeCandidate, *ws.compPreviewModel, catalog,
-                            ws.mirrorX, ws.mirrorZ, wsAngleStep, ws.componentFreedom);
+                            ws.mirrorX, ws.mirrorZ, wsAngleStep, ws.componentFreedom, &installMaxSphere);
                         ws.placeCandidateWorld = ws.placeGroup.items.empty()
                             ? ra2::Mat4{}
                             : ws.placeGroup.items[0].world;
@@ -11013,7 +11112,6 @@ int main(int argc, char** argv) {
 
                     if (ws.placingActive && ws.placeHasCandidate && mouseInVp && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         if (ws.placeGroup.allValid && !ws.placeGroup.items.empty()) {
-                            const int newIdx = static_cast<int>(ws.loadedBot.components.size());
                             for (const auto& item : ws.placeGroup.items) {
                                 ws.loadedBot.components.push_back(item.comp);
                             }
@@ -11028,7 +11126,7 @@ int main(int argc, char** argv) {
                             ws.placeHasPos = false;
                             ws.placeSnapHostSlot = -1;
                             ws.placeGroup = {};
-                            ws.selPlacedComp = newIdx;
+                            ws.selPlacedComp = -1;
                             rebuildWorkshopGpuFromBot(false);
                             if (!ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass)) {
                                 showCompAlert("Failed to save robot components.");
@@ -11873,6 +11971,7 @@ int main(int argc, char** argv) {
                     const float hsW = std::max(120.f, std::min(220.f, rw - 190.f));
                     if (uiHorizSlider({rx + 124.f, vpY + 104.f, hsW, 28.f}, h01, sDragHeading, hRel, texSlider)) {
                         ws.orientation = ra2::chassis::snapHeadingRad(h01 * 2.f * PI, wsAngleStep);
+                        ws.loadedBot.orientation = ws.orientation;
                         ws.dirty = true;
                     }
                     {
@@ -12211,7 +12310,7 @@ int main(int argc, char** argv) {
                                     std::string err;
                                     if (ra2::placer::tryTransformComponentSubtree(
                                             ws.loadedBot, ws.assembled, ws.selPlacedComp,
-                                            {nx, 0.f, nz}, ny, na, catalog, wsAngleStep, &err, ws.componentFreedom)) {
+                                            {nx, 0.f, nz}, ny, na, catalog, wsAngleStep, &err, ws.componentFreedom, &installMaxSphere)) {
                                         rebuildWorkshopGpuFromBot(false);
                                         if (!ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass)) {
                                             showCompAlert("Failed to save transformed component.");
@@ -12323,8 +12422,11 @@ int main(int argc, char** argv) {
                             return c;
                         };
                         if (pvHover) {
-                            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                            const bool lmbPressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+                            const bool rmbPressed = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+                            if (lmbPressed || rmbPressed) {
                                 ws.cpDragging = true;
+                                ws.cpPressLeft = lmbPressed;
                                 ws.cpPressPos = mouse;
                                 ws.cpPressMoved = false;
                             }
@@ -12333,18 +12435,61 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (ws.cpDragging) {
-                            if (std::hypot(mouse.x - ws.cpPressPos.x, mouse.y - ws.cpPressPos.y) > 4.f) ws.cpPressMoved = true;
+                            const float dragThresh = ws.cpPressLeft ? 9.f : 4.f;
+                            if (std::hypot(mouse.x - ws.cpPressPos.x, mouse.y - ws.cpPressPos.y) > dragThresh) ws.cpPressMoved = true;
                             if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
-                                if (!ws.cpPressMoved && pvHover && !ws.compPreviewAps.empty()) {
+                                if (ws.cpPressLeft && !ws.cpPressMoved && !ws.compPreviewAps.empty()) {
                                     const Camera3D ccam = makeCompPreviewCam();
-                                    const Vector2 lm{mouse.x - pvRect.x, mouse.y - pvRect.y};
-                                    float bestD = 18.f;
+                                    const Vector2 lm{
+                                        std::clamp(mouse.x - pvRect.x, 0.f, static_cast<float>(prtW)),
+                                        std::clamp(mouse.y - pvRect.y, 0.f, static_cast<float>(prtH))};
+                                    const Ray ray = GetScreenToWorldRayEx(lm, ccam, prtW, prtH);
+                                    auto rayBoxHit = [](const Ray& r, Vector3 center, float half) -> float {
+                                        float tmin = 0.f, tmax = 1e9f;
+                                        const float o[3] = {r.position.x, r.position.y, r.position.z};
+                                        const float d[3] = {r.direction.x, r.direction.y, r.direction.z};
+                                        const float c[3] = {center.x, center.y, center.z};
+                                        for (int a = 0; a < 3; ++a) {
+                                            const float mn = c[a] - half, mx = c[a] + half;
+                                            if (std::fabs(d[a]) < 1e-6f) {
+                                                if (o[a] < mn || o[a] > mx) return -1.f;
+                                            } else {
+                                                float t1 = (mn - o[a]) / d[a], t2 = (mx - o[a]) / d[a];
+                                                if (t1 > t2) std::swap(t1, t2);
+                                                tmin = std::max(tmin, t1);
+                                                tmax = std::min(tmax, t2);
+                                                if (tmin > tmax) return -1.f;
+                                            }
+                                        }
+                                        return (tmin >= 0.f) ? tmin : -1.f;
+                                    };
                                     int bestId = -1;
+                                    float bestT = 1e9f;
                                     for (const auto& ap : ws.compPreviewAps) {
+                                        const bool sel = (ap.id == ws.compSelectedMountId);
+                                        const float sz = sel ? 0.052f : 0.038f;
+                                        const float half = std::max(0.032f, sz * 0.75f);
                                         const Vector3 wp{ap.localPos.x, ap.localPos.y, -ap.localPos.z};
-                                        const Vector2 sp = GetWorldToScreenEx(wp, ccam, prtW, prtH);
-                                        const float d = std::hypot(lm.x - sp.x, lm.y - sp.y);
-                                        if (d < bestD) { bestD = d; bestId = ap.id; }
+                                        const float hitT = rayBoxHit(ray, wp, half);
+                                        if (hitT >= 0.f && hitT < bestT) {
+                                            bestT = hitT;
+                                            bestId = ap.id;
+                                        }
+                                    }
+                                    if (bestId < 0) {
+                                        float bestD = 28.f;
+                                        float bestDepth = 1e9f;
+                                        for (const auto& ap : ws.compPreviewAps) {
+                                            const Vector3 wp{ap.localPos.x, ap.localPos.y, -ap.localPos.z};
+                                            const Vector2 sp = GetWorldToScreenEx(wp, ccam, prtW, prtH);
+                                            const float d = std::hypot(lm.x - sp.x, lm.y - sp.y);
+                                            const float depth = Vector3Distance(ccam.position, wp);
+                                            if (d < bestD || (std::fabs(d - bestD) < 1e-2f && depth < bestDepth)) {
+                                                bestD = d;
+                                                bestDepth = depth;
+                                                bestId = ap.id;
+                                            }
+                                        }
                                     }
                                     if (bestId >= 0) {
                                         ws.compSelectedMountId = bestId;
@@ -12733,6 +12878,7 @@ int main(int argc, char** argv) {
                             ws.wireDragFromIdx = -1;
                             ws.wireCtrlModalOpen = false;
                             ws.wireConnModalOpen = false;
+                            ws.loadedBot.orientation = ws.orientation;
                             const auto res = ra2::wiring::autoWireBot(ws.loadedBot, ws.assembled, catalog);
                             ws.wireSelCtrl = ws.loadedBot.controls.empty() ? -1 : 0;
                             if (res.controlsCreated == 0) {
@@ -13442,6 +13588,7 @@ int main(int argc, char** argv) {
                     ws.wireDragFromIdx = -1;
                     ws.wireCtrlModalOpen = false;
                     ws.wireConnModalOpen = false;
+                    ws.loadedBot.orientation = ws.orientation;
                     const auto res = ra2::wiring::autoWireBot(ws.loadedBot, ws.assembled, catalog);
                     ws.wireSelCtrl = ws.loadedBot.controls.empty() ? -1 : 0;
                     if (res.controlsCreated == 0) {
@@ -14041,6 +14188,7 @@ int main(int argc, char** argv) {
                     hudY += 17;
                 }
             }
+            matchSpeedBtnRect = {0.f, 0.f, 0.f, 0.f};
             if (hudMode >= 1) {
                 if (slots.size() <= 4 && !showCornerMeters) {
                     std::string who;
@@ -14052,9 +14200,13 @@ int main(int argc, char** argv) {
                     }
                 }
                 const float speedBtnY = (showCornerMeters && loadedBotCount >= 2) ? (mcPadY + mcH + 8.f) : 10.f;
-                if (uiButton({sw - 140.f, speedBtnY, 128.f, 28.f}, TextFormat("Speed: %s", kTimeScaleLabels[timeScaleIdx]), timeScaleIdx != 2, true, 15)) {
+                matchSpeedBtnRect = {sw - 140.f, speedBtnY, 128.f, 28.f};
+                const bool prevHudBlocked = gUiInputBlocked;
+                if (freeCursorLocked || freeCamToggledThisFrame) gUiInputBlocked = true;
+                if (uiButton(matchSpeedBtnRect, TextFormat("Speed: %s", kTimeScaleLabels[timeScaleIdx]), timeScaleIdx != 2, true, 15)) {
                     timeScaleIdx = (timeScaleIdx + 1) % 6;
                 }
+                gUiInputBlocked = prevHudBlocked;
                 if (camMode == CamMode::Static && staticCamIdx >= 0 && staticCamIdx < static_cast<int>(arena.staticCams.size())) {
                     drawTextOutlined(TextFormat("Static: %s (%d/%zu)", arena.staticCams[staticCamIdx].name.c_str(),
                                                 staticCamIdx + 1, arena.staticCams.size()), 12, hudY, 16, SKYBLUE);
@@ -14447,12 +14599,15 @@ int main(int argc, char** argv) {
                 int ry = static_cast<int>(infoY) + 8;
 
                 // Header row: full bot name + close [X] button
+                const bool prevInspectBlocked = gUiInputBlocked;
+                if (freeCursorLocked || freeCamToggledThisFrame) gUiInputBlocked = true;
                 const std::string hdrName = fitText(iName, static_cast<int>(panelW) - 42, 16);
                 drawTextOutlined(hdrName.c_str(), padX, ry + 2, 16, GOLD);
                 if (uiButton({cardX + panelW - 28.f, infoY + 6.f, 22.f, 20.f}, "X", false, true, 12)) {
                     rumbleInspectSlot = -1;
                     rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
                 }
+                gUiInputBlocked = prevInspectBlocked;
                 ry += 25;
 
                 // Subheader: Slot # + control type + mass / weight tier
@@ -14516,6 +14671,8 @@ int main(int argc, char** argv) {
                 // Action buttons
                 const float btnW = (panelW - 26.f) * 0.5f;
                 const float btnY = infoY + panelH - 30.f;
+                const bool prevBtnBlocked = gUiInputBlocked;
+                if (freeCursorLocked || freeCamToggledThisFrame) gUiInputBlocked = true;
                 if (uiButton({cardX + 10.f, btnY, btnW, 22.f}, "Follow Bot", focus == ik, true, 13)) {
                     if (camMode == CamMode::Driver) {
                         driverCam.setTarget(ik);
@@ -14527,12 +14684,14 @@ int main(int argc, char** argv) {
                         camMode = CamMode::Orbit;
                         applyFocus(ik);
                     }
+                    syncFreeCursor(false);
                     showCamToast(TextFormat("Following: %s", iName.c_str()));
                 }
                 if (uiButton({cardX + 16.f + btnW, btnY, btnW, 22.f}, "Close", false, true, 13)) {
                     rumbleInspectSlot = -1;
                     rumbleInspectRect = {0.f, 0.f, 0.f, 0.f};
                 }
+                gUiInputBlocked = prevBtnBlocked;
             }
             if (physics)
                 for (size_t k = 0; k < sim.size(); ++k) {

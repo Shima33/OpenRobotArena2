@@ -78,6 +78,18 @@ std::string stemFromKey(const std::string& key) {
     return dot == std::string::npos ? baseName : baseName.substr(0, dot);
 }
 
+bool isTopLevelComponentKey(const std::string& key) {
+    // Normalized keys begin with "components\\" (11 chars).
+    // Retail RA2 populates the Bot Lab palette strictly from top-level Components\*.txt.
+    return key.rfind("components\\", 0) == 0 && key.find('\\', 11) == std::string::npos;
+}
+
+int componentKeyTier(const std::string& key) {
+    if (isTopLevelComponentKey(key)) return 2;
+    if (key.rfind("components\\styles\\", 0) == 0 && key.find('\\', 18) == std::string::npos) return 1;
+    return 0;
+}
+
 std::map<std::string, std::string> parseTxtKv(std::string_view text) {
     std::map<std::string, std::string> kv;
     size_t pos = 0;
@@ -313,7 +325,10 @@ void ComponentCatalog::ingestTxt(const std::string& relPath, std::string_view te
     rt.stem = stemFromKey(key);
     rt.origPath = normalizeCanonicalPath(relPath);
     rt.kv = parseTxtKv(text);
-    stemToKey_[rt.stem] = key;
+    auto sit = stemToKey_.find(rt.stem);
+    if (sit == stemToKey_.end() || componentKeyTier(key) >= componentKeyTier(sit->second)) {
+        stemToKey_[rt.stem] = key;
+    }
     rawTxts_[key] = std::move(rt);
 }
 
@@ -768,7 +783,7 @@ std::vector<std::string> ComponentCatalog::fallbackCandidatesFor(const std::stri
 std::vector<ComponentCatalog::CatalogItem> ComponentCatalog::catalogItemsForCategory(int category, bool includeCheatbot2) const {
     std::vector<CatalogItem> out;
     for (const auto& [key, st] : stats_) {
-        if (st.isStyleVariant) continue;
+        if (st.isStyleVariant || !isTopLevelComponentKey(key)) continue;
         if (st.hiddenLevel != 0 && !(includeCheatbot2 && st.hiddenLevel == 2)) continue;
         if (st.base.empty() || ieq(st.base, "Chassis")) continue;
         if (st.category != category) continue;

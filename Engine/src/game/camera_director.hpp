@@ -944,15 +944,15 @@ inline OrbitFrameResult computeOrbitFrame(const std::vector<Vec3>& pts, float ov
     }
 
     const float crowdT = std::clamp((static_cast<float>(n) - 6.f) / 26.f, 0.f, 1.f);
-    const float mult = 1.85f - 0.35f * crowdT;
-    const float pad = 1.5f - 0.4f * crowdT;
+    const float mult = 2.05f - 0.40f * crowdT;
+    const float pad = 2.0f - 0.4f * crowdT;
     const float safeOverview = std::max(overviewDist, 8.f);
     const float maxCap = (n <= 6)
         ? std::clamp(std::max(safeOverview * 1.45f, 28.f), 28.f, 40.f)
         : std::clamp(safeOverview * 1.12f, 18.f, 28.f);
 
     out.target = target;
-    out.dist = std::clamp((r + pad) * mult, 5.f, maxCap);
+    out.dist = std::clamp((r + pad) * mult, 7.5f, maxCap);
     out.valid = true;
     return out;
 }
