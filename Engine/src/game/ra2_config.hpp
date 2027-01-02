@@ -27,6 +27,7 @@ struct RA2Config {
     bool crowdMuted = false;             // [Begin RA2 Config] CrowdMuted=0|1
     bool announcerMuted = false;         // [Begin RA2 Config] AnnouncerMuted=0|1
     std::string defaultCamera = "orbit"; // [Begin RA2 Config] DefaultCamera=orbit|static|watch|driver|cinematic
+    std::string splitScreen = "off";     // [Begin RA2 Config] SplitScreen=off|horizontal|vertical
 
     static float dbToSlider01(int db100) {
         return std::clamp((static_cast<float>(db100) + 4000.0f) / 4000.0f, 0.0f, 1.0f);
@@ -48,6 +49,15 @@ struct RA2Config {
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (s == "static" || s == "watch" || s == "driver" || s == "cinematic" || s == "helicopter") return s;
         return "orbit";
+    }
+
+    static std::string normalizeSplitScreenName(std::string s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "horizontal" || s == "horiz" || s == "h") return "horizontal";
+        if (s == "vertical" || s == "vert" || s == "v") return "vertical";
+        return "off";
     }
 
     static int normalizeFrameCap(int fps) {
@@ -123,6 +133,7 @@ inline RA2Config parseRA2Config(std::string_view text) {
             else if (k == "crowdmuted")      cfg.crowdMuted = (detail::cfgParseInt(v, 0) != 0);
             else if (k == "announcermuted")  cfg.announcerMuted = (detail::cfgParseInt(v, 0) != 0);
             else if (k == "defaultcamera")   cfg.defaultCamera = RA2Config::normalizeCameraName(v);
+            else if (k == "splitscreen")     cfg.splitScreen = RA2Config::normalizeSplitScreenName(v);
         }
     }
     return cfg;
@@ -130,6 +141,7 @@ inline RA2Config parseRA2Config(std::string_view text) {
 
 inline std::string updateRA2ConfigText(std::string_view existingText, const RA2Config& cfg) {
     const std::string camStr = RA2Config::normalizeCameraName(cfg.defaultCamera);
+    const std::string splitStr = RA2Config::normalizeSplitScreenName(cfg.splitScreen);
     const std::string sFs = cfg.borderless ? "1" : "0";
     const std::string sVs = cfg.vsync ? "1" : "0";
     const std::string sFc = std::to_string(RA2Config::normalizeFrameCap(cfg.frameCap));
@@ -165,6 +177,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
             << "CrowdMuted=" << sCm << "\n"
             << "AnnouncerMuted=" << sAm << "\n"
             << "DefaultCamera=" << camStr << "\n"
+            << "SplitScreen=" << splitStr << "\n"
             << "[End RA2 Config]\n";
         return oss.str();
     }
@@ -178,7 +191,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
     bool wroteFs = false, wroteVs = false, wroteFc = false;
     bool wroteGe = false, wroteGm = false, wroteAi = false;
     bool wroteSv = false, wroteMv = false, wroteCv = false, wroteAv = false;
-    bool wroteSm = false, wroteMm = false, wroteCm = false, wroteAm = false, wroteCam = false;
+    bool wroteSm = false, wroteMm = false, wroteCm = false, wroteAm = false, wroteCam = false, wroteSplit = false;
 
     size_t pos = 0;
     while (pos < existingText.size()) {
@@ -224,6 +237,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
             if (!wroteCm)  { outLines.push_back("CrowdMuted=" + sCm); wroteCm = true; }
             if (!wroteAm)  { outLines.push_back("AnnouncerMuted=" + sAm); wroteAm = true; }
             if (!wroteCam) { outLines.push_back("DefaultCamera=" + camStr); wroteCam = true; }
+            if (!wroteSplit) { outLines.push_back("SplitScreen=" + splitStr); wroteSplit = true; }
             sec = Sec::None;
             outLines.push_back(rawLine);
             continue;
@@ -270,6 +284,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
                 if (k == "crowdmuted")           { outLines.push_back("CrowdMuted=" + sCm); wroteCm = true; continue; }
                 if (k == "announcermuted")       { outLines.push_back("AnnouncerMuted=" + sAm); wroteAm = true; continue; }
                 if (k == "defaultcamera")        { outLines.push_back("DefaultCamera=" + camStr); wroteCam = true; continue; }
+                if (k == "splitscreen")          { outLines.push_back("SplitScreen=" + splitStr); wroteSplit = true; continue; }
             }
         }
         outLines.push_back(rawLine);
@@ -296,6 +311,7 @@ inline std::string updateRA2ConfigText(std::string_view existingText, const RA2C
         outLines.push_back("CrowdMuted=" + sCm);
         outLines.push_back("AnnouncerMuted=" + sAm);
         outLines.push_back("DefaultCamera=" + camStr);
+        outLines.push_back("SplitScreen=" + splitStr);
         outLines.push_back("[End RA2 Config]");
     }
 

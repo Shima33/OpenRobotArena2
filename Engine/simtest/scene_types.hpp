@@ -14,6 +14,7 @@
 #include "formats/gmf.hpp"
 #include "game/ai_data.hpp"
 #include "game/combat.hpp"
+#include "game/input_router.hpp"
 #include "game/weight_class.hpp"
 #include "scene/bot_assembly.hpp"
 #include "sim/physics_world.hpp"
@@ -319,6 +320,11 @@ struct Slot {
     float displayMassKg = 0.f;
     int team = 0;
     bool isAi = true;
+    ra2::input::InputSource inputSource = ra2::input::InputSource::AI;
+    void setInputSource(ra2::input::InputSource src) {
+        inputSource = src;
+        isAi = !ra2::input::isHumanSource(src);
+    }
     int spawn = 0;
     std::vector<GpuPart> gpu;
     ra2::Bot bot;

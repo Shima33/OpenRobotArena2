@@ -18,6 +18,7 @@ add_library(ra2core STATIC
     src/game/chassis_builder.cpp
     src/game/combat.cpp
     src/game/component_placer.cpp
+    src/game/input_router.cpp
     src/game/paint_shop.cpp
     src/game/team_hq.cpp
     src/game/wiring_editor.cpp
@@ -91,6 +92,7 @@ add_executable(ra2_jolt_smoke
     simtest/tests/test_ai_nav.cpp
     simtest/tests/test_audio_cfg.cpp
     simtest/tests/test_arenas.cpp
+    simtest/tests/test_input.cpp
     simtest/tests/test_workshop.cpp
     src/game/arena_script.cpp)
 target_include_directories(ra2_jolt_smoke PRIVATE src simtest)

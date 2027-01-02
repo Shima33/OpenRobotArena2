@@ -22,11 +22,11 @@ constexpr BodyId kInvalidBody = 0xFFFFFFFFu;
 
 // Retail RA2 Havok 1.1 hkHingeConstraint (FUN_00535a50, 60 Hz tracked-angle PD with single +/-2pi wrap):
 // Motors up to 35 rad/s track at 1.0x (matching dt=1/60s, tau=0.5, damp=0.5); above 35 rad/s the
-// effective curve settles along 35 + 0.41 * (speed - 35) (~100 rad/s at 194 rad/s E-Tek) without stutter.
+// effective curve settles along 35 + 0.68 * (speed - 35) (~147 rad/s at 200 rad/s Dual Perm) without stutter.
 inline float ra2EffectiveSpinSpeed(float rawSpeed) {
     const float mag = std::fabs(rawSpeed);
     if (mag <= 35.f) return rawSpeed;
-    const float eff = 35.f + 0.41f * (mag - 35.f);
+    const float eff = 35.f + 0.68f * (mag - 35.f);
     return rawSpeed < 0.f ? -eff : eff;
 }
 
@@ -59,6 +59,7 @@ public:
         std::vector<float> xyz;  // 3 floats per point
         float mass = 0;          // <= 0: derive from hull volume * defaultDensity
         float friction = 0;      // <= 0: default; a body uses the highest friction among its hulls
+        float restitution = -1.f; // < 0: fall back to body default (0.2f); >= 0: GMF RIGIDBODY elasticity
         int compIndex = -1;            // bot component index for per-sub-shape contact attribution
         float hitFrequency = 1.0f;     // RA2 Weapon .txt `frequency =` (Hz, default 1.0)
         bool isWeapon = false;         // true for base == "Weapon" sub-shapes (tie-breaker in override body-pair dedupe)

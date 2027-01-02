@@ -90,6 +90,7 @@ struct WiringPreviewPose {
 
     void reset(size_t numComps = 0);
     void prepare(const Bot& bot, const AssembledBot& assembled, const ComponentCatalog& catalog);
+    void repreparePreservingPose(const Bot& bot, const AssembledBot& assembled, const ComponentCatalog& catalog);
     void step(const Bot& bot, const AssembledBot& assembled, const ComponentCatalog& catalog,
               const std::map<int, float>& signals, float dt);
     void computePartDeltas(const Bot& bot, const AssembledBot& assembled,
@@ -98,5 +99,12 @@ struct WiringPreviewPose {
                            std::vector<Mat4>& outMovingDelta,
                            std::vector<std::vector<Mat4>>& outSteerHubDelta) const;
 };
+
+AssembledBot buildLivePreviewAssembled(const Bot& bot,
+                                       const AssembledBot& assembled,
+                                       const ComponentCatalog& catalog,
+                                       const std::vector<Mat4>& bodyDelta,
+                                       const std::vector<Mat4>& movingDelta,
+                                       const std::vector<std::vector<Mat4>>& steerHubDelta);
 
 }  // namespace ra2::wiring

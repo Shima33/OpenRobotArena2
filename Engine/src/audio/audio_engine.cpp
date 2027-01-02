@@ -454,7 +454,7 @@ void AudioEngine::setLoopState(LoopId id, bool playing, float volume, float pitc
     lv.baseVolume = volume;
     const float g = busGain(lv.bus);
     SetMusicVolume(lv.stream, std::clamp(volume * g, 0.0f, 1.5f));
-    SetMusicPitch(lv.stream, std::clamp(pitch, 0.25f, 3.0f));
+    SetMusicPitch(lv.stream, std::clamp(pitch, 0.15f, 3.0f));
     SetMusicPan(lv.stream, std::clamp(pan, 0.0f, 1.0f));
     if (!lv.active || !IsMusicStreamPlaying(lv.stream)) {
         PlayMusicStream(lv.stream);

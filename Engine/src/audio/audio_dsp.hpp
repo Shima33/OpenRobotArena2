@@ -155,7 +155,8 @@ struct MotorAudioParams {
 // combined battery+HP power scale in [0, 1], whether throttle is commanded, and whether
 // this is a weapon motor (spinner/bar) vs a drive wheel motor.
 inline MotorAudioParams computeMotorAudio(float omegaRadS, float powerScale, bool commanded,
-                                          bool isWeapon = false, float ratedGain = 20.0f) {
+                                          bool isWeapon = false, float ratedGain = 20.0f,
+                                          float ratedMaxSpeed = 24.0f) {
     MotorAudioParams out;
     const float omega = std::max(0.0f, std::isfinite(omegaRadS) ? omegaRadS : 0.0f);
     const float pwr = std::clamp(std::isfinite(powerScale) ? powerScale : 0.0f, 0.0f, 1.0f);
@@ -164,18 +165,23 @@ inline MotorAudioParams computeMotorAudio(float omegaRadS, float powerScale, boo
     if (omega < minOmega && !commanded) return out;
     if (omega < 0.15f && pwr <= 0.01f) return out;
 
-    // Pitch tracks real angular velocity so higher-speed motors (Z-Tek 36 > Redbird 26 > Angle 18)
-    // sound faster on the same clip, and battery/HP sag lowers pitch and volume together.
-    out.pitch = std::clamp(0.45f + 0.55f * (omega / 20.0f), 0.40f, 2.20f);
+    // Retail SpinMotor::GetMotorSoundPitch (0x004f5b50, vtable 0x006ab284):
+    //   freq = (baseFreq / 2) + (curSpeed / maxSpeed) * (baseFreq / 2)
+    // Equivalently pitch = 0.50 + 0.50 * (omega / ratedMaxSpeed), so every motor starts at
+    // 0.50x on spin-up / stall and reaches 1.00x natural WAV pitch at its own rated speed.
+    const float maxSpd = std::max(1.0f, std::isfinite(ratedMaxSpeed) ? ratedMaxSpeed : 24.0f);
+    const float speedRatio = std::clamp(omega / maxSpd, 0.0f, 1.30f);
+    out.pitch = std::clamp(0.50f + 0.50f * speedRatio, 0.45f, 1.15f);
 
     (void)ratedGain;
-    const float speedFrac = std::clamp(omega / 24.0f, 0.0f, 1.0f);
+    const float speedFrac = std::clamp(omega / maxSpd, 0.0f, 1.0f);
     const float pwrFactor = commanded ? (0.35f + 0.65f * pwr) : (0.30f + 0.40f * pwr);
-    const float coastMult = commanded ? 1.0f : (isWeapon ? 0.68f : 0.22f);
-    constexpr float kBaseGain = 0.45f;
+    const float coastMult = commanded ? 1.0f : (isWeapon ? 0.78f : 0.24f);
+    const float baseGain = isWeapon ? 0.82f : 0.64f;
+    const float maxVol = isWeapon ? 1.05f : 0.88f;
 
-    out.volume = std::clamp(kBaseGain * (0.24f + 0.76f * std::sqrt(speedFrac)) * pwrFactor * coastMult,
-                            0.0f, 0.78f);
+    out.volume = std::clamp(baseGain * (0.28f + 0.72f * std::sqrt(speedFrac)) * pwrFactor * coastMult,
+                            0.0f, maxVol);
     out.active = (out.volume > 0.008f);
     if (!out.active) out.volume = 0.0f;
     return out;

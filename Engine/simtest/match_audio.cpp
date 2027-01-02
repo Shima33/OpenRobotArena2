@@ -43,6 +43,7 @@ void MotorAudioPool::update(float dt, float timeScale, ra2::audio::AudioEngine& 
         float pwrScale = 0.f;
         bool commanded = false;
         float ratedGain = 20.f;
+        float ratedSpeed = 24.f;
         ra2::Vec3 pos{};
     };
     struct Candidate {
@@ -75,6 +76,7 @@ void MotorAudioPool::update(float dt, float timeScale, ra2::audio::AudioEngine& 
             const bool commanded = (std::fabs(d.lastThrottle) > 0.05f);
 
             float omega = 0.f;
+            float ratedSpd = 24.f;
             ra2::Vec3 pos{bodyPos.x, bodyPos.y, bodyPos.z};
             if (isWeapon) {
                 if (d.bodyIdx < 0 || d.bodyIdx >= static_cast<int>(st.simBodies.size()) ||
@@ -88,10 +90,11 @@ void MotorAudioPool::update(float dt, float timeScale, ra2::audio::AudioEngine& 
                 const auto wp = physics->angularVelocity(bParent);
                 const float dx = wa.x - wp.x, dy = wa.y - wp.y, dz = wa.z - wp.z;
                 omega = std::sqrt(dx * dx + dy * dy + dz * dz);
+                ratedSpd = (d.speed > 0.f) ? (d.hingeLimited ? d.speed : ra2::sim::ra2EffectiveSpinSpeed(d.speed)) : 24.f;
                 const auto ap = physics->position(bAxle);
                 pos = {ap.x, ap.y, ap.z};
             } else if (d.isSteering && d.wheel >= 0) {
-                const float ratedSpd = (d.speed > 0.f) ? d.speed : 28.f;
+                ratedSpd = (d.speed > 0.f) ? d.speed : 28.f;
                 const float cmdOmega = std::fabs(d.lastThrottle) * ratedSpd * pwrScale;
                 const auto vLin = physics->linearVelocity(st.dropBody);
                 const float rollOmega = std::min(ratedSpd, std::sqrt(vLin.x * vLin.x + vLin.y * vLin.y + vLin.z * vLin.z) / 0.22f);
@@ -109,7 +112,7 @@ void MotorAudioPool::update(float dt, float timeScale, ra2::audio::AudioEngine& 
                         actualOmega = std::sqrt(dx * dx + dy * dy + dz * dz);
                     }
                 }
-                const float ratedSpd = (d.speed > 0.f) ? d.speed : 24.f;
+                ratedSpd = (d.speed > 0.f) ? d.speed : 24.f;
                 const float cmdOmega = std::fabs(d.lastThrottle) * ratedSpd * pwrScale;
                 omega = commanded ? std::max(actualOmega, cmdOmega * 0.45f) : actualOmega;
             } else {
@@ -124,11 +127,14 @@ void MotorAudioPool::update(float dt, float timeScale, ra2::audio::AudioEngine& 
                 }
             }
             if (!grp) {
-                botGroups.push_back({isWeapon, d.motorSound, omega, pwrScale, commanded, d.gain, pos});
+                botGroups.push_back({isWeapon, d.motorSound, omega, pwrScale, commanded, d.gain, ratedSpd, pos});
             } else {
                 grp->commanded = grp->commanded || commanded;
-                if (omega >= grp->omega) {
+                const float curRatio = omega / std::max(1.f, ratedSpd);
+                const float grpRatio = grp->omega / std::max(1.f, grp->ratedSpeed);
+                if (curRatio >= grpRatio) {
                     grp->omega = omega;
+                    grp->ratedSpeed = ratedSpd;
                     grp->pwrScale = std::max(grp->pwrScale, pwrScale);
                     grp->ratedGain = std::max(grp->ratedGain, d.gain);
                     grp->pos = pos;
@@ -138,7 +144,7 @@ void MotorAudioPool::update(float dt, float timeScale, ra2::audio::AudioEngine& 
 
         for (const GroupAgg& g : botGroups) {
             ra2::audio::MotorAudioParams mp =
-                ra2::audio::computeMotorAudio(g.omega, g.pwrScale, g.commanded, g.isWeapon, g.ratedGain);
+                ra2::audio::computeMotorAudio(g.omega, g.pwrScale, g.commanded, g.isWeapon, g.ratedGain, g.ratedSpeed);
             if (!mp.active) continue;
             if (timeScale < 1.f) mp.pitch *= std::max(0.55f, timeScale);
             const ra2::audio::SpatialParams sp =

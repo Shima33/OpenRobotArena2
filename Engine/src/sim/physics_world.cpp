@@ -171,10 +171,11 @@ constexpr float kMaxBotAngVel = 300.f;
 Vec3 toJ(V3 v) { return Vec3(v.x, v.y, v.z); }
 V3 fromJ(Vec3 v) { return V3{v.GetX(), v.GetY(), v.GetZ()}; }
 
-// A body has one friction value, but a bot's hulls differ (wheel grip vs chassis skid), so each hull carries its own.
+// A body has one friction/restitution value, but a bot's hulls differ, so each hull carries its own.
 struct FrictionMaterial : PhysicsMaterial {
-    explicit FrictionMaterial(float f) : friction(f) {}
+    FrictionMaterial(float f, float r = -1.f) : friction(f), restitution(r) {}
     float friction;
+    float restitution;  // < 0 means fall back to Body::GetRestitution()
 };
 
 float shapeFriction(const Body& b, const SubShapeID& id) {
@@ -187,6 +188,19 @@ float combineFriction(const Body& b1, const SubShapeID& s1, const Body& b2, cons
     return std::sqrt(shapeFriction(b1, s1) * shapeFriction(b2, s2));
 }
 
+float shapeRestitution(const Body& b, const SubShapeID& id) {
+    const PhysicsMaterial* m = b.GetShape()->GetMaterial(id);
+    if (m != nullptr && m != PhysicsMaterial::sDefault.GetPtr()) {
+        const float r = static_cast<const FrictionMaterial*>(m)->restitution;
+        if (r >= 0.f) return r;
+    }
+    return b.GetRestitution();
+}
+
+float combineRestitution(const Body& b1, const SubShapeID& s1, const Body& b2, const SubShapeID& s2) {
+    return std::sqrt(std::max(0.f, shapeRestitution(b1, s1)) * std::max(0.f, shapeRestitution(b2, s2)));
+}
+
 }  // namespace
 
 struct CachedSubShape {
@@ -195,6 +209,7 @@ struct CachedSubShape {
     int compIndex = -1;
     float mass = 0.f;
     float friction = 0.f;
+    float restitution = -1.f;
     RefConst<Shape> shape;
 };
 
@@ -268,6 +283,8 @@ struct PhysicsWorld::Impl {
         std::vector<float> subShapeConcussion;
         std::vector<std::uint8_t> subShapeIsInternal;
         std::vector<CachedSubShape> cachedSubShapes;
+        bool isSpinSubBody = false;  // moving body of an unlimited SpinMotor hinge
+        bool isWheelBody = false;    // body registered as a MagicMobility wheel
     };
     std::vector<BodyImpactMeta> bodyMeta;
     struct DebrisGrace {
@@ -513,14 +530,41 @@ struct PhysicsWorld::Impl {
                 ioSettings.mCombinedFriction *= owner->surfaceGripScale;
             }
         }
+        void applySpinnerContactOverrides(const Body& b1, const Body& b2, ContactSettings& ioSettings) const {
+            if (!owner || b1.IsStatic() || b2.IsStatic()) return;
+            const uint32_t idx1 = b1.GetID().GetIndex();
+            const uint32_t idx2 = b2.GetID().GetIndex();
+            if (idx1 >= owner->bodyMeta.size() || idx2 >= owner->bodyMeta.size()) return;
+            const BodyImpactMeta& m1 = owner->bodyMeta[idx1];
+            const BodyImpactMeta& m2 = owner->bodyMeta[idx2];
+            if (m1.botSlot >= 0 && m1.botSlot == m2.botSlot) return;  // never self-collision
+
+            const bool spin1 = m1.isSpinSubBody && !m1.isWheelBody;
+            const bool spin2 = m2.isSpinSubBody && !m2.isWheelBody;
+            if (!spin1 && !spin2) return;
+
+            constexpr float kMinSpinOmega = 15.f;
+            const float w1 = spin1 ? b1.GetAngularVelocity().Length() : 0.f;
+            const float w2 = spin2 ? b2.GetAngularVelocity().Length() : 0.f;
+            const float maxW = std::max(w1, w2);
+            if (maxW <= kMinSpinOmega) return;
+
+            // Cap tangential sliding friction on fast-spinning weapon impacts so consecutive 240 Hz
+            // substeps don't act like a Coulomb disc brake against the spinner.
+            const float fricT = std::clamp((maxW - kMinSpinOmega) / 25.f, 0.f, 1.f);
+            const float fricCap = 0.45f - 0.33f * fricT;  // ramps smoothly down to 0.12 at >= 40 rad/s
+            ioSettings.mCombinedFriction = std::min(ioSettings.mCombinedFriction, fricCap);
+        }
         void OnContactAdded(const Body& inBody1, const Body& inBody2, const ContactManifold& inManifold,
                             ContactSettings& ioSettings) override {
             applySurfaceFrictionOverrides(inBody1, inBody2, inManifold, ioSettings);
+            applySpinnerContactOverrides(inBody1, inBody2, ioSettings);
             recordContact(inBody1, inBody2, inManifold, false);
         }
         void OnContactPersisted(const Body& inBody1, const Body& inBody2, const ContactManifold& inManifold,
                                 ContactSettings& ioSettings) override {
             applySurfaceFrictionOverrides(inBody1, inBody2, inManifold, ioSettings);
+            applySpinnerContactOverrides(inBody1, inBody2, ioSettings);
             recordContact(inBody1, inBody2, inManifold, true);
         }
     };
@@ -1239,6 +1283,7 @@ PhysicsWorld::PhysicsWorld() {
                    m->objPair);
     m->system.SetGravity(Vec3(0, -12.0f, 0));
     m->system.SetCombineFriction(combineFriction);
+    m->system.SetCombineRestitution(combineRestitution);
     // Bots are ~0.5 units tall, so Jolt's default 2 cm slop/contact margin is visible as sinking.
     PhysicsSettings ps = m->system.GetPhysicsSettings();
     ps.mPenetrationSlop = 0.002f;
@@ -1431,6 +1476,7 @@ BodyId PhysicsWorld::addStaticBox(V3 he, V3 pos) {
     BodyInterface& bi = m->system.GetBodyInterface();
     BodyCreationSettings s(new BoxShape(toJ(he)), RVec3(pos.x, pos.y, pos.z), Quat::sIdentity(), EMotionType::Static,
                            Layers::kStatic);
+    s.mRestitution = 0.2f;
     Body* b = bi.CreateBody(s);
     if (!b) {
         logBodyAllocFailure("addStaticBox", m->bodies);
@@ -1464,6 +1510,7 @@ BodyId PhysicsWorld::addStaticMesh(const std::vector<float>& xyz, const std::vec
     BodyInterface& bi = m->system.GetBodyInterface();
     BodyCreationSettings s(sr.Get(), RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, Layers::kStatic);
     s.mFriction = 0.5f;
+    s.mRestitution = 0.2f;
     Body* b = bi.CreateBody(s);
     if (!b) {
         logBodyAllocFailure("addStaticMesh", m->bodies);
@@ -1501,10 +1548,12 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
                         std::vector<float>& outSubShapeConcussion, std::vector<std::uint8_t>& outSubShapeIsInternal,
                         std::vector<Vec3>& outHullPts, float& outFriction,
                         const std::vector<CachedSubShape>* reuseCache = nullptr,
-                        std::vector<CachedSubShape>* outCache = nullptr) {
+                        std::vector<CachedSubShape>* outCache = nullptr,
+                        float* outRestitution = nullptr) {
     StaticCompoundShapeSettings compound;
     int added = 0;
     outFriction = 0.f;
+    if (outRestitution) *outRestitution = -1.f;
     outSubShapeComp.clear();
     outSubShapeFreq.clear();
     outSubShapeIsWeapon.clear();
@@ -1527,6 +1576,7 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
         if (pts.size() < 4) continue;
 
         const float partFriction = std::clamp(part.friction > 0.f ? part.friction : 0.5f, 0.01f, kMaxHullFriction);
+        const float partRestitution = (part.restitution >= 0.f) ? std::clamp(part.restitution, 0.f, 0.9f) : -1.f;
         const std::uint64_t geomHash = (reuseCache || outCache) ? hashHullGeom(part.xyz) : 0ULL;
         RefConst<Shape> builtShape;
         if (reuseCache) {
@@ -1534,7 +1584,8 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
                 const bool massMatch = (part.mass <= 0.f && c.mass <= 0.f) ||
                                        (part.mass > 0.f && c.mass > 0.f && std::fabs(part.mass - c.mass) <= 1e-4f);
                 if (c.compIndex == part.compIndex && c.vertFloatCount == part.xyz.size() &&
-                    c.geomHash == geomHash && massMatch && std::fabs(partFriction - c.friction) <= 1e-4f && c.shape) {
+                    c.geomHash == geomHash && massMatch && std::fabs(partFriction - c.friction) <= 1e-4f &&
+                    std::fabs(partRestitution - c.restitution) <= 1e-4f && c.shape) {
                     builtShape = c.shape;
                     break;
                 }
@@ -1549,7 +1600,7 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
             if (!tooFlat) {
                 ConvexHullShapeSettings hull(pts.data(), static_cast<int>(pts.size()), 0.005f);
                 hull.mDensity = 1.f;
-                hull.mMaterial = new FrictionMaterial(partFriction);
+                hull.mMaterial = new FrictionMaterial(partFriction, partRestitution);
                 ShapeSettings::ShapeResult r = hull.Create();
                 if (!r.HasError()) {
                     Ref<Shape> sh = r.Get();
@@ -1566,7 +1617,7 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
                 Vec3 he = Vec3::sMax((hi - lo) * 0.5f, Vec3::sReplicate(0.01f));
                 BoxShapeSettings box(he, 0.005f);
                 box.mDensity = 1.f;
-                box.mMaterial = new FrictionMaterial(partFriction);
+                box.mMaterial = new FrictionMaterial(partFriction, partRestitution);
                 Ref<Shape> b = box.Create().Get();
                 const float volume = std::max(b->GetVolume(), 1e-5f);
                 const float mass = std::clamp(part.mass > 0.f ? part.mass : volume * defaultDensity, 0.25f, 2000.f);
@@ -1578,7 +1629,7 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
         for (const Vec3& p : pts) outHullPts.push_back(p);
         compound.AddShape(Vec3::sZero(), Quat::sIdentity(), builtShape);
         if (outCache) {
-            outCache->push_back(CachedSubShape{geomHash, part.xyz.size(), part.compIndex, part.mass, partFriction, builtShape});
+            outCache->push_back(CachedSubShape{geomHash, part.xyz.size(), part.compIndex, part.mass, partFriction, partRestitution, builtShape});
         }
         outSubShapeComp.push_back(part.compIndex);
         outSubShapeFreq.push_back(std::max(1.f, part.hitFrequency));
@@ -1588,6 +1639,9 @@ bool buildCompoundShape(const std::vector<PhysicsWorld::HullPart>& parts, float 
         outSubShapeConcussion.push_back(part.combatConcussion);
         outSubShapeIsInternal.push_back(static_cast<std::uint8_t>(part.isInternal ? 1 : 0));
         outFriction = std::clamp(std::max(outFriction, partFriction), 0.01f, kMaxHullFriction);
+        if (outRestitution && partRestitution >= 0.f) {
+            *outRestitution = std::max(*outRestitution, partRestitution);
+        }
         ++added;
     }
     if (added == 0) return false;
@@ -1633,15 +1687,16 @@ BodyId PhysicsWorld::addDynamicCompound(const std::vector<HullPart>& parts, V3 o
     std::vector<Vec3> hullPts;
     std::vector<CachedSubShape> cachedSubShapes;
     float friction = 0.f;
+    float restitution = -1.f;
     if (!buildCompoundShape(parts, defaultDensity, shape, subShapeComp, subShapeFreq, subShapeIsWeapon,
                             subShapeDmgScale, subShapePiercing, subShapeConcussion, subShapeIsInternal, hullPts, friction,
-                            nullptr, &cachedSubShapes)) return kInvalidBody;
+                            nullptr, &cachedSubShapes, &restitution)) return kInvalidBody;
 
     BodyInterface& bi = m->system.GetBodyInterface();
     BodyCreationSettings s(shape, RVec3(origin.x, origin.y, origin.z), Quat::sIdentity(), EMotionType::Dynamic,
                            Layers::kMoving);
     s.mFriction = friction > 0.f ? friction : 0.5f;
-    s.mRestitution = 0.2f;
+    s.mRestitution = restitution >= 0.f ? restitution : 0.2f;
     s.mLinearDamping = 0.f;
     s.mAngularDamping = 0.f;
     s.mAllowSleeping = false;
@@ -2150,6 +2205,9 @@ PhysicsWorld::WheelId PhysicsWorld::addMagicWheel(BodyId chassis, BodyId wheel, 
     if (w.steered) m->chassisIsCar[cIdx] = true;
     w.chassisIdx = cIdx;
     m->wheels.push_back(w);
+    if (BodyID(wheel).GetIndex() < m->bodyMeta.size()) {
+        m->bodyMeta[BodyID(wheel).GetIndex()].isWheelBody = true;
+    }
     return static_cast<WheelId>(m->wheels.size()) - 1;
 }
 
@@ -2578,6 +2636,9 @@ PhysicsWorld::ConstraintId PhysicsWorld::addHinge(BodyId a, BodyId b, V3 point, 
     pj.limitMin = hs.mLimitsMin;
     pj.limitMax = hs.mLimitsMax;
     m->hingePowers[cid] = pj;
+    if (!isLimited && !isLocked && BodyID(b).GetIndex() < m->bodyMeta.size()) {
+        m->bodyMeta[BodyID(b).GetIndex()].isSpinSubBody = true;
+    }
     return cid;
 }
 

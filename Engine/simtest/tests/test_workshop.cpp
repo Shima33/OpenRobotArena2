@@ -643,15 +643,17 @@ RA2_TEST(workshop, component_placer_and_io, StockAssets) {
         RA2_CHECK_EQ(whlFloatVal.alert, std::string("This component must be attached to a compatible attachment point."));
     }
 
-    // BurstMotor angle limits: start in [0, 360] and end travel arc clamped to [-135, +135],
+    // BurstMotor angle limits: start in [0, 360] and end travel arc clamped to [-180, +180],
     // supporting both 10 deg stock lock (default ON) and 1 deg free mode (toggle OFF).
     RA2_CHECK_NEAR(clampBurstStartDeg(-20.f), 0.f, 1e-4f);
     RA2_CHECK_NEAR(clampBurstStartDeg(380.f), 360.f, 1e-4f);
     RA2_CHECK_NEAR(clampBurstStartDeg(12.6f), 10.f, 1e-4f);
     RA2_CHECK_NEAR(clampBurstStartDeg(12.6f, ra2::chassis::kFreeAngleStepDeg), 13.f, 1e-4f);
-    RA2_CHECK_NEAR(clampBurstEndDeg(180.f), 135.f, 1e-4f);
-    RA2_CHECK_NEAR(clampBurstEndDeg(135.f), 135.f, 1e-4f);
-    RA2_CHECK_NEAR(clampBurstEndDeg(-200.f), -135.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(200.f), 180.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(180.f), 180.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(135.f), 140.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(135.f, ra2::chassis::kFreeAngleStepDeg), 135.f, 1e-4f);
+    RA2_CHECK_NEAR(clampBurstEndDeg(-200.f), -180.f, 1e-4f);
     RA2_CHECK_NEAR(clampBurstEndDeg(92.4f), 90.f, 1e-4f);
     RA2_CHECK_NEAR(clampBurstEndDeg(12.6f, ra2::chassis::kFreeAngleStepDeg), 13.f, 1e-4f);
 
@@ -2108,10 +2110,61 @@ RA2_TEST(workshop, rule_of_7_and_component_freedom, StockAssets) {
     RA2_CHECK(!validateComponentPlacement(freeBot, freeAsm, batA, batMdl, cat, false).valid);
     RA2_CHECK(validateComponentPlacement(freeBot, freeAsm, batA, batMdl, cat, true).valid);
 
-    // Completely outside chassis polygon AND above chassis height.
+    // Completely outside chassis polygon is rejected even with componentFreedom = true (no floating parts in void).
     const auto batOut = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {2.5f, 0.f, 2.5f}, 1.8f, 0.f);
     RA2_CHECK(!validateComponentPlacement(freeBot, freeAsm, batOut, batMdl, cat, false).valid);
-    RA2_CHECK(validateComponentPlacement(freeBot, freeAsm, batOut, batMdl, cat, true).valid);
+    const PlacementValidation batOutFree = validateComponentPlacement(freeBot, freeAsm, batOut, batMdl, cat, true);
+    RA2_CHECK(!batOutFree.valid);
+    RA2_CHECK_MSG(batOutFree.alert.find("chassis") != std::string::npos, "Unexpected alert: " << batOutFree.alert);
+
+    // Mount point on chassis edge overhanging walls / sticking above roof passes under componentFreedom = true.
+    const auto batOverhang = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {0.45f, 0.f, -0.45f}, 1.8f, 0.f);
+    RA2_CHECK(!validateComponentPlacement(freeBot, freeAsm, batOverhang, batMdl, cat, false).valid);
+    RA2_CHECK(validateComponentPlacement(freeBot, freeAsm, batOverhang, batMdl, cat, true).valid);
+
+    // Regression: passthru chassis-mounted extenders (e.g. Multi-Extenders) cannot be placed or moved off-chassis
+    // even when componentFreedom = false (previously skipped because all OBBs were marked passthru).
+    std::string passExtFile;
+    ra2::GmfModel passExtMdl;
+    for (const auto& item : extItems) {
+        if (cat.modelFor(item.canonicalFile).empty()) continue;
+        ra2::GmfModel em = loadMdl(item.canonicalFile);
+        const int mid = defaultMountId(em);
+        const ra2::GmfObject* ap = em.attachPoint(mid);
+        if (!ap || !canAttachToChassis(parseAttachFlags(ap->attachKind), false)) continue;
+        const auto testCand = makeChassisPlacement("Extender", item.canonicalFile, mid, {0.f, 0.f, 0.f}, 0.f, 0.f);
+        const ra2::Mat4 testWorld = computeCandidateWorld(freeBot, freeAsm, testCand, em, cat);
+        const auto obbs = extractComponentObbs(em, testWorld, nullptr, item.stats);
+        bool allPass = !obbs.empty();
+        for (const Obb& o : obbs) {
+            if (!o.passthru && !o.isMotorAxle) { allPass = false; break; }
+        }
+        if (allPass) {
+            passExtFile = item.canonicalFile;
+            passExtMdl = std::move(em);
+            break;
+        }
+    }
+    if (!passExtFile.empty()) {
+        const int mid = defaultMountId(passExtMdl);
+        const auto extIn = makeChassisPlacement("Extender", passExtFile, mid, {0.f, 0.f, 0.f}, 0.f, 0.f);
+        const PlacementValidation vExtIn = validateComponentPlacement(freeBot, freeAsm, extIn, passExtMdl, cat, false);
+        RA2_CHECK_MSG(vExtIn.valid, "Expected passthru extender inside chassis to pass: " << vExtIn.alert);
+
+        // Inside max_sphere (~1.87m) but clearly outside chassis footprint ([-0.66, +0.66]).
+        const auto extOut = makeChassisPlacement("Extender", passExtFile, mid, {1.2f, 0.f, 0.f}, 0.f, 0.f);
+        const PlacementValidation vExtOutNormal = validateComponentPlacement(freeBot, freeAsm, extOut, passExtMdl, cat, false);
+        const PlacementValidation vExtOutFree = validateComponentPlacement(freeBot, freeAsm, extOut, passExtMdl, cat, true);
+        RA2_CHECK_MSG(!vExtOutNormal.valid, "Passthru extender outside chassis must fail with CF off");
+        RA2_CHECK_MSG(!vExtOutFree.valid, "Passthru extender outside chassis must fail with CF on");
+
+        ra2::Bot extBot = ra2::loadBotFile(botPath.string());
+        extBot.components.push_back(extIn);
+        ra2::AssembledBot extAsm = ra2::assembleBot(extBot, cat, compDir);
+        std::string extErr;
+        RA2_CHECK_MSG(!tryTransformComponentSubtree(extBot, extAsm, 1, {1.2f, 0.f, 0.f}, 0.f, 0.f, cat, 10.f, &extErr, false),
+                      "Moving passthru extender outside chassis must fail with CF off");
+    }
 
     // Mirrored self-overlap at chassis center (mirrorX = true).
     const auto batCenter = makeChassisPlacement("Battery", batFile, defaultMountId(batMdl), {0.f, 0.f, 0.f}, 0.f, 0.f);
@@ -3395,18 +3448,33 @@ RA2_TEST(workshop, max_sphere_bounds_and_rumble_default, StockAssets) {
     const ra2::BotComponent inside = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {0.f, 0.f, 0.f}, 0.f, 0.f);
     RA2_CHECK(validateComponentPlacement(bot, assembled, inside, cbMdl, cat, false, &ms).valid);
 
-    // Placement outside X or above Y must be rejected unless componentFreedom is active.
+    // Placement outside X (off-chassis mount point) is rejected with kMaxSphereAlertMsg normally,
+    // and still rejected under componentFreedom because the mount point is off the chassis.
     const ra2::BotComponent outsideX = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {3.5f, 0.f, 0.f}, 0.f, 0.f);
     const PlacementValidation vOutX = validateComponentPlacement(bot, assembled, outsideX, cbMdl, cat, false, &ms);
     RA2_CHECK(!vOutX.valid);
     RA2_CHECK_EQ(vOutX.alert, std::string(kMaxSphereAlertMsg));
-    RA2_CHECK(validateComponentPlacement(bot, assembled, outsideX, cbMdl, cat, true, &ms).valid);
+    const PlacementValidation vOutXFree = validateComponentPlacement(bot, assembled, outsideX, cbMdl, cat, true, &ms);
+    RA2_CHECK(!vOutXFree.valid);
+    RA2_CHECK_MSG(vOutXFree.alert.find("chassis") != std::string::npos, "Unexpected alert: " << vOutXFree.alert);
 
+    // Mount point inside chassis extending above maxSphere Y is rejected normally, allowed under componentFreedom.
     const ra2::BotComponent outsideY = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {0.f, 0.f, 0.f}, 3.5f, 0.f);
     const PlacementValidation vOutY = validateComponentPlacement(bot, assembled, outsideY, cbMdl, cat, false, &ms);
     RA2_CHECK(!vOutY.valid);
     RA2_CHECK_EQ(vOutY.alert, std::string(kMaxSphereAlertMsg));
     RA2_CHECK(validateComponentPlacement(bot, assembled, outsideY, cbMdl, cat, true, &ms).valid);
+
+    // Overhanging/wide chassis mount extending past maxSphere X passes under componentFreedom = true.
+    ra2::Bot wideBot = bot;
+    const std::vector<ra2::BotPoint2> wideSq = {{200, 200}, {2600, 200}, {2600, 800}, {200, 800}};
+    wideBot.components[0].bottomPlate = wideSq;
+    wideBot.components[0].topPlate = wideSq;
+    const ra2::BotComponent wideEdge = makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {3.5f, 0.f, 0.f}, 0.f, 0.f);
+    const PlacementValidation vWideNormal = validateComponentPlacement(wideBot, assembled, wideEdge, cbMdl, cat, false, &ms);
+    RA2_CHECK(!vWideNormal.valid);
+    RA2_CHECK_EQ(vWideNormal.alert, std::string(kMaxSphereAlertMsg));
+    RA2_CHECK(validateComponentPlacement(wideBot, assembled, wideEdge, cbMdl, cat, true, &ms).valid);
 
     ctx.setNote(fmtNote("halfXZ=%.3f rumbleTenths=%d", ms.halfExtentXZ, defaultRumbleClearanceTenthsFromMaxSphere(ms)));
 }
@@ -3464,4 +3532,190 @@ RA2_TEST(workshop, catalog_top_level_only_excludes_mesh_subdirs, Unit) {
 
     RA2_CHECK(cat.statsFor("Components\\JDXReplicas\\panzer_part.txt") != nullptr);
     RA2_CHECK_EQ(cat.modelFor("Components\\JDXReplicas\\panzer_part.txt"), std::string("jdx/panzer.gmf"));
+}
+
+RA2_TEST(workshop, retail_directional_attach_rules_and_freedom_override, StockAssets) {
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+
+    // 1. Strictly directional Male (_M) -> Female (_F) rules (FUN_0045c4c0), overridden by componentFreedom.
+    RA2_CHECK(attachPointsCompatible(kAttachGenericM, kAttachGenericF, false));
+    RA2_CHECK(!attachPointsCompatible(kAttachGenericF, kAttachGenericM, false));
+    RA2_CHECK(attachPointsCompatible(kAttachAxleM, kAttachAxleF, false));
+    RA2_CHECK(!attachPointsCompatible(kAttachAxleF, kAttachAxleM, false));
+    RA2_CHECK(!attachPointsCompatible(kAttachGenericM, kAttachAxleF, false));
+    RA2_CHECK(!attachPointsCompatible(kAttachAxleM, kAttachGenericF, false));
+    RA2_CHECK(!canAttachToChassis(kAttachAxleF, false));
+
+    RA2_CHECK(attachPointsCompatible(kAttachGenericM, kAttachGenericF, true));
+    RA2_CHECK(attachPointsCompatible(kAttachGenericF, kAttachGenericM, true));
+    RA2_CHECK(attachPointsCompatible(kAttachAxleM, kAttachAxleF, true));
+    RA2_CHECK(attachPointsCompatible(kAttachAxleF, kAttachAxleM, true));
+    RA2_CHECK(attachPointsCompatible(kAttachGenericM, kAttachAxleF, true));
+    RA2_CHECK(attachPointsCompatible(kAttachAxleM, kAttachGenericF, true));
+    RA2_CHECK(canAttachToChassis(kAttachAxleF, true));
+
+    // 2. Preview mount selector excludes pure male points normally (FUN_0042e650), includes them under freedom.
+    RA2_CHECK(!isSelectableChildMount(kAttachGenericM, false));
+    RA2_CHECK(!isSelectableChildMount(kAttachAxleM, false));
+    RA2_CHECK(isSelectableChildMount(kAttachBaseF, false));
+    RA2_CHECK(isSelectableChildMount(kAttachGenericF, false));
+    RA2_CHECK(isSelectableChildMount(kAttachAxleF, false));
+    RA2_CHECK(isSelectableChildMount(kAttachGenericM, true));
+    RA2_CHECK(isSelectableChildMount(kAttachAxleM, true));
+
+    // 3. Stock assets check: Z-Tek SpinMotor (Axle_M) accepts Wheel (Axle_F), rejects pure Axle_M or Generic_F
+    //    unless componentFreedom = true.
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+    const std::string ztekFile = cat.canonicalFileFor("Components\\ztek1.txt");
+    const std::string bladeFile = cat.canonicalFileFor("Components\\blade1.txt");
+    RA2_REQUIRE(!ztekFile.empty() && !bladeFile.empty());
+    const ra2::GmfModel ztekMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(ztekFile));
+    const ra2::GmfModel bladeMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(bladeFile));
+
+    const auto selNormal = listSelectableAttachPoints(ztekMdl, false);
+    const auto selFree = listSelectableAttachPoints(ztekMdl, true);
+    RA2_CHECK(selFree.size() >= selNormal.size());
+    for (const auto& ap : selNormal) {
+        RA2_CHECK(isSelectableChildMount(ap.flags, false));
+    }
+
+    int ztekAxleM = -1;
+    for (const auto& ap : listAttachPoints(ztekMdl)) {
+        if (ap.flags & kAttachAxleM) { ztekAxleM = ap.id; break; }
+    }
+    int bladeGenF = -1;
+    for (const auto& ap : listAttachPoints(bladeMdl)) {
+        if (ap.flags & kAttachGenericF) { bladeGenF = ap.id; break; }
+    }
+    RA2_REQUIRE(ztekAxleM >= 0 && bladeGenF >= 0);
+
+    ScopedTempDir tmp("attach_rules");
+    const auto botPath = tmp / "ar.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "AttachRulesBot"));
+    const std::vector<ra2::BotPoint2> sq = {{200, 200}, {800, 200}, {800, 800}, {200, 800}};
+    const ra2::BotArmorSpec alum{1, 12.f, 100.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), sq, sq, 0.55f, alum, 0));
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    bot.components.push_back(makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {0.f, 0.f, 0.f}, 0.f, 0.f));
+    const ra2::AssembledBot asmBot = ra2::assembleBot(bot, cat, compDir);
+
+    const auto slotsAxleF = findCompatibleHostSlots(bot, asmBot, kAttachAxleF, false);
+    RA2_CHECK(!slotsAxleF.empty());
+    const auto slotsPureMNormal = findCompatibleHostSlots(bot, asmBot, kAttachAxleM, false);
+    const auto slotsPureMFree = findCompatibleHostSlots(bot, asmBot, kAttachAxleM, true);
+    RA2_CHECK_EQ(slotsPureMNormal.size(), size_t{0});
+    RA2_CHECK(!slotsPureMFree.empty());
+
+    // Attaching blade (Generic_F) onto SpinMotor Axle_M must fail normally, pass under freedom.
+    const auto badChild = makeAttachedPlacement("Weapon", bladeFile, 1, ztekAxleM, bladeGenF, 0.f);
+    RA2_CHECK(!validateComponentPlacement(bot, asmBot, badChild, bladeMdl, cat, false).valid);
+    RA2_CHECK(validateComponentPlacement(bot, asmBot, badChild, bladeMdl, cat, true).valid);
+}
+
+RA2_TEST(workshop, cross_tab_live_preview_placement, StockAssets) {
+    using namespace ra2::placer;
+    RA2_SKIP_IF(!ctx.env.hasStock(), "Stock assets not found");
+    const std::string compDir = (ctx.env.stockRoot / "Components").string();
+    ra2::ComponentCatalog cat;
+    RA2_REQUIRE(cat.loadCfz((ctx.env.stockRoot / "Components.cfz").string()));
+    const std::string cbFile = cat.canonicalFileFor("Components\\controlboard.txt");
+    const std::string ztekFile = cat.canonicalFileFor("Components\\ztek1.txt");
+    const std::string discFile = cat.canonicalFileFor("Components\\disc1.txt");
+    const std::string bladeFile = cat.canonicalFileFor("Components\\blade1.txt");
+    RA2_REQUIRE(!cbFile.empty() && !ztekFile.empty() && !discFile.empty() && !bladeFile.empty());
+
+    const ra2::GmfModel cbMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(cbFile));
+    const ra2::GmfModel ztekMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(ztekFile));
+    const ra2::GmfModel discMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(discFile));
+    const ra2::GmfModel bladeMdl = ra2::loadGmfFile(compDir + "/" + cat.modelFor(bladeFile));
+
+    int ztekAxleM = -1;
+    for (const auto& ap : listAttachPoints(ztekMdl)) {
+        if (ap.flags & kAttachAxleM) { ztekAxleM = ap.id; break; }
+    }
+    int discAxleF = -1;
+    for (const auto& ap : listAttachPoints(discMdl)) {
+        if (ap.flags & kAttachAxleF) { discAxleF = ap.id; break; }
+    }
+    int bladeGenF = -1;
+    for (const auto& ap : listAttachPoints(bladeMdl)) {
+        if (ap.flags & kAttachGenericF) { bladeGenF = ap.id; break; }
+    }
+    RA2_REQUIRE(ztekAxleM >= 0 && discAxleF >= 0 && bladeGenF >= 0);
+
+    ScopedTempDir tmp("cross_tab_live");
+    const auto botPath = tmp / "ct.bot";
+    RA2_REQUIRE(ra2::writeBlankBotFile(botPath.string(), "CrossTabBot"));
+    const std::vector<ra2::BotPoint2> sq = {{200, 200}, {800, 200}, {800, 800}, {200, 800}};
+    const ra2::BotArmorSpec alum{1, 12.f, 100.f};
+    RA2_REQUIRE(ra2::saveBotChassisStructureFile(botPath.string(), sq, sq, 0.55f, alum, 0));
+    ra2::Bot bot = ra2::loadBotFile(botPath.string());
+    bot.components.push_back(makeChassisPlacement("ControlBoard", cbFile, defaultMountId(cbMdl), {-0.35f, 0.f, -0.35f}, 0.f, 0.f));
+    bot.components.push_back(makeChassisPlacement("SpinMotor", ztekFile, defaultMountId(ztekMdl), {0.f, 0.f, 0.45f}, 0.f, 0.f));
+    const int motorIdx = 2;
+    bot.components.push_back(makeAttachedPlacement("Component", discFile, motorIdx, ztekAxleM, discAxleF, 0.f));
+    const int discIdx = 3;
+
+    // Wire motor to a Switch control.
+    ra2::BotControl sw;
+    sw.name = "Spin";
+    sw.kind[0] = 0; sw.kind[1] = 0; sw.kind[2] = ra2::wiring::kCtrlSwitch;
+    sw.keys.push_back(57);  // DIK_SPACE
+    bot.controls.push_back(sw);
+    ra2::BotLink lk;
+    lk.component = motorIdx; lk.function = "Spin Clockwise"; lk.control = 0; lk.axis = 0; lk.invert = 0;
+    bot.links.push_back(lk);
+
+    const ra2::AssembledBot restAsm = ra2::assembleBot(bot, cat, compDir);
+    const auto restSlots = findCompatibleHostSlots(bot, restAsm, kAttachGenericF, false);
+    RA2_REQUIRE(!restSlots.empty());
+
+    // Spin motor in WiringPreviewPose until rotated ~180 deg (or at least > 2.5 rad).
+    ra2::wiring::WiringPreviewPose pose;
+    std::map<int, float> sigs;
+    sigs[ra2::wiring::controlSignalKey(0, 0)] = 1.f;
+    for (int step = 0; step < 300; ++step) {
+        pose.step(bot, restAsm, cat, sigs, 1.f / 60.f);
+        if (std::fabs(pose.angle[motorIdx]) >= 2.8f) break;
+    }
+    RA2_REQUIRE(std::fabs(pose.angle[motorIdx]) >= 2.5f);
+
+    std::vector<ra2::Mat4> bDelta, mDelta;
+    std::vector<std::vector<ra2::Mat4>> hDelta;
+    pose.computePartDeltas(bot, restAsm, cat, bDelta, mDelta, hDelta);
+    const ra2::AssembledBot liveAsm = ra2::wiring::buildLivePreviewAssembled(bot, restAsm, cat, bDelta, mDelta, hDelta);
+    const auto liveSlots = findCompatibleHostSlots(bot, liveAsm, kAttachGenericF, false);
+    RA2_REQUIRE_EQ(liveSlots.size(), restSlots.size());
+
+    // Confirm disc's rim attach point actually moved significantly in liveAsm.
+    float maxMove = 0.f;
+    int testSlot = -1;
+    for (const auto& rs : restSlots) {
+        if (rs.parentComp != discIdx) continue;
+        for (const auto& ls : liveSlots) {
+            if (ls.parentComp == rs.parentComp && ls.parentMount == rs.parentMount) {
+                const float d = std::sqrt(
+                    (ls.worldPos.x - rs.worldPos.x) * (ls.worldPos.x - rs.worldPos.x) +
+                    (ls.worldPos.y - rs.worldPos.y) * (ls.worldPos.y - rs.worldPos.y) +
+                    (ls.worldPos.z - rs.worldPos.z) * (ls.worldPos.z - rs.worldPos.z));
+                if (d > maxMove) { maxMove = d; testSlot = rs.parentMount; }
+            }
+        }
+    }
+    RA2_CHECK(maxMove > 0.15f);
+    RA2_REQUIRE(testSlot >= 0);
+
+    // Reprepare preserving pose keeps motor angle; reset snaps it back to 0.
+    const float savedAngle = pose.angle[motorIdx];
+    const auto wpn = makeAttachedPlacement("Weapon", bladeFile, discIdx, testSlot, bladeGenF, 0.f);
+    bot.components.push_back(wpn);
+    const ra2::AssembledBot newRestAsm = ra2::assembleBot(bot, cat, compDir);
+    pose.repreparePreservingPose(bot, newRestAsm, cat);
+    RA2_CHECK_NEAR(pose.angle[motorIdx], savedAngle, 1e-4f);
+    pose.reset();
+    RA2_CHECK_EQ(pose.angle.size(), size_t{0});
+    ctx.setNote(fmtNote("angle=%.2f maxMove=%.3f", savedAngle, maxMove));
 }

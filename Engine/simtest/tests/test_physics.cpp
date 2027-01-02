@@ -2761,15 +2761,15 @@ RA2_TEST(physics, ra2_physics_parity_patch, Unit) {
         RA2_CHECK_NEAR(vy, -3.0f, 0.15f);
     }
 
-    // 2. Havok 60 Hz effective SpinMotor speed curve.
+    // 2. Effective SpinMotor speed curve (0.68 slope above 35 rad/s).
     RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(10.f), 10.f, 1e-4f);
     RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(35.f), 35.f, 1e-4f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(60.f), 45.25f, 1e-3f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(194.f), 100.19f, 1e-3f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(100.f), 61.65f, 1e-3f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(150.f), 82.15f, 1e-3f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(300.f), 143.65f, 1e-3f);
-    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(-194.f), -100.19f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(60.f), 52.0f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(194.f), 143.12f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(100.f), 79.2f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(150.f), 113.2f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(300.f), 215.2f, 1e-3f);
+    RA2_CHECK_NEAR(ra2EffectiveSpinSpeed(-194.f), -143.12f, 1e-3f);
 
     auto makeBox = [](float cx, float cy, float cz, float hx, float hy, float hz, float mass, float fric = 0.05f) {
         PhysicsWorld::HullPart p;
@@ -3302,4 +3302,72 @@ RA2_TEST(physics, offset_axle_wheel_traction_center, Unit) {
     const float turnDeg = totalYaw * (180.f / 3.14159265f);
     RA2_CHECK_GT(turnDeg, 90.f);
     ctx.setNote(fmtNote("turnDeg=%.1f", turnDeg));
+}
+
+RA2_TEST(physics, spinner_throw_restitution_and_stall_resistance, Unit) {
+    auto makeBox = [](float cx, float cy, float cz, float hx, float hy, float hz,
+                      float mass, float fric = 0.5f, float rest = -1.f) {
+        PhysicsWorld::HullPart p;
+        p.mass = mass;
+        p.friction = fric;
+        p.restitution = rest;
+        p.xyz = {
+            cx - hx, cy - hy, cz - hz,  cx + hx, cy - hy, cz - hz,
+            cx + hx, cy + hy, cz - hz,  cx - hx, cy + hy, cz - hz,
+            cx - hx, cy - hy, cz + hz,  cx + hx, cy - hy, cz + hz,
+            cx + hx, cy + hy, cz + hz,  cx - hx, cy + hy, cz + hz,
+        };
+        return p;
+    };
+
+    // 1. Per-subshape GMF restitution: 0.6 bounces distinctly higher than 0.1 on a static floor.
+    float maxYLow = 0.f, maxYHigh = 0.f;
+    {
+        PhysicsWorld w;
+        w.addStaticBox({20.f, 0.5f, 20.f}, {0.f, -0.5f, 0.f});
+        const BodyId bLow = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.25f, 0.25f, 0.25f, 10.f, 0.5f, 0.1f)},
+                                                 {-2.f, 3.0f, 0.f}, 1.f, 0, 0);
+        const BodyId bHigh = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.25f, 0.25f, 0.25f, 10.f, 0.5f, 0.6f)},
+                                                  {2.f, 3.0f, 0.f}, 1.f, 1, 0);
+        bool bouncedLow = false, bouncedHigh = false;
+        for (int i = 0; i < 360; ++i) {
+            w.advance(PhysicsWorld::kStep);
+            const auto pl = w.position(bLow);
+            const auto ph = w.position(bHigh);
+            if (!bouncedLow && pl.y < 0.35f) bouncedLow = true;
+            if (!bouncedHigh && ph.y < 0.35f) bouncedHigh = true;
+            if (bouncedLow) maxYLow = std::max(maxYLow, pl.y);
+            if (bouncedHigh) maxYHigh = std::max(maxYHigh, ph.y);
+        }
+        RA2_CHECK_GT(maxYHigh, maxYLow + 0.18f);
+    }
+
+    // 2. Dual Perm (200 rad/s -> ~147 rad/s, 68*40 N*m) horizontal spinner throws a 100 kg target
+    //    strongly while retaining substantial RPM through the hit (no instant dead stall).
+    PhysicsWorld w;
+    w.setGravity({0.f, 0.f, 0.f});
+    const BodyId ch = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.45f, 0.20f, 0.45f, 120.f, 0.5f, 0.3f)},
+                                           {0.f, 0.f, 0.f}, 1.f, 0, 0);
+    const BodyId bar = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.90f, 0.06f, 0.12f, 25.f, 0.8f, 0.3f)},
+                                            {0.f, 0.f, 0.f}, 1.f, 0, 1);
+    const auto hSpin = w.addHinge(ch, bar, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+    w.setHingeMotor(hSpin, ra2EffectiveSpinSpeed(200.f), 68.f * 40.f, 1.f);
+    for (int i = 0; i < 120; ++i) w.advance(PhysicsWorld::kStep);  // 0.5s spin-up
+
+    const float preW = std::fabs(w.angularVelocity(bar).y);
+    const BodyId target = w.addDynamicCompound({makeBox(0.f, 0.f, 0.f, 0.40f, 0.30f, 0.40f, 100.f, 0.5f, 0.3f)},
+                                               {1.05f, 0.f, 0.f}, 1.f, 1, 0);
+    float peakTargetSpd = 0.f;
+    float minPostW = preW;
+    for (int i = 0; i < 60; ++i) {
+        w.advance(PhysicsWorld::kStep);
+        const auto v = w.linearVelocity(target);
+        peakTargetSpd = std::max(peakTargetSpd, std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z));
+        minPostW = std::min(minPostW, std::fabs(w.angularVelocity(bar).y));
+    }
+    RA2_CHECK_GT(preW, 100.f);
+    RA2_CHECK_GT(peakTargetSpd, 4.0f);
+    RA2_CHECK_GT(minPostW, preW * 0.25f);
+    ctx.setNote(fmtNote("bounceLo=%.2f bounceHi=%.2f preW=%.1f minW=%.1f throwSpd=%.2f",
+                        maxYLow, maxYHigh, preW, minPostW, peakTargetSpd));
 }

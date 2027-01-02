@@ -60,6 +60,39 @@ Vec3 normalizeLocal(Vec3 v) {
     return {v.x / len, v.y / len, v.z / len};
 }
 
+bool isMatIdentityLocal(const Mat4& m, float eps = 1e-6f) {
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            const float expected = (r == c) ? 1.f : 0.f;
+            if (std::fabs(m.m[r][c] - expected) > eps) return false;
+        }
+    }
+    return true;
+}
+
+bool matsCloseLocal(const Mat4& a, const Mat4& b, float eps = 1e-6f) {
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (std::fabs(a.m[r][c] - b.m[r][c]) > eps) return false;
+        }
+    }
+    return true;
+}
+
+Mat4 inverseRigidLocal(const Mat4& m) {
+    Mat4 inv;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            inv.m[r][c] = m.m[c][r];
+        }
+    }
+    const float tx = m.m[3][0], ty = m.m[3][1], tz = m.m[3][2];
+    inv.m[3][0] = -(tx * inv.m[0][0] + ty * inv.m[1][0] + tz * inv.m[2][0]);
+    inv.m[3][1] = -(tx * inv.m[0][1] + ty * inv.m[1][1] + tz * inv.m[2][1]);
+    inv.m[3][2] = -(tx * inv.m[0][2] + ty * inv.m[1][2] + tz * inv.m[2][2]);
+    return inv;
+}
+
 float slewToward(float cur, float target, float maxDelta) {
     const float diff = target - cur;
     if (std::fabs(diff) <= maxDelta) return target;
@@ -377,6 +410,40 @@ void WiringPreviewPose::reset(size_t numComps) {
     hingeMinLimit.assign(numComps, -3.1415927f);
     hingeMaxLimit.assign(numComps, 3.1415927f);
     prepared = false;
+}
+
+void WiringPreviewPose::repreparePreservingPose(const Bot& bot, const AssembledBot& assembled,
+                                                const ComponentCatalog& catalog) {
+    if (!prepared || angle.empty()) {
+        prepare(bot, assembled, catalog);
+        return;
+    }
+    const auto oldAngle = angle;
+    const auto oldAngVel = angVel;
+    const auto oldSlidePos = slidePos;
+    const auto oldSlideVel = slideVel;
+    const auto oldSteerAngle = steerAngle;
+    const auto oldRollAngle = rollAngle;
+    const auto oldRollVel = rollVel;
+    const auto oldBurstState = burstState;
+    const auto oldBurstTimer = burstTimer;
+    const auto oldBurstCooldown = burstCooldown;
+
+    prepare(bot, assembled, catalog);
+
+    const size_t n = std::min(oldAngle.size(), angle.size());
+    for (size_t i = 0; i < n; ++i) {
+        angle[i] = oldAngle[i];
+        angVel[i] = oldAngVel[i];
+        slidePos[i] = oldSlidePos[i];
+        slideVel[i] = oldSlideVel[i];
+        steerAngle[i] = oldSteerAngle[i];
+        rollAngle[i] = oldRollAngle[i];
+        rollVel[i] = oldRollVel[i];
+        burstState[i] = oldBurstState[i];
+        burstTimer[i] = oldBurstTimer[i];
+        burstCooldown[i] = oldBurstCooldown[i];
+    }
 }
 
 void WiringPreviewPose::prepare(const Bot& bot, const AssembledBot& assembled,
@@ -873,6 +940,55 @@ void WiringPreviewPose::computePartDeltas(const Bot& bot, const AssembledBot& as
     for (size_t i = 1; i < n; ++i) {
         resolve(i);
     }
+}
+
+AssembledBot buildLivePreviewAssembled(const Bot& bot,
+                                       const AssembledBot& assembled,
+                                       const ComponentCatalog& catalog,
+                                       const std::vector<Mat4>& bodyDelta,
+                                       const std::vector<Mat4>& movingDelta,
+                                       const std::vector<std::vector<Mat4>>& steerHubDelta) {
+    (void)steerHubDelta;
+    bool anyMoved = false;
+    for (size_t i = 1; i < bodyDelta.size(); ++i) {
+        if (!isMatIdentityLocal(bodyDelta[i])) { anyMoved = true; break; }
+    }
+    if (!anyMoved) {
+        for (size_t i = 1; i < movingDelta.size(); ++i) {
+            if (!isMatIdentityLocal(movingDelta[i])) { anyMoved = true; break; }
+        }
+    }
+    if (!anyMoved) return assembled;
+
+    AssembledBot live = assembled;
+    for (PlacedPart& pp : live.parts) {
+        const int ci = pp.componentIndex;
+        if (ci < 1 || ci >= static_cast<int>(bot.components.size())) continue;
+        const size_t sci = static_cast<size_t>(ci);
+        const Mat4 origWorld = pp.world;
+        const Mat4 bDelta = (sci < bodyDelta.size()) ? bodyDelta[sci] : Mat4{};
+        const Mat4 mDelta = (sci < movingDelta.size()) ? movingDelta[sci] : bDelta;
+        pp.world = origWorld * bDelta;
+
+        if (!matsCloseLocal(bDelta, mDelta)) {
+            const BotComponent& c = bot.components[sci];
+            const ComponentStats* st = catalog.statsFor(c.file);
+            std::string movingHost = pp.hingeHost;
+            if (movingHost.empty() && pp.model && !pp.model->hinges.empty() &&
+                (c.type == "SpinMotor" || c.type == "ServoMotor" || c.type == "BurstMotor")) {
+                const std::string masterBody = (st && !st->masterBody.empty()) ? st->masterBody : catalog.masterFor(c.file);
+                const GmfHinge& hg = pp.model->hinges[0];
+                movingHost = isHingedComponentMountedOnB2(*pp.model, masterBody, hg) ? hg.b1 : hg.b2;
+            } else if (movingHost.empty() && (c.type == "BurstPiston" || c.type == "ServoPiston") && st && st->hasPrismatic()) {
+                movingHost = st->prismaticBody;
+            }
+            if (!movingHost.empty()) {
+                pp.hingeHost = movingHost;
+                pp.hingeDelta = pp.hingeDelta * origWorld * mDelta * inverseRigidLocal(pp.world);
+            }
+        }
+    }
+    return live;
 }
 
 AutoWireResult autoWireBot(Bot& bot,

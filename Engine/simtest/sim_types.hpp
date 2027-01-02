@@ -10,6 +10,7 @@
 #include "raylib.h"
 #include "audio/audio_engine.hpp"
 #include "game/combat.hpp"
+#include "game/input_router.hpp"
 #include "sim/physics_world.hpp"
 #include "bot_ai.hpp"
 #include "scene_types.hpp"
@@ -152,6 +153,7 @@ struct BotSimState {
     std::vector<AiFireLink> aiFireLinks;
     std::vector<float> cmdSignals;
     std::map<int, bool> switchStates;
+    ra2::input::GamepadBotMap gamepadMap;
     std::uint32_t aiRngState = 1u;
     // Precomputed render grouping & per-frame body transforms (M3/M4-safe: parts stay independent)
     std::vector<int> partBodyIdx;

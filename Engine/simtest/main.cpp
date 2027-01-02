@@ -47,7 +47,9 @@
 #include "game/chassis_builder.hpp"
 #include "game/combat.hpp"
 #include "game/component_placer.hpp"
+#include "game/input_router.hpp"
 #include "game/paint_shop.hpp"
+#include "game/split_screen.hpp"
 #include "game/camera_director.hpp"
 #include "game/ra2_config.hpp"
 #include "game/team_hq.hpp"
@@ -869,8 +871,90 @@ int main(int argc, char** argv) {
     runWithSplash([&]() { buildArenaNavAndSpawns(); });
     advanceSplashProgress(0.86f);
 
+    std::array<ra2::input::GamepadSnapshot, 4> curGamepads{};
+    std::array<ra2::input::GamepadSnapshot, 4> prevGamepads{};
+    std::array<ra2::input::TriggerCalibration, 4> gpTrigCal{};
+    std::array<std::string, 4> gpNames{};
+    std::array<bool, 4> gpConnected{};
+    auto sampleAllGamepads = [&]() {
+        prevGamepads = curGamepads;
+        if (headless) {
+            gpConnected = {false, false, false, false};
+            return;
+        }
+        for (int g = 0; g < 4; ++g) {
+            const bool avail = IsGamepadAvailable(g);
+            gpConnected[g] = avail;
+            if (!avail) {
+                curGamepads[g] = {};
+                gpTrigCal[g] = {};
+                gpNames[g].clear();
+                continue;
+            }
+            const char* nm = GetGamepadName(g);
+            gpNames[g] = (nm && nm[0] != '\0') ? std::string(nm) : ("Gamepad " + std::to_string(g + 1));
+            ra2::input::GamepadSnapshot& s = curGamepads[g];
+            s.connected = true;
+            s.leftX = GetGamepadAxisMovement(g, GAMEPAD_AXIS_LEFT_X);
+            s.leftY = GetGamepadAxisMovement(g, GAMEPAD_AXIS_LEFT_Y);
+            s.rightX = GetGamepadAxisMovement(g, GAMEPAD_AXIS_RIGHT_X);
+            s.rightY = GetGamepadAxisMovement(g, GAMEPAD_AXIS_RIGHT_Y);
+            s.leftTrigger = gpTrigCal[g].normalizeLeft(
+                GetGamepadAxisMovement(g, GAMEPAD_AXIS_LEFT_TRIGGER),
+                IsGamepadButtonDown(g, GAMEPAD_BUTTON_LEFT_TRIGGER_2));
+            s.rightTrigger = gpTrigCal[g].normalizeRight(
+                GetGamepadAxisMovement(g, GAMEPAD_AXIS_RIGHT_TRIGGER),
+                IsGamepadButtonDown(g, GAMEPAD_BUTTON_RIGHT_TRIGGER_2));
+            s.btnA = IsGamepadButtonDown(g, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+            s.btnB = IsGamepadButtonDown(g, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
+            s.btnX = IsGamepadButtonDown(g, GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
+            s.btnY = IsGamepadButtonDown(g, GAMEPAD_BUTTON_RIGHT_FACE_UP);
+            s.btnLB = IsGamepadButtonDown(g, GAMEPAD_BUTTON_LEFT_TRIGGER_1);
+            s.btnRB = IsGamepadButtonDown(g, GAMEPAD_BUTTON_RIGHT_TRIGGER_1);
+            s.btnL3 = IsGamepadButtonDown(g, GAMEPAD_BUTTON_LEFT_THUMB);
+            s.btnR3 = IsGamepadButtonDown(g, GAMEPAD_BUTTON_RIGHT_THUMB);
+            s.dpadUp = IsGamepadButtonDown(g, GAMEPAD_BUTTON_LEFT_FACE_UP);
+            s.dpadDown = IsGamepadButtonDown(g, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
+            s.dpadLeft = IsGamepadButtonDown(g, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
+            s.dpadRight = IsGamepadButtonDown(g, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
+            s.btnBack = IsGamepadButtonDown(g, GAMEPAD_BUTTON_MIDDLE_LEFT);
+            s.btnStart = IsGamepadButtonDown(g, GAMEPAD_BUTTON_MIDDLE_RIGHT);
+        }
+    };
+    auto playerAccentColor = [](int slotIdx) -> Color {
+        switch (slotIdx & 3) {
+            case 0: return Color{60, 155, 245, 255};   // P1: Sky Blue
+            case 1: return Color{240, 140, 50, 255};   // P2: Orange
+            case 2: return Color{65, 195, 100, 255};   // P3: Green
+            default: return Color{200, 95, 235, 255};  // P4: Purple
+        }
+    };
     std::vector<Slot> slots(2);
-    slots[0].isAi = false;
+    slots[0].setInputSource(ra2::input::InputSource::Keyboard);
+    bool slot0AiRefInitialized = false;
+    auto assignSlotInputSource = [&](int slotIdx, ra2::input::InputSource next) {
+        if (slotIdx < 0 || slotIdx >= static_cast<int>(slots.size())) return;
+        // Multiple players may share Keyboard (e.g. WASD + Numpad/Arrows) or any input without kicking other slots back to AI.
+        slots[slotIdx].setInputSource(next);
+    };
+    ra2::split::SplitScreenMode splitMode = ra2::split::parseSplitScreenMode(ra2Cfg.splitScreen);
+    ra2::split::SplitCamStyle splitCamStyle = ra2::split::SplitCamStyle::Driver;
+    std::array<RenderTexture2D, 4> splitRts{};
+    std::array<int, 4> splitRtW{0, 0, 0, 0};
+    std::array<int, 4> splitRtH{0, 0, 0, 0};
+    std::array<ra2::cam::DriverCameraState, 4> splitDriverCams{};
+    std::array<float, 4> splitOrbitDistSmooth{6.f, 6.f, 6.f, 6.f};
+    auto unloadSplitRts = [&]() {
+        for (int v = 0; v < 4; ++v) {
+            if (splitRts[v].id) {
+                UnloadRenderTexture(splitRts[v]);
+                splitRts[v] = {};
+            }
+            splitRtW[v] = 0;
+            splitRtH[v] = 0;
+        }
+    };
+    (void)slot0AiRefInitialized;
     std::mt19937 rng{std::random_device{}()};
     auto syncSlotMeta = [&](int i) {
         Slot& s = slots[i];
@@ -1142,11 +1226,20 @@ int main(int argc, char** argv) {
             autoOrbit = false;
             return;
         }
-        const bool playerAtStart = !slots.empty() && slots[0].loaded && !slots[0].isAi && !autoDrive;
+        int humanStartCount = 0;
+        int firstHumanSlot = -1;
+        if (!autoDrive) {
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].loaded && ra2::input::isHumanSource(slots[i].inputSource)) {
+                    if (firstHumanSlot < 0) firstHumanSlot = static_cast<int>(i);
+                    ++humanStartCount;
+                }
+            }
+        }
         if (dc == "driver") {
             camMode = CamMode::Driver;
             driverCam.reset();
-            driverCam.setTarget(playerAtStart ? 0 : -1);
+            driverCam.setTarget(firstHumanSlot >= 0 ? firstHumanSlot : -1);
             autoOrbit = false;
             return;
         }
@@ -1167,9 +1260,9 @@ int main(int argc, char** argv) {
             autoOrbit = false;
             return;
         }
-        if (playerAtStart) {
-            applyFocus(0);
-            dist = playerOrbitDist(0);
+        if (humanStartCount == 1 && firstHumanSlot >= 0) {
+            applyFocus(firstHumanSlot);
+            dist = playerOrbitDist(firstHumanSlot);
             camDistSmooth = dist;
             pitch = 24.f;
         } else {
@@ -1228,13 +1321,21 @@ int main(int argc, char** argv) {
             if (cliBots >= 2) rumbleCount = std::clamp(cliBots, 2, maxRumbleSpawns);
             targetCount = std::clamp(rumbleCount, 2, maxRumbleSpawns);
         }
-        const bool wasSlot0Ai = !slots.empty() ? slots[0].isAi : slot0Ai;
+        std::array<ra2::input::InputSource, 4> savedSources = {
+            slot0Ai ? ra2::input::InputSource::AI : ra2::input::InputSource::Keyboard,
+            ra2::input::InputSource::AI,
+            ra2::input::InputSource::AI,
+            ra2::input::InputSource::AI,
+        };
+        for (size_t i = 0; i < slots.size() && i < 4; ++i) {
+            savedSources[i] = slots[i].inputSource;
+        }
         unloadAllSlots();
         slots.resize(targetCount);
         const int nSpawns = std::max(1, static_cast<int>(arena.startPoints.size()));
         for (int i = 0; i < targetCount; ++i) {
             slots[i].spawn = i % nSpawns;
-            slots[i].isAi = (i == 0) ? wasSlot0Ai : true;
+            slots[i].setInputSource(i < 4 ? savedSources[i] : ra2::input::InputSource::AI);
             slots[i].team = (mt == MatchType::TeamMatch) ? (i < targetCount / 2 ? 0 : 1) : i;
             if (mt == MatchType::BattleRoyal || mt == MatchType::KingOfTheHill) {
                 if (i < 2 && (slots[i].mode == 0 || slots[i].path.empty())) { slots[i].mode = 1; reroll(i, true); }
@@ -1269,12 +1370,14 @@ int main(int argc, char** argv) {
                 slots[i].mode = 2; slots[i].path = resolveBotPath(botPaths[i]);
                 slots[i].spawn = (spawnIdx + static_cast<int>(i)) % nSpawns;
                 slots[i].team = (matchType == MatchType::TeamMatch) ? (static_cast<int>(i) < cnt / 2 ? 0 : 1) : static_cast<int>(i);
-                slots[i].isAi = (i > 0) || headless || slot0Ai;
+                slots[i].setInputSource(((i > 0) || headless || slot0Ai)
+                                            ? ra2::input::InputSource::AI
+                                            : ra2::input::InputSource::Keyboard);
             }
             for (int i = static_cast<int>(botPaths.size()); i < static_cast<int>(slots.size()); ++i) {
                 if (slots[i].mode == 0 || slots[i].path.empty()) { slots[i].mode = 1; reroll(i, true); }
                 slots[i].team = (matchType == MatchType::TeamMatch) ? (i < cnt / 2 ? 0 : 1) : i;
-                slots[i].isAi = true;
+                slots[i].setInputSource(ra2::input::InputSource::AI);
             }
             const auto tLoad0 = std::chrono::steady_clock::now();
             loadAllActiveSlots();
@@ -1322,7 +1425,7 @@ int main(int argc, char** argv) {
     bool optionsFromPause = false;
     int optionsTab = 0;  // 0: Video, 1: Audio
     ra2::RA2Config draftCfg = ra2Cfg;
-    bool optScreenDrop = false, optCamDrop = false, optFpsDrop = false;
+    bool optScreenDrop = false, optCamDrop = false, optFpsDrop = false, optSplitDrop = false;
     bool dragSfxVol = false, dragMusVol = false, dragCrowdVol = false, dragAnnVol = false;
     bool musicPreviewActive = false;
     float musicPreviewT = 0.f;
@@ -1340,7 +1443,7 @@ int main(int argc, char** argv) {
         draftCfg = ra2Cfg;
         showOptions = true;
         optionsFromPause = fromPause;
-        optScreenDrop = optCamDrop = optFpsDrop = false;
+        optScreenDrop = optCamDrop = optFpsDrop = optSplitDrop = false;
         dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
         stopMusicPreview();
     };
@@ -1349,19 +1452,20 @@ int main(int argc, char** argv) {
         if (screen != Scr::Match || optionsFromPause) audio.stopAnnouncer();
         applyAudioConfig(ra2Cfg);
         showOptions = false;
-        optScreenDrop = optCamDrop = optFpsDrop = false;
+        optScreenDrop = optCamDrop = optFpsDrop = optSplitDrop = false;
         dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
     };
     auto commitOptions = [&]() {
         stopMusicPreview();
         if (screen != Scr::Match || optionsFromPause) audio.stopAnnouncer();
         ra2Cfg = draftCfg;
+        splitMode = ra2::split::parseSplitScreenMode(ra2Cfg.splitScreen);
         applyAudioConfig(ra2Cfg);
         applyScreenMode(ra2Cfg.borderless);
         applyFramePacing(ra2Cfg.vsync, true);
         ra2::saveRA2ConfigFile(cfgPath, ra2Cfg);
         showOptions = false;
-        optScreenDrop = optCamDrop = optFpsDrop = false;
+        optScreenDrop = optCamDrop = optFpsDrop = optSplitDrop = false;
         dragSfxVol = dragMusVol = dragCrowdVol = dragAnnVol = false;
     };
     bool showChassis = !noChassis;
@@ -2216,6 +2320,9 @@ int main(int argc, char** argv) {
         float compStripDragOffX = 0.f;
         int compStyleIdx = 0;
         bool compStyleDropdownOpen = false;
+        float compStyleScroll = 0.f;
+        bool compStyleScrollDrag = false;
+        float compStyleScrollDragOffY = 0.f;
         std::string compActiveFile;
         std::shared_ptr<const ra2::GmfModel> compPreviewModel;
         std::vector<GpuPart> compPreviewGpu;
@@ -2340,6 +2447,7 @@ int main(int argc, char** argv) {
             int mode = 0;
             int team = 0;
             bool isAi = true;
+            ra2::input::InputSource inputSource = ra2::input::InputSource::AI;
             int spawn = 0;
             bool loaded = false;
         };
@@ -2394,6 +2502,8 @@ int main(int argc, char** argv) {
         ws.confirmClearCompsModal = false;
         ws.confirmAutoWireModal = false;
         ws.compStyleDropdownOpen = false;
+        ws.compStyleScroll = 0.f;
+        ws.compStyleScrollDrag = false;
         ws.compStripDragging = false;
         ws.wireSelCtrl = -1;
         ws.wireHoverComp = -1;
@@ -2436,6 +2546,7 @@ int main(int argc, char** argv) {
         stopWorkshopWiringAudio();
         if (ws.thumbTex.id) { UnloadTexture(ws.thumbTex); ws.thumbTex = {}; }
         if (ws.testRt.id) { UnloadRenderTexture(ws.testRt); ws.testRt = {}; ws.testRtW = ws.testRtH = 0; }
+    unloadSplitRts();
         ws.thumbTga.clear();
         ws.hasGeometry = false;
     };
@@ -2457,7 +2568,7 @@ int main(int argc, char** argv) {
             auto mdl = std::make_shared<ra2::GmfModel>(loadGmfFile(fullPath));
             ws.compPreviewModel = mdl;
             ws.compPreviewAps = ra2::placer::listAttachPoints(*mdl);
-            ws.compSelectedMountId = ra2::placer::defaultMountId(*mdl);
+            ws.compSelectedMountId = ra2::placer::defaultMountId(*mdl, ws.componentFreedom);
             const ComponentStats* cst = catalog.statsFor(canonicalFile);
             ws.compPreviewMassKg = ra2::placer::computeGmfComponentMassKg(*mdl, cst);
             wsGmfMassCache[fullPath] = buildGmfRootMassEntry(*mdl);
@@ -2512,10 +2623,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "component preview load failed for %s: %s\n", canonicalFile.c_str(), e.what());
         }
     };
-    auto rebuildWorkshopGpuFromBot = [&](bool recenterCamera) {
+    auto rebuildWorkshopGpuFromBot = [&](bool recenterCamera, bool resetLivePose = true) {
         unloadGpuParts(ws.gpu);
         ws.assembled = {};
-        ws.wirePreviewPose.reset();
+        if (resetLivePose) ws.wirePreviewPose.reset();
         ws.hasGeometry = ra2::botHasChassisMesh(ws.loadedBot);
         if (!ws.hasGeometry) {
             ws.weightKg = 0.f;
@@ -2632,6 +2743,9 @@ int main(int argc, char** argv) {
             const float hz = (bbMax.z - bbMin.z) * 0.5f;
             ws.radius = std::max(0.6f, std::sqrt(hx * hx + hy * hy + hz * hz));
             ws.dist = std::max(2.6f, ws.radius * 2.8f);
+        }
+        if (!resetLivePose) {
+            ws.wirePreviewPose.repreparePreservingPose(ws.loadedBot, ws.assembled, catalog);
         }
     };
     auto saveWorkshopOverviewIfDirty = [&]() {
@@ -2787,6 +2901,8 @@ int main(int argc, char** argv) {
         ws.compStripDragging = false;
         ws.compStyleIdx = 0;
         ws.compStyleDropdownOpen = false;
+        ws.compStyleScroll = 0.f;
+        ws.compStyleScrollDrag = false;
         ws.compStripDragging = false;
         ws.placingActive = false;
         ws.placeHasPos = false;
@@ -3097,6 +3213,10 @@ int main(int argc, char** argv) {
         electricArcs.clear();
         cinematicCam.reset();
         driverCam.reset();
+        for (int v = 0; v < 4; ++v) {
+            splitDriverCams[v].reset();
+            splitOrbitDistSmooth[v] = 6.f;
+        }
         smokeEmitAcc = 0.f;
         arenaEmitterAcc = 0.f;
         flameDmgAcc = 0.f;
@@ -3122,6 +3242,9 @@ int main(int argc, char** argv) {
         for (int i = 0; i < nSlots; ++i) {
             sim[i].immobileT = std::getenv("RA2_IMMOBILE_T") ? static_cast<float>(std::atof(std::getenv("RA2_IMMOBILE_T"))) : 0.f;
             sim[i].writeOff.assign(nSlots, 0);
+            if (slots[i].loaded) {
+                sim[i].gamepadMap = ra2::input::buildGamepadBotMap(slots[i].bot);
+            }
         }
         physics->setMagicMaxSpeed(maxSpeed);
         {
@@ -4476,35 +4599,57 @@ int main(int argc, char** argv) {
         }
         return sig;
     };
-    auto pollPlayerSwitchInputs = [&](int slot) {
+    auto pollPlayerSwitchInputs = [&](int slot, bool testRobotDualInput) {
         if (slot < 0 || slot >= static_cast<int>(slots.size()) || slot >= static_cast<int>(sim.size())) return;
         std::map<int, bool>& swState = sim[slot].switchStates;
-        for (const BotControl& c : slots[slot].bot.controls) {
-            if (c.kind[2] != ra2::wiring::kCtrlSwitch) continue;
-            const int id = c.kind[0], ax = c.kind[1] & 0xF;
-            if (id < 0 || id > 64) continue;
-            const int idx = (id << 4) | ax;
-            if (!c.keys.empty() && c.keys[0] > 0) {
-                const int rk = diToRaylib(c.keys[0]);
-                if (rk != KEY_NULL && IsKeyPressed(rk)) swState[idx] = !swState[idx];
+        const auto src = slots[slot].inputSource;
+        const bool useKb = testRobotDualInput || (src == ra2::input::InputSource::Keyboard);
+        if (useKb) {
+            for (const BotControl& c : slots[slot].bot.controls) {
+                if (c.kind[2] != ra2::wiring::kCtrlSwitch) continue;
+                const int id = c.kind[0], ax = c.kind[1] & 0xF;
+                if (id < 0 || id > 64) continue;
+                const int idx = (id << 4) | ax;
+                if (!c.keys.empty() && c.keys[0] > 0) {
+                    const int rk = diToRaylib(c.keys[0]);
+                    if (rk != KEY_NULL && IsKeyPressed(rk)) swState[idx] = !swState[idx];
+                }
             }
         }
+        const int gi = ra2::input::gamepadIndex(src);
+        if (gi >= 0 && gi < 4 && gpConnected[gi]) {
+            ra2::input::pollGamepadSwitchEdges(sim[slot].gamepadMap, curGamepads[gi], prevGamepads[gi], swState);
+        }
+        if (testRobotDualInput && gi != 0 && gpConnected[0]) {
+            ra2::input::pollGamepadSwitchEdges(sim[slot].gamepadMap, curGamepads[0], prevGamepads[0], swState);
+        }
     };
-    auto keySignals = [&](int slot) -> const std::vector<float>& {
+    auto humanSignals = [&](int slot, bool testRobotDualInput) -> const std::vector<float>& {
         std::vector<float>& sig = sim[slot].cmdSignals;
         std::fill(sig.begin(), sig.end(), 0.f);
         std::map<int, bool>& swState = sim[slot].switchStates;
-        for (const BotControl& c : slots[slot].bot.controls) {
-            const int id = c.kind[0], ax = c.kind[1] & 0xF;
-            if (id < 0 || id > 64) continue;
-            const int idx = (id << 4) | ax;
-            if (static_cast<int>(sig.size()) <= idx) sig.resize(idx + 1, 0.f);
-            if (c.kind[2] == ra2::wiring::kCtrlSwitch) {
-                sig[idx] = swState[idx] ? 1.f : 0.f;
-            } else {
-                auto down = [&](size_t k) { return k < c.keys.size() && c.keys[k] > 0 && IsKeyDown(diToRaylib(c.keys[k])); };
-                sig[idx] = c.keys.size() >= 2 ? (down(0) ? 1.f : 0.f) - (down(1) ? 1.f : 0.f) : (down(0) ? 1.f : 0.f);
+        const auto src = slots[slot].inputSource;
+        const bool useKb = testRobotDualInput || (src == ra2::input::InputSource::Keyboard);
+        if (useKb) {
+            for (const BotControl& c : slots[slot].bot.controls) {
+                const int id = c.kind[0], ax = c.kind[1] & 0xF;
+                if (id < 0 || id > 64) continue;
+                const int idx = (id << 4) | ax;
+                if (static_cast<int>(sig.size()) <= idx) sig.resize(idx + 1, 0.f);
+                if (c.kind[2] == ra2::wiring::kCtrlSwitch) {
+                    sig[idx] = swState[idx] ? 1.f : 0.f;
+                } else {
+                    auto down = [&](size_t k) { return k < c.keys.size() && c.keys[k] > 0 && IsKeyDown(diToRaylib(c.keys[k])); };
+                    sig[idx] = c.keys.size() >= 2 ? (down(0) ? 1.f : 0.f) - (down(1) ? 1.f : 0.f) : (down(0) ? 1.f : 0.f);
+                }
             }
+        }
+        const int gi = ra2::input::gamepadIndex(src);
+        if (gi >= 0 && gi < 4 && gpConnected[gi]) {
+            ra2::input::evalGamepadSignals(sim[slot].gamepadMap, curGamepads[gi], swState, sig, useKb);
+        }
+        if (testRobotDualInput && gi != 0 && gpConnected[0]) {
+            ra2::input::evalGamepadSignals(sim[slot].gamepadMap, curGamepads[0], swState, sig, true);
         }
         return sig;
     };
@@ -4535,7 +4680,7 @@ int main(int argc, char** argv) {
             bs.immobileT = sim[j].immobileT;
             bs.team = slots[j].team;
             bs.radius = std::clamp(slots[j].boundRadius, 0.6f, 2.2f);
-            bs.isHuman = !slots[j].isAi && !autoDrive && !headless;
+            bs.isHuman = ra2::input::isHumanSource(slots[j].inputSource) && !autoDrive && !headless;
             const ra2::sim::BodyId b = sim[j].dropBody;
             bs.valid = (b != ra2::sim::kInvalidBody);
             if (!bs.valid) continue;
@@ -4842,7 +4987,13 @@ int main(int argc, char** argv) {
             }
         }
     };
-    auto stepAiBatch = [&](float dt, bool allowSlot0Player) {
+    auto stepAiBatch = [&](float dt, bool allowHumanPlayers) {
+        const bool inTestRobotNow = (screen == Scr::Workshop && ws.tab == WorkshopState::Tab::TestRobot && ws.testActive);
+        auto isSlotHumanNow = [&](size_t k) -> bool {
+            if (!allowHumanPlayers || k >= slots.size()) return false;
+            if (inTestRobotNow && k == 0) return true;
+            return !autoDrive && ra2::input::isHumanSource(slots[k].inputSource);
+        };
         const auto tAi0 = benchProf.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         snapshotBots();
         if (!arenaNavGrid.empty()) {
@@ -4868,7 +5019,7 @@ int main(int argc, char** argv) {
         for (size_t k = 0; k < sim.size(); ++k) {
             if (sim[k].drives.empty() && !sim[k].hasAnyCheatbotActuator()) continue;
             if (sim[k].eliminated || (matchOver && static_cast<int>(k) != winnerSlot)) continue;
-            if (allowSlot0Player && k == 0 && !autoDrive && !slots[0].isAi) continue;
+            if (isSlotHumanNow(k)) continue;
             activeAiSlots.push_back(static_cast<int>(k));
         }
         const auto tAi1 = benchProf.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4885,8 +5036,8 @@ int main(int argc, char** argv) {
             if (sim[k].drives.empty() && !sim[k].hasAnyCheatbotActuator()) continue;
             if (sim[k].eliminated || (matchOver && static_cast<int>(k) != winnerSlot)) {
                 applyDrive(static_cast<int>(k), kZeroSignals);
-            } else if (allowSlot0Player && k == 0 && !autoDrive && !slots[0].isAi) {
-                applyDrive(0, keySignals(0));
+            } else if (isSlotHumanNow(k)) {
+                applyDrive(static_cast<int>(k), humanSignals(static_cast<int>(k), inTestRobotNow && k == 0));
             } else {
                 applyDrive(static_cast<int>(k), sim[k].cmdSignals);
                 if (sim[k].isJudge && sim[k].judgeBetaForce < 0.f && sim[k].dropBody != ra2::sim::kInvalidBody) {
@@ -6304,7 +6455,7 @@ int main(int argc, char** argv) {
             ws.testSavedSlots.clear();
             ws.testSavedSlots.reserve(slots.size());
             for (const Slot& s : slots) {
-                ws.testSavedSlots.push_back({s.path, s.mode, s.team, s.isAi, s.spawn, s.loaded});
+                ws.testSavedSlots.push_back({s.path, s.mode, s.team, s.isAi, s.inputSource, s.spawn, s.loaded});
             }
         }
         ws.testActive = true;
@@ -6330,7 +6481,7 @@ int main(int argc, char** argv) {
         slots[0].mode = 3;
         slots[0].path = ws.botPath;
         slots[0].team = 0;
-        slots[0].isAi = false;
+        slots[0].setInputSource(ra2::input::InputSource::Keyboard);
         slots[0].spawn = 0;
         buildArenaNavAndSpawns();
         loadSlot(0);
@@ -6597,7 +6748,7 @@ int main(int argc, char** argv) {
             slots[i].path = sr.path;
             slots[i].mode = sr.mode;
             slots[i].team = sr.team;
-            slots[i].isAi = sr.isAi;
+            slots[i].setInputSource(sr.inputSource);
             slots[i].spawn = sr.spawn;
             if (sr.loaded && !sr.path.empty()) loadSlot(static_cast<int>(i));
         }
@@ -6624,6 +6775,7 @@ int main(int argc, char** argv) {
         benchHudStarted = false;
         float dt = GetFrameTime();
         const Vector2 mouse = GetMousePosition();
+        sampleAllGamepads();
         const float sw = static_cast<float>(GetScreenWidth());
         const float sh = static_cast<float>(GetScreenHeight());
         const float wheel = GetMouseWheelMove();
@@ -6631,8 +6783,24 @@ int main(int argc, char** argv) {
         const bool inTestRobot = (screen == Scr::Workshop && ws.tab == WorkshopState::Tab::TestRobot && ws.testActive);
         const bool liveArenaSim = (screen == Scr::Match || inTestRobot);
         const Rectangle testVpRect{18.f, 114.f, sw - 36.f, std::max(320.f, sh - 186.f)};
-        const bool playerControlled = !slots.empty() && slots[0].loaded && !slots[0].isAi && !autoDrive;
-        const bool playerActive = playerControlled && (sim.empty() || !sim[0].eliminated);
+        std::vector<int> humanSlots;
+        int primaryHumanSlot = -1;
+        int aliveHumanCount = 0;
+        if (!autoDrive && !headless) {
+            for (size_t k = 0; k < slots.size(); ++k) {
+                if (slots[k].loaded && ra2::input::isHumanSource(slots[k].inputSource)) {
+                    humanSlots.push_back(static_cast<int>(k));
+                    const bool alive = (k >= sim.size() || !sim[k].eliminated);
+                    if (alive) {
+                        if (primaryHumanSlot < 0) primaryHumanSlot = static_cast<int>(k);
+                        ++aliveHumanCount;
+                    }
+                }
+            }
+        }
+        if (primaryHumanSlot < 0 && !humanSlots.empty()) primaryHumanSlot = humanSlots[0];
+        const bool playerControlled = !humanSlots.empty();
+        const bool playerActive = (aliveHumanCount > 0);
         const bool overRumbleInspect = (screen == Scr::Match && rumbleInspectSlot >= 0 &&
                                         rumbleInspectRect.width > 0.f &&
                                         CheckCollisionPointRec(mouse, rumbleInspectRect));
@@ -6689,9 +6857,12 @@ int main(int argc, char** argv) {
         }
         auto isPlayerBoundKey = [&](int rk) -> bool {
             if (!playerControlled || rk == KEY_NULL) return false;
-            for (const BotControl& ctl : slots[0].bot.controls) {
-                for (int sc : ctl.keys) {
-                    if (diToRaylib(sc) == rk) return true;
+            for (int hs : humanSlots) {
+                if (slots[hs].inputSource != ra2::input::InputSource::Keyboard) continue;
+                for (const BotControl& ctl : slots[hs].bot.controls) {
+                    for (int sc : ctl.keys) {
+                        if (diToRaylib(sc) == rk) return true;
+                    }
                 }
             }
             return false;
@@ -6702,9 +6873,21 @@ int main(int argc, char** argv) {
         if (showOptions) {
             if (IsKeyPressed(KEY_ESCAPE)) cancelOptions();
         } else if (screen == Scr::Match) {
+            bool gpStartPressed = false;
+            bool gpBackPressed = false;
+            bool gpBPressed = false;
+            for (int hs : humanSlots) {
+                const int gi = ra2::input::gamepadIndex(slots[hs].inputSource);
+                if (gi < 0 || gi >= 4 || !gpConnected[gi]) continue;
+                if (curGamepads[gi].btnStart && !prevGamepads[gi].btnStart) gpStartPressed = true;
+                if (curGamepads[gi].btnBack && !prevGamepads[gi].btnBack) gpBackPressed = true;
+                if (curGamepads[gi].btnB && !prevGamepads[gi].btnB) gpBPressed = true;
+            }
             const bool matchModalOpen = (showControls || showPauseMenu);
             if (!playerControlled || matchOver) showControls = false;
-            if (IsKeyPressed(KEY_F1) && playerControlled && !matchOver && !showPauseMenu) showControls = !showControls;
+            if ((IsKeyPressed(KEY_F1) || gpBackPressed) && playerControlled && !matchOver && !showPauseMenu)
+                showControls = !showControls;
+            if (showControls && gpBPressed) showControls = false;
             if (!matchModalOpen) {
                 if (IsKeyPressed(KEY_H)) hudMode = (hudMode + 1) % 3;
                 if (debugKeyPressed(KEY_M)) showMeshes = !showMeshes;
@@ -6734,15 +6917,31 @@ int main(int argc, char** argv) {
                     timeScaleIdx = std::min(5, timeScaleIdx + 1);
                 if (debugKeyPressed(KEY_BACKSPACE) || debugKeyPressed(KEY_BACKSLASH))
                     timeScaleIdx = 2;
+                if (IsKeyPressed(KEY_F9)) {
+                    splitMode = ra2::split::cycleSplitScreenMode(splitMode, 1);
+                    ra2Cfg.splitScreen = ra2::split::splitScreenModeConfigName(splitMode);
+                    if (humanSlots.size() >= 2) {
+                        showCamToast(TextFormat("Split-Screen: %s", ra2::split::splitScreenModeLabel(splitMode)));
+                    } else {
+                        showCamToast(TextFormat("Split-Screen: %s (needs 2+ players)", ra2::split::splitScreenModeLabel(splitMode)));
+                    }
+                }
+                const bool splitMatchNow = (splitMode != ra2::split::SplitScreenMode::Off &&
+                                            humanSlots.size() >= 2 &&
+                                            matchPhase != MatchPhase::Intro &&
+                                            shot.empty() && !overviewShot && benchSecs <= 0.f);
                 if (IsKeyPressed(KEY_F2)) {
-                    if (playerActive) {
-                        applyFocus(0);
-                        dist = playerOrbitDist(0);
+                    if (splitMatchNow) {
+                        splitCamStyle = ra2::split::SplitCamStyle::Orbit;
+                        showCamToast("Split-Screen Camera: Orbit");
+                    } else if (aliveHumanCount == 1 && primaryHumanSlot >= 0) {
+                        applyFocus(primaryHumanSlot);
+                        dist = playerOrbitDist(primaryHumanSlot);
                         camDistSmooth = dist;
                         showCamToast("Orbit Camera (Player)");
                     } else {
                         applyFocus(-2);
-                        showCamToast("Orbit Camera (All Competitors)");
+                        showCamToast(aliveHumanCount >= 2 ? "Orbit Camera (All Players)" : "Orbit Camera (All Competitors)");
                     }
                 }
                 if (IsKeyPressed(KEY_F3) && !arena.staticCams.empty()) {
@@ -6759,10 +6958,14 @@ int main(int argc, char** argv) {
                     showCamToast(TextFormat("Watch Camera (%d/%zu)", watchCamIdx + 1, arena.watchCams.size()));
                 }
                 if (IsKeyPressed(KEY_F5)) {
-                    if (camMode != CamMode::Driver) {
+                    if (splitMatchNow) {
+                        splitCamStyle = ra2::split::SplitCamStyle::Driver;
+                        for (int v = 0; v < 4; ++v) splitDriverCams[v].resetView();
+                        showCamToast("Split-Screen Camera: Driver");
+                    } else if (camMode != CamMode::Driver) {
                         const int initSlot = (focus >= 0 && focus < static_cast<int>(slots.size()) && slots[focus].loaded)
                                                  ? focus
-                                                 : (playerActive ? 0 : -1);
+                                                 : (playerActive && primaryHumanSlot >= 0 ? primaryHumanSlot : -1);
                         camMode = CamMode::Driver;
                         driverCam.resetView();
                         driverCam.setTarget(initSlot);
@@ -6824,7 +7027,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (IsKeyPressed(KEY_ESCAPE)) {
+            if (IsKeyPressed(KEY_ESCAPE) || gpStartPressed) {
                 if (showControls) showControls = false;
                 else showPauseMenu = !showPauseMenu;
             }
@@ -6888,7 +7091,8 @@ int main(int argc, char** argv) {
                         ws.compEditSyncedIdx = -1;
                     } else if (ws.tab == WorkshopState::Tab::Components && ws.compStyleDropdownOpen) {
                         ws.compStyleDropdownOpen = false;
-        ws.compStripDragging = false;
+                        ws.compStyleScrollDrag = false;
+                        ws.compStripDragging = false;
                     } else if (ws.tab == WorkshopState::Tab::Components && ws.placingActive) {
                         ws.placingActive = false;
                         ws.placeHasCandidate = false;
@@ -7032,9 +7236,15 @@ int main(int argc, char** argv) {
                         if (sim[k].eliminated) sim[k].elimAge += dt;
                     }
                 }
-                if (!headless && liveArenaSim && !slots.empty() && !sim.empty() && slots[0].loaded &&
-                    !slots[0].isAi && (inTestRobot || !autoDrive) && !sim[0].eliminated && (!matchOver || winnerSlot == 0)) {
-                    pollPlayerSwitchInputs(0);
+                if (!headless && liveArenaSim) {
+                    for (size_t k = 0; k < slots.size() && k < sim.size(); ++k) {
+                        if (!slots[k].loaded || sim[k].eliminated || (matchOver && static_cast<int>(k) != winnerSlot)) continue;
+                        if (inTestRobot && k == 0) {
+                            pollPlayerSwitchInputs(0, true);
+                        } else if (!autoDrive && ra2::input::isHumanSource(slots[k].inputSource)) {
+                            pollPlayerSwitchInputs(static_cast<int>(k), false);
+                        }
+                    }
                 }
                 if (doSimStep && liveArenaSim) {
                     if (inTestRobot) {
@@ -7264,9 +7474,19 @@ int main(int argc, char** argv) {
             return hitDist;
         };
 
+        const bool splitActiveEligible = (screen == Scr::Match && !headless &&
+                                          splitMode != ra2::split::SplitScreenMode::Off &&
+                                          humanSlots.size() >= 2 &&
+                                          matchPhase != MatchPhase::Intro &&
+                                          shot.empty() && !overviewShot && benchSecs <= 0.f);
+        const std::vector<ra2::split::ViewportRect> splitVps = splitActiveEligible
+            ? ra2::split::computeSplitViewports(splitMode, static_cast<int>(sw), static_cast<int>(sh), humanSlots)
+            : std::vector<ra2::split::ViewportRect>{};
+        const bool splitActive = !splitVps.empty();
+
         Camera3D cam{};
         cam.projection = CAMERA_PERSPECTIVE;
-        if (liveArenaSim && camMode == CamMode::Static &&
+        if (!splitActive && liveArenaSim && camMode == CamMode::Static &&
             staticCamIdx >= 0 && staticCamIdx < static_cast<int>(arena.staticCams.size())) {
             const auto& sc = arena.staticCams[staticCamIdx];
             cam.position = {sc.pos.x, sc.pos.y, sc.pos.z};
@@ -7276,7 +7496,7 @@ int main(int argc, char** argv) {
             cam.target = {cam.position.x + fwd.x, cam.position.y + fwd.y, cam.position.z + fwd.z};
             cam.up = {sp * sy, cp, -sp * cy};
             cam.fovy = sc.fovDeg;
-        } else if (liveArenaSim && camMode == CamMode::Watch &&
+        } else if (!splitActive && liveArenaSim && camMode == CamMode::Watch &&
                    watchCamIdx >= 0 && watchCamIdx < static_cast<int>(arena.watchCams.size())) {
             const auto& wc = arena.watchCams[watchCamIdx];
             cam.position = {wc.pos.x, wc.pos.y, wc.pos.z};
@@ -7340,7 +7560,7 @@ int main(int argc, char** argv) {
             cam.fovy = watchFovSmooth;
             cam.up = (std::abs(dir.y) > 0.995f) ? Vector3{0, 0, -1} : Vector3{0, 1, 0};
             watchInit = true;
-        } else if (liveArenaSim && camMode == CamMode::Driver) {
+        } else if (!splitActive && liveArenaSim && camMode == CamMode::Driver) {
             fillCamBotsScratch();
             const auto pose = driverCam.update(camBotsScratch, playerControlled, focus, matchPaused ? 0.f : dt,
                                                arena.hasFloorY, arena.floorY, arenaCamRaycast);
@@ -7348,7 +7568,7 @@ int main(int argc, char** argv) {
             cam.target = {pose.target.x, pose.target.y, pose.target.z};
             cam.up = {pose.up.x, pose.up.y, pose.up.z};
             cam.fovy = pose.fovy;
-        } else if (liveArenaSim && camMode == CamMode::Cinematic) {
+        } else if (!splitActive && liveArenaSim && camMode == CamMode::Cinematic) {
             fillCamBotsScratch();
             const float cinDt = matchPaused ? 0.f : (dt * kTimeScales[timeScaleIdx]);
             const auto pose = cinematicCam.update(
@@ -7358,7 +7578,7 @@ int main(int argc, char** argv) {
             cam.target = {pose.target.x, pose.target.y, pose.target.z};
             cam.up = {pose.up.x, pose.up.y, pose.up.z};
             cam.fovy = pose.fovy;
-        } else if (liveArenaSim && camMode == CamMode::Helicopter) {
+        } else if (!splitActive && liveArenaSim && camMode == CamMode::Helicopter) {
             fillCamBotsScratch();
             const float heliDt = matchPaused ? 0.f : (dt * kTimeScales[timeScaleIdx]);
             const auto pose = helicopterCam.update(
@@ -7368,20 +7588,21 @@ int main(int argc, char** argv) {
             cam.target = {pose.target.x, pose.target.y, pose.target.z};
             cam.up = {pose.up.x, pose.up.y, pose.up.z};
             cam.fovy = pose.fovy;
-        } else if (liveArenaSim && camMode == CamMode::Free) {
+        } else if (!splitActive && liveArenaSim && camMode == CamMode::Free) {
             const auto pose = freeCam.pose();
             cam.position = {pose.pos.x, pose.pos.y, pose.pos.z};
             cam.target = {pose.target.x, pose.target.y, pose.target.z};
             cam.up = {pose.up.x, pose.up.y, pose.up.z};
             cam.fovy = pose.fovy;
         } else {
-            Vector3 target = (focus >= 0 && focus < static_cast<int>(slots.size()) && slots[focus].loaded) ? slots[focus].target : overviewTarget;
-            if (physics && focus >= 0 && focus < static_cast<int>(sim.size()) && sim[focus].dropBody != ra2::sim::kInvalidBody) {
-                const auto c = physics->position(sim[focus].dropBody);
+            const int effFocus = splitActive ? -2 : focus;
+            Vector3 target = (effFocus >= 0 && effFocus < static_cast<int>(slots.size()) && slots[effFocus].loaded) ? slots[effFocus].target : overviewTarget;
+            if (physics && effFocus >= 0 && effFocus < static_cast<int>(sim.size()) && sim[effFocus].dropBody != ra2::sim::kInvalidBody) {
+                const auto c = physics->position(sim[effFocus].dropBody);
                 target = {c.x, c.y, c.z};
             }
             bool snapOrbitDist = false;
-            if (focus == -2) {
+            if (effFocus == -2) {
                 std::vector<Vector3>& pts = camPtsScratch;
                 auto collectOrbit = [&](bool inPlayOnly) {
                     pts.clear();
@@ -7507,7 +7728,7 @@ int main(int argc, char** argv) {
             }
         } frustum;
         int frameDrawCalls = 0, frameCulledBots = 0;
-        if (liveArenaSim) {
+        auto updateFrustumForCam = [&](const Camera3D& activeCam, float vpAspect) {
             auto norm3 = [](Vector3 v) {
                 const float l = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
                 return l > 1e-6f ? Vector3{v.x / l, v.y / l, v.z / l} : Vector3{0, 0, -1};
@@ -7515,24 +7736,33 @@ int main(int argc, char** argv) {
             auto cross3 = [](Vector3 a, Vector3 b) {
                 return Vector3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
             };
-            frustum.pos = cam.position;
-            frustum.fwd = norm3({cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z});
-            frustum.right = norm3(cross3(frustum.fwd, cam.up));
+            frustum.pos = activeCam.position;
+            frustum.fwd = norm3({activeCam.target.x - activeCam.position.x,
+                                 activeCam.target.y - activeCam.position.y,
+                                 activeCam.target.z - activeCam.position.z});
+            frustum.right = norm3(cross3(frustum.fwd, activeCam.up));
             frustum.up = cross3(frustum.right, frustum.fwd);
+            frustum.tanHalfV = std::tan(activeCam.fovy * 0.5f * DEG2RAD);
+            frustum.tanHalfH = frustum.tanHalfV * vpAspect;
+            frustum.invCosV = std::sqrt(1.f + frustum.tanHalfV * frustum.tanHalfV);
+            frustum.invCosH = std::sqrt(1.f + frustum.tanHalfH * frustum.tanHalfH);
+        };
+        if (liveArenaSim) {
             const float aspect = inTestRobot
                 ? (testVpRect.width / std::max(1.f, testVpRect.height))
                 : (sw / std::max(1.f, sh));
-            frustum.tanHalfV = std::tan(cam.fovy * 0.5f * DEG2RAD);
-            frustum.tanHalfH = frustum.tanHalfV * aspect;
-            frustum.invCosV = std::sqrt(1.f + frustum.tanHalfV * frustum.tanHalfV);
-            frustum.invCosH = std::sqrt(1.f + frustum.tanHalfH * frustum.tanHalfH);
+            updateFrustumForCam(cam, aspect);
             if (physics) {
                 for (size_t i = 0; i < slots.size() && i < sim.size(); ++i) {
                     auto& st = sim[i];
                     if (!slots[i].loaded || st.dropBody == ra2::sim::kInvalidBody) { st.visible = false; continue; }
-                    const auto dp = physics->position(st.dropBody);
-                    st.visible = frustum.visible({dp.x, dp.y, dp.z}, slots[i].boundRadius);
-                    if (!st.visible) { ++frameCulledBots; continue; }
+                    if (splitActive) {
+                        st.visible = true;
+                    } else {
+                        const auto dp = physics->position(st.dropBody);
+                        st.visible = frustum.visible({dp.x, dp.y, dp.z}, slots[i].boundRadius);
+                        if (!st.visible) { ++frameCulledBots; continue; }
+                    }
                     for (size_t b = 0; b < st.simBodies.size(); ++b) {
                         if (st.simBodies[b] != ra2::sim::kInvalidBody) {
                             bodyPose(st.simBodies[b], st.bodyMatrices[b].data());
@@ -7709,13 +7939,31 @@ int main(int argc, char** argv) {
         audio.update(dt);
         if (benchProf.enabled) benchProf.curAudioMs += benchDeltaMs(tAud0, std::chrono::steady_clock::now());
 
-        auto renderLiveArena3D = [&](const Camera3D& activeCam) {
-            const auto tOp0 = benchProf.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        bool arenaDynMatsUpdated = false;
+        auto updateArenaDynMatsOnce = [&]() {
+            if (arenaDynMatsUpdated) return;
+            arenaDynMatsUpdated = true;
             if (physics && !arenaDynBodies.empty()) {
                 arenaDynMats.resize(arenaDynBodies.size());
                 for (size_t di = 0; di < arenaDynBodies.size(); ++di) {
                     if (arenaDynBodies[di] != ra2::sim::kInvalidBody)
                         bodyPose(arenaDynBodies[di], arenaDynMats[di].data());
+                }
+            }
+        };
+        auto renderLiveArena3D = [&](const Camera3D& activeCam, float vpAspectOverride = -1.f) {
+            const auto tOp0 = benchProf.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            updateArenaDynMatsOnce();
+            if (vpAspectOverride > 0.f) {
+                updateFrustumForCam(activeCam, vpAspectOverride);
+                if (physics) {
+                    for (size_t i = 0; i < slots.size() && i < sim.size(); ++i) {
+                        auto& st = sim[i];
+                        if (!slots[i].loaded || st.dropBody == ra2::sim::kInvalidBody) { st.visible = false; continue; }
+                        const auto dp = physics->position(st.dropBody);
+                        st.visible = frustum.visible({dp.x, dp.y, dp.z}, slots[i].boundRadius);
+                        if (!st.visible) ++frameCulledBots;
+                    }
                 }
             }
             ClearBackground(Color{28, 32, 40, 255});
@@ -8322,52 +8570,189 @@ int main(int argc, char** argv) {
             }
         };
 
+        auto drawDamagePopupsForCam = [&](const Camera3D& activeCam, float vpW, float vpH) {
+            if (headless || !ra2Cfg.statusMessages || dmgPopups.popups.empty()) return;
+            const bool isRumbleScale = (matchType == MatchType::Rumble || slots.size() > 8);
+            const Vector3 cDiff{activeCam.target.x - activeCam.position.x,
+                                activeCam.target.y - activeCam.position.y,
+                                activeCam.target.z - activeCam.position.z};
+            const float cLen = std::max(1e-5f, std::sqrt(cDiff.x * cDiff.x + cDiff.y * cDiff.y + cDiff.z * cDiff.z));
+            const Vec3 camFwd{cDiff.x / cLen, cDiff.y / cLen, cDiff.z / cLen};
+            for (const auto& dp : dmgPopups.popups) {
+                const float fwdDot = (dp.x - activeCam.position.x) * camFwd.x +
+                                     (dp.y - activeCam.position.y) * camFwd.y +
+                                     (dp.z - activeCam.position.z) * camFwd.z;
+                if (fwdDot <= 0.2f) continue;
+                const Vector2 sp = GetWorldToScreenEx({dp.x, dp.y, dp.z}, activeCam,
+                                                      static_cast<int>(vpW), static_cast<int>(vpH));
+                if (sp.x < -40.f || sp.x > vpW + 40.f || sp.y < -40.f || sp.y > vpH + 40.f) continue;
+
+                if (dp.fromArena && dp.amount <= ra2::combat::kMinDamageThreshold) continue;
+                const float t = std::clamp(dp.age / std::max(1e-4f, dp.life), 0.f, 1.f);
+                float fade = (t < 0.55f) ? 1.f : std::clamp((1.f - t) / 0.45f, 0.f, 1.f);
+                if (isRumbleScale && !dp.fromArena) {
+                    fade *= std::clamp(0.12f + 0.88f * ((dp.amount - 10.f) / 490.f), 0.12f, 1.0f);
+                }
+                const unsigned char a = static_cast<unsigned char>(fade * 255.f);
+                const unsigned char oa = static_cast<unsigned char>(fade * 220.f);
+                if (a == 0) continue;
+
+                const int val = static_cast<int>(std::round(dp.amount));
+                const char* txt = dp.isCrit ? TextFormat("%d!", val) : TextFormat("%d", val);
+                const int fs = dp.isCrit ? 24 : ((dp.amount >= 100.f || dp.isBreak) ? 22 : 18);
+                const Color col = dp.fromArena
+                                ? (dp.isCrit ? Color{255, 45, 40, a} : Color{255, 70, 60, a})
+                                : (dp.isCrit || dp.amount >= 100.f || dp.isBreak
+                                       ? Color{110, 255, 125, a}
+                                       : Color{80, 235, 100, a});
+                const int tx = static_cast<int>(sp.x) - MeasureText(txt, fs) / 2;
+                const int ty = static_cast<int>(sp.y) - fs / 2;
+                const Color outCol{0, 0, 0, oa};
+                DrawText(txt, tx - 1, ty, fs, outCol);
+                DrawText(txt, tx + 1, ty, fs, outCol);
+                DrawText(txt, tx, ty - 1, fs, outCol);
+                DrawText(txt, tx, ty + 1, fs, outCol);
+                DrawText(txt, tx, ty, fs, col);
+            }
+        };
+        auto computeSplitViewportCam = [&](int vpIdx, const ra2::split::ViewportRect& vp) -> Camera3D {
+            if (vp.isOverview || vp.botSlot < 0 || vp.botSlot >= static_cast<int>(slots.size()) ||
+                !slots[vp.botSlot].loaded || (vp.botSlot < static_cast<int>(sim.size()) && sim[vp.botSlot].eliminated)) {
+                return cam;
+            }
+            if (splitCamStyle == ra2::split::SplitCamStyle::Driver && vpIdx >= 0 && vpIdx < 4) {
+                splitDriverCams[vpIdx].targetSlot = vp.botSlot;
+                const auto pose = splitDriverCams[vpIdx].update(
+                    camBotsScratch, true, vp.botSlot, matchPaused ? 0.f : dt,
+                    arena.hasFloorY, arena.floorY, arenaCamRaycast);
+                Camera3D c{};
+                c.projection = CAMERA_PERSPECTIVE;
+                c.position = {pose.pos.x, pose.pos.y, pose.pos.z};
+                c.target = {pose.target.x, pose.target.y, pose.target.z};
+                c.up = {pose.up.x, pose.up.y, pose.up.z};
+                c.fovy = pose.fovy;
+                return c;
+            }
+            Vector3 tgt = slots[vp.botSlot].target;
+            if (physics && vp.botSlot < static_cast<int>(sim.size()) && sim[vp.botSlot].dropBody != ra2::sim::kInvalidBody) {
+                const auto p = physics->position(sim[vp.botSlot].dropBody);
+                tgt = {p.x, p.y, p.z};
+            }
+            const float yr = yaw * DEG2RAD, pr = pitch * DEG2RAD;
+            const Vector3 rayDir{std::cos(pr) * std::sin(yr), std::sin(pr), std::cos(pr) * std::cos(yr)};
+            const float wantDist = playerOrbitDist(vp.botSlot);
+            float effDist = wantDist;
+            if (!arena.camTris.empty()) {
+                const float hitDist = raycastCamMeshes(arena, {tgt.x, tgt.y + 0.15f, tgt.z}, rayDir, wantDist, false);
+                const float clamped = (hitDist < wantDist) ? std::max(0.8f, hitDist - 0.35f) : wantDist;
+                if (vpIdx >= 0 && vpIdx < 4) {
+                    const float rate = (clamped < splitOrbitDistSmooth[vpIdx]) ? 10.f : 4.5f;
+                    splitOrbitDistSmooth[vpIdx] += (clamped - splitOrbitDistSmooth[vpIdx]) * (1.f - std::exp(-rate * dt));
+                    effDist = splitOrbitDistSmooth[vpIdx];
+                } else {
+                    effDist = clamped;
+                }
+            }
+            Camera3D c{};
+            c.projection = CAMERA_PERSPECTIVE;
+            c.target = tgt;
+            c.position = {tgt.x + rayDir.x * effDist, tgt.y + rayDir.y * effDist, tgt.z + rayDir.z * effDist};
+            c.up = {0, 1, 0};
+            c.fovy = 45.f;
+            return c;
+        };
+
         BeginDrawing();
         if (screen == Scr::Match) {
-            renderLiveArena3D(cam);
-            if (benchProf.enabled) {
-                benchHudT0 = std::chrono::steady_clock::now();
-                benchHudStarted = true;
-            }
-            if (!headless && ra2Cfg.statusMessages && !dmgPopups.popups.empty()) {
-                const bool isRumbleScale = (matchType == MatchType::Rumble || slots.size() > 8);
-                const Vector3 cDiff{cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
-                const float cLen = std::max(1e-5f, std::sqrt(cDiff.x * cDiff.x + cDiff.y * cDiff.y + cDiff.z * cDiff.z));
-                const Vec3 camFwd{cDiff.x / cLen, cDiff.y / cLen, cDiff.z / cLen};
-                for (const auto& dp : dmgPopups.popups) {
-                    const float fwdDot = (dp.x - cam.position.x) * camFwd.x +
-                                         (dp.y - cam.position.y) * camFwd.y +
-                                         (dp.z - cam.position.z) * camFwd.z;
-                    if (fwdDot <= 0.2f) continue;
-                    const Vector2 sp = GetWorldToScreen({dp.x, dp.y, dp.z}, cam);
-                    if (sp.x < -40.f || sp.x > sw + 40.f || sp.y < -40.f || sp.y > sh + 40.f) continue;
-
-                    if (dp.fromArena && dp.amount <= ra2::combat::kMinDamageThreshold) continue;
-                    const float t = std::clamp(dp.age / std::max(1e-4f, dp.life), 0.f, 1.f);
-                    float fade = (t < 0.55f) ? 1.f : std::clamp((1.f - t) / 0.45f, 0.f, 1.f);
-                    if (isRumbleScale && !dp.fromArena) {
-                        fade *= std::clamp(0.12f + 0.88f * ((dp.amount - 10.f) / 490.f), 0.12f, 1.0f);
+            if (!splitActive) {
+                unloadSplitRts();
+                renderLiveArena3D(cam);
+                if (benchProf.enabled) {
+                    benchHudT0 = std::chrono::steady_clock::now();
+                    benchHudStarted = true;
+                }
+                drawDamagePopupsForCam(cam, sw, sh);
+            } else {
+                fillCamBotsScratch();
+                updateArenaDynMatsOnce();
+                for (int v = 0; v < static_cast<int>(splitVps.size()) && v < 4; ++v) {
+                    const auto& vp = splitVps[v];
+                    if (!splitRts[v].id || splitRtW[v] != vp.w || splitRtH[v] != vp.h) {
+                        if (splitRts[v].id) UnloadRenderTexture(splitRts[v]);
+                        splitRts[v] = LoadRenderTexture(vp.w, vp.h);
+                        splitRtW[v] = vp.w;
+                        splitRtH[v] = vp.h;
                     }
-                    const unsigned char a = static_cast<unsigned char>(fade * 255.f);
-                    const unsigned char oa = static_cast<unsigned char>(fade * 220.f);
-                    if (a == 0) continue;
+                    const Camera3D vpCam = computeSplitViewportCam(v, vp);
+                    BeginTextureMode(splitRts[v]);
+                    renderLiveArena3D(vpCam, static_cast<float>(vp.w) / std::max(1.f, static_cast<float>(vp.h)));
+                    drawDamagePopupsForCam(vpCam, static_cast<float>(vp.w), static_cast<float>(vp.h));
+                    EndTextureMode();
+                }
+                if (benchProf.enabled) {
+                    benchHudT0 = std::chrono::steady_clock::now();
+                    benchHudStarted = true;
+                }
+                ClearBackground(BLACK);
+                int loadedCountSplit = 0;
+                for (const Slot& sl : slots) if (sl.loaded) ++loadedCountSplit;
+                const bool showSplitMeters = (matchType != MatchType::Rumble && loadedCountSplit > 0 && loadedCountSplit <= 4);
+                for (int v = 0; v < static_cast<int>(splitVps.size()) && v < 4; ++v) {
+                    const auto& vp = splitVps[v];
+                    const Rectangle dst{static_cast<float>(vp.x), static_cast<float>(vp.y),
+                                        static_cast<float>(vp.w), static_cast<float>(vp.h)};
+                    DrawTexturePro(splitRts[v].texture,
+                                   {0.f, 0.f, static_cast<float>(vp.w), -static_cast<float>(vp.h)},
+                                   dst, {0.f, 0.f}, 0.f, WHITE);
+                    const Color borderCol = vp.isOverview ? Color{190, 165, 70, 235} : playerAccentColor(vp.botSlot);
+                    DrawRectangleLinesEx(dst, 2.f, Color{14, 16, 20, 255});
+                    DrawRectangle(vp.x, vp.y, vp.w, 3, borderCol);
 
-                    const int val = static_cast<int>(std::round(dp.amount));
-                    const char* txt = dp.isCrit ? TextFormat("%d!", val) : TextFormat("%d", val);
-                    const int fs = dp.isCrit ? 24 : ((dp.amount >= 100.f || dp.isBreak) ? 22 : 18);
-                    const Color col = dp.fromArena
-                                    ? (dp.isCrit ? Color{255, 45, 40, a} : Color{255, 70, 60, a})
-                                    : (dp.isCrit || dp.amount >= 100.f || dp.isBreak
-                                           ? Color{110, 255, 125, a}
-                                           : Color{80, 235, 100, a});
-                    const int tx = static_cast<int>(sp.x) - MeasureText(txt, fs) / 2;
-                    const int ty = static_cast<int>(sp.y) - fs / 2;
-                    const Color outCol{0, 0, 0, oa};
-                    DrawText(txt, tx - 1, ty, fs, outCol);
-                    DrawText(txt, tx + 1, ty, fs, outCol);
-                    DrawText(txt, tx, ty - 1, fs, outCol);
-                    DrawText(txt, tx, ty + 1, fs, outCol);
-                    DrawText(txt, tx, ty, fs, col);
+                    if (!vp.isOverview && vp.botSlot >= 0 && vp.botSlot < static_cast<int>(slots.size()) &&
+                        vp.botSlot < static_cast<int>(sim.size()) && slots[vp.botSlot].loaded) {
+                        const bool isOut = sim[vp.botSlot].eliminated;
+                        const char* pTag = isOut
+                            ? TextFormat("P%d [%s] - ELIMINATED (SPECTATING)", vp.playerNum,
+                                         ra2::input::inputSourceShortLabel(slots[vp.botSlot].inputSource))
+                            : TextFormat("P%d [%s]  %s", vp.playerNum,
+                                         ra2::input::inputSourceShortLabel(slots[vp.botSlot].inputSource),
+                                         splitCamStyle == ra2::split::SplitCamStyle::Driver ? "DRIVER" : "ORBIT");
+                        const int tw = MeasureText(pTag, 12);
+                        const Rectangle pill{static_cast<float>(vp.x + 8), static_cast<float>(vp.y + 9),
+                                             static_cast<float>(tw + 12), 18.f};
+                        DrawRectangleRec(pill, Color{14, 18, 24, 215});
+                        DrawRectangleLinesEx(pill, 1.f, isOut ? RED : borderCol);
+                        DrawText(pTag, vp.x + 14, vp.y + 12, 12, isOut ? RED : borderCol);
+
+                        if (showSplitMeters && texStatusMeter.id) {
+                            const float smScale = std::clamp(vp.h / 420.f, 0.72f, 1.15f);
+                            const float smW = statusLayout.width * smScale;
+                            const auto pwr = physics ? physics->botPowerStatus(vp.botSlot)
+                                                     : ra2::sim::PhysicsWorld::BotPowerStatus{};
+                            const float eFrac = (pwr.hasBattery && pwr.elecMaxCharge > 0.f)
+                                                    ? std::clamp(pwr.elecCharge / pwr.elecMaxCharge, 0.f, 1.f)
+                                                    : 0.f;
+                            const float aFrac = (pwr.hasAirTank && pwr.airMaxCharge > 0.f)
+                                                    ? std::clamp(pwr.airCharge / pwr.airMaxCharge, 0.f, 1.f)
+                                                    : 0.f;
+                            const int cardPts = (matchType == MatchType::KingOfTheHill)
+                                                    ? sim[vp.botSlot].kothPoints
+                                                    : sim[vp.botSlot].combat.matchPoints();
+                            const Texture2D& tagTex = elimTagFor(sim[vp.botSlot]);
+                            drawStatusMeterCard(std::floor(vp.x + vp.w - smW - 8.f),
+                                                std::floor(static_cast<float>(vp.y + 8)),
+                                                smScale, slots[vp.botSlot].bot.name, TextFormat("%d", cardPts),
+                                                eFrac, aFrac, &sim[vp.botSlot].combat, isOut, isOut ? &tagTex : nullptr);
+                        }
+                    } else {
+                        const char* ovTag = "ARENA OVERVIEW";
+                        const int tw = MeasureText(ovTag, 12);
+                        const Rectangle pill{static_cast<float>(vp.x + 8), static_cast<float>(vp.y + 9),
+                                             static_cast<float>(tw + 12), 18.f};
+                        DrawRectangleRec(pill, Color{14, 18, 24, 215});
+                        DrawRectangleLinesEx(pill, 1.f, GOLD);
+                        DrawText(ovTag, vp.x + 14, vp.y + 12, 12, GOLD);
+                    }
                 }
             }
         } else {
@@ -8723,6 +9108,31 @@ int main(int argc, char** argv) {
                     matchType == MatchType::KingOfTheHill ? "KING OF THE HILL" :
                     matchType == MatchType::Annihilator ? "ANNIHILATOR (6 Competitors - 5 Rounds)" : "RUMBLE (Unlimited)";
                 drawTextOutlined(modeTitle, static_cast<int>(box.x + padX), static_cast<int>(topBarY + 4.f), 17, GOLD);
+                {
+                    int nGpConn = 0;
+                    int firstGp = -1;
+                    for (int g = 0; g < 4; ++g) {
+                        if (gpConnected[g]) {
+                            ++nGpConn;
+                            if (firstGp < 0) firstGp = g;
+                        }
+                    }
+                    if (nGpConn > 0 && matchType != MatchType::Rumble && matchType != MatchType::Tabletop) {
+                        const float titleW = static_cast<float>(MeasureText(modeTitle, 17));
+                        const float gpX = box.x + padX + titleW + 18.f;
+                        const float maxGpW = (box.x + box.width - 242.f) - gpX;
+                        if (maxGpW > 120.f) {
+                            std::string gpTxt = (nGpConn == 1)
+                                ? ("Pad: " + gpNames[firstGp])
+                                : TextFormat("Pads: %d connected", nGpConn);
+                            drawTextOutlined(fitText(gpTxt, static_cast<int>(maxGpW), 14).c_str(),
+                                             static_cast<int>(gpX), static_cast<int>(topBarY + 6.f), 14, Color{110, 235, 130, 255});
+                        }
+                    } else if (nGpConn > 0 && (matchType == MatchType::Rumble || matchType == MatchType::Tabletop)) {
+                        drawTextOutlined(TextFormat("Pads: %d", nGpConn),
+                                         static_cast<int>(box.x + box.width - 302.f), static_cast<int>(topBarY + 6.f), 13, Color{110, 235, 130, 255});
+                    }
+                }
                 if (matchType == MatchType::Rumble || matchType == MatchType::Tabletop) {
                     const Rectangle sr{box.x + 210.f, topBarY + 2.f, 180.f, 24.f};
                     if (uiIntSlider(sr, rumbleCount, 2, maxRumbleSpawns, activeSliderId, 2, texSlider)) {
@@ -8807,11 +9217,21 @@ int main(int argc, char** argv) {
                                 s.team = 1 - s.team;
                             hx += 60.f;
                         }
-                        if (i == 0) {
-                            const Rectangle hBtn{card.x + card.width - 66.f, card.y + 4.f, 58.f, 18.f};
-                            if (uiRa2Button(hBtn, s.isAi ? "AI" : "PLAYER", !s.isAi, CheckCollisionPointRec(mouse, sView), 11)) {
-                                s.isAi = !s.isAi;
-                                slot0Ai = s.isAi;
+                        if (i < 4) {
+                            const Rectangle hBtn{card.x + card.width - 62.f, card.y + 4.f, 54.f, 18.f};
+                            const bool inSView = CheckCollisionPointRec(mouse, sView);
+                            const char* srcLbl = ra2::input::inputSourceShortLabel(s.inputSource);
+                            const bool isHum = ra2::input::isHumanSource(s.inputSource);
+                            const bool clickedL = uiRa2Button(hBtn, srcLbl, isHum, inSView, 11);
+                            const bool clickedR = !gUiInputBlocked && inSView && CheckCollisionPointRec(mouse, hBtn) && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+                            if (isHum) {
+                                DrawRectangleLinesEx(hBtn, 1.5f, playerAccentColor(static_cast<int>(i)));
+                            }
+                            if (clickedL || clickedR) {
+                                const int dir = clickedR ? -1 : 1;
+                                const auto nextSrc = ra2::input::cycleInputSource(s.inputSource, dir, gpConnected);
+                                assignSlotInputSource(static_cast<int>(i), nextSrc);
+                                slot0Ai = slots[0].isAi;
                             }
                         }
                         const float tSz = std::min(112.f, cardW - 24.f);
@@ -8891,13 +9311,23 @@ int main(int argc, char** argv) {
                                 s.team = 1 - s.team;
                             infoX += 86.f;
                         }
-                        if (i == 0) {
-                            const Rectangle hBtn{infoX, row.y + 6.f, 68.f, 20.f};
-                            if (uiRa2Button(hBtn, s.isAi ? "AI" : "PLAYER", !s.isAi, true, 12)) {
-                                s.isAi = !s.isAi;
-                                slot0Ai = s.isAi;
+                        if (i < 4) {
+                            const Rectangle hBtn{infoX, row.y + 6.f, 64.f, 20.f};
+                            const bool inSView = CheckCollisionPointRec(mouse, sView);
+                            const char* srcLbl = ra2::input::inputSourceShortLabel(s.inputSource);
+                            const bool isHum = ra2::input::isHumanSource(s.inputSource);
+                            const bool clickedL = uiRa2Button(hBtn, srcLbl, isHum, inSView, 12);
+                            const bool clickedR = !gUiInputBlocked && inSView && CheckCollisionPointRec(mouse, hBtn) && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+                            if (isHum) {
+                                DrawRectangleLinesEx(hBtn, 1.5f, playerAccentColor(static_cast<int>(i)));
                             }
-                            infoX += 76.f;
+                            if (clickedL || clickedR) {
+                                const int dir = clickedR ? -1 : 1;
+                                const auto nextSrc = ra2::input::cycleInputSource(s.inputSource, dir, gpConnected);
+                                assignSlotInputSource(static_cast<int>(i), nextSrc);
+                                slot0Ai = slots[0].isAi;
+                            }
+                            infoX += 72.f;
                         }
                         std::string bInfo = (s.mode == 0 || s.path.empty())
                             ? "(empty)"
@@ -9058,6 +9488,17 @@ int main(int argc, char** argv) {
 
             bool anyBot = false;
             for (const Slot& s : slots) if (s.mode != 0 && !s.path.empty()) { anyBot = true; break; }
+            {
+                const Rectangle splitBtn{sw - marginX - 286.f, sh - 80.f, 168.f, 28.f};
+                const char* splitLbl = TextFormat("Split: %s", ra2::split::splitScreenModeLabel(splitMode));
+                const bool sClickL = uiRa2Button(splitBtn, splitLbl, splitMode != ra2::split::SplitScreenMode::Off, true, 14);
+                const bool sClickR = !gUiInputBlocked && CheckCollisionPointRec(mouse, splitBtn) && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+                if (sClickL || sClickR) {
+                    splitMode = ra2::split::cycleSplitScreenMode(splitMode, sClickR ? -1 : 1);
+                    ra2Cfg.splitScreen = ra2::split::splitScreenModeConfigName(splitMode);
+                    ra2::saveRA2ConfigFile(cfgPath, ra2Cfg);
+                }
+            }
             if (uiRa2Button({sw - marginX - 110.f, sh - 80.f, 110.f, 28.f}, "Start Game", false, anyBot, 16)) {
                 clampRumbleSlots();
                 if (matchType == MatchType::Annihilator) {
@@ -9336,7 +9777,7 @@ int main(int argc, char** argv) {
             if (bnav == 0) openOptions(false);
             if (bnav == 1) beginMenuTransition([&]() { screen = Scr::Main; teamModal = TeamModalMode::None; activeTextInputId = -1; });
         } else if (screen == Scr::Workshop) {
-            if (ws.tab != WorkshopState::Tab::Wiring) stopWorkshopWiringAudio();
+            if (ws.tab == WorkshopState::Tab::TestRobot || ws.testActive) stopWorkshopWiringAudio();
             const float wsAngleStep = ws.angleLock10 ? ra2::chassis::kAngleLockStepDeg : ra2::chassis::kFreeAngleStepDeg;
             const bool wsPrevBlocked = gUiInputBlocked;
             if (ws.confirmClearCompsModal || ws.confirmAutoWireModal || ws.wireCtrlModalOpen || ws.wireConnModalOpen ||
@@ -9395,6 +9836,8 @@ int main(int argc, char** argv) {
                     activeTextInputId = -1;
                     ws.chassisSub = WorkshopState::ChassisSub::Main;
                     ws.compStyleDropdownOpen = false;
+                    ws.compStyleScroll = 0.f;
+                    ws.compStyleScrollDrag = false;
                     ws.compStripDragging = false;
                     ws.placingActive = false;
                     ws.placeHasPos = false;
@@ -9407,16 +9850,18 @@ int main(int argc, char** argv) {
                     ws.wireDragging = false;
                     ws.wireDragFromIdx = -1;
                     ws.wireHoverComp = -1;
-                    ws.wirePreviewSwitch.clear();
-                    ws.wirePreviewSignals.clear();
-                    ws.wirePreviewPose.reset();
                     ws.paintEffectDropOpen = false;
                     ws.paintHoverPanel = -1;
                     if (ws.paintPreviewActive) {
                         uploadPaintCanvasToGpu(ws.paintCanvas);
                         ws.paintPreviewActive = false;
                     }
-                    stopWorkshopWiringAudio();
+                    if (ti == 5) {
+                        ws.wirePreviewSwitch.clear();
+                        ws.wirePreviewSignals.clear();
+                        ws.wirePreviewPose.reset();
+                        stopWorkshopWiringAudio();
+                    }
                     if (ws.burstPreviewEnd) {
                         ws.burstPreviewEnd = false;
                         rebuildWorkshopGpuFromBot(false);
@@ -9527,10 +9972,14 @@ int main(int argc, char** argv) {
                                         sim.empty() ? nullptr : &sim[0].combat, false, nullptr);
                 }
 
-                // Subtle bottom-left camera hint (+ notice if no controls wired).
+                // Subtle bottom-left camera hint (+ notice if no controls wired / gamepad active).
                 const float hintY = testVpRect.y + testVpRect.height - 20.f;
                 drawTextOutlined("Drag: Orbit  |  Wheel: Zoom",
                                  static_cast<int>(testVpRect.x + 12.f), static_cast<int>(hintY), 12, Color{220, 224, 232, 230});
+                if (gpConnected[0]) {
+                    drawTextOutlined("Gamepad 1 active (LS drive, RT/A/X weapons)",
+                                     static_cast<int>(testVpRect.x + 190.f), static_cast<int>(hintY), 12, Color{110, 235, 130, 255});
+                }
                 if (ws.loadedBot.controls.empty()) {
                     drawTextOutlined("No controls wired - open the Wiring tab to bind keys.",
                                      static_cast<int>(testVpRect.x + 12.f), static_cast<int>(hintY - 18.f), 13, GOLD);
@@ -9673,18 +10122,179 @@ int main(int argc, char** argv) {
                 outV = {ax.y * outU.z - ax.z * outU.y, ax.z * outU.x - ax.x * outU.z, ax.x * outU.y - ax.y * outU.x};
             };
 
+            const bool inChassis2d = (ws.tab == WorkshopState::Tab::Chassis &&
+                                      (ws.chassisSub == WorkshopState::ChassisSub::Structure1 ||
+                                       ws.chassisSub == WorkshopState::ChassisSub::Structure2));
+            const bool allowLivePreviewActuation = (ws.hasGeometry && !ws.testActive && !inChassis2d);
+            std::vector<ra2::Mat4> wireBodyDelta, wireMovingDelta;
+            std::vector<std::vector<ra2::Mat4>> wireHubDelta;
+            if (allowLivePreviewActuation) {
+                ws.wirePreviewSignals.clear();
+                const bool wsCtrlHeld = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+                auto isWorkshopKeyBusy = [&](int rk) -> bool {
+                    if (inComponentsTab && ws.placingActive) {
+                        if (rk == KEY_Q || rk == KEY_E || rk == KEY_R || rk == KEY_F ||
+                            rk == KEY_LEFT || rk == KEY_RIGHT || rk == KEY_UP || rk == KEY_DOWN) return true;
+                    }
+                    if (inPaintShopTab && ws.paintEffect == ra2::paint::PaintEffect::Decals) {
+                        if (rk == KEY_Q || rk == KEY_E) return true;
+                    }
+                    return false;
+                };
+                if (!gUiInputBlocked && !ws.wireCtrlModalOpen && !ws.wireConnModalOpen &&
+                    !ws.paintExportModalOpen && !ws.paintImportModalOpen &&
+                    activeTextInputId < 0 && !wsCtrlHeld) {
+                    for (const BotControl& c : ws.loadedBot.controls) {
+                        const int key = ra2::wiring::controlSignalKey(c.kind[0], c.kind[1]);
+                        if (c.kind[2] == ra2::wiring::kCtrlSwitch) {
+                            if (!c.keys.empty() && c.keys[0] > 0) {
+                                const int rk = diToRaylib(c.keys[0]);
+                                if (rk != KEY_NULL && !isWorkshopKeyBusy(rk) && IsKeyPressed(rk)) {
+                                    ws.wirePreviewSwitch[key] = !ws.wirePreviewSwitch[key];
+                                }
+                            }
+                            ws.wirePreviewSignals[key] = ws.wirePreviewSwitch[key] ? 1.f : 0.f;
+                        } else if (c.kind[2] == ra2::wiring::kCtrlAnalog) {
+                            const int rp = c.keys.size() > 0 && c.keys[0] > 0 ? diToRaylib(c.keys[0]) : KEY_NULL;
+                            const int rn = c.keys.size() > 1 && c.keys[1] > 0 ? diToRaylib(c.keys[1]) : KEY_NULL;
+                            const bool pDown = rp != KEY_NULL && !isWorkshopKeyBusy(rp) && IsKeyDown(rp);
+                            const bool nDown = rn != KEY_NULL && !isWorkshopKeyBusy(rn) && IsKeyDown(rn);
+                            ws.wirePreviewSignals[key] = (pDown ? 1.f : 0.f) - (nDown ? 1.f : 0.f);
+                        } else {
+                            const int rb = !c.keys.empty() && c.keys[0] > 0 ? diToRaylib(c.keys[0]) : KEY_NULL;
+                            const bool bDown = rb != KEY_NULL && !isWorkshopKeyBusy(rb) && IsKeyDown(rb);
+                            ws.wirePreviewSignals[key] = bDown ? 1.f : 0.f;
+                        }
+                    }
+                }
+                ws.wirePreviewPose.step(ws.loadedBot, ws.assembled, catalog, ws.wirePreviewSignals, dt);
+                ws.wirePreviewPose.computePartDeltas(ws.loadedBot, ws.assembled, catalog,
+                                                     wireBodyDelta, wireMovingDelta, wireHubDelta);
+                // Live motor loops & burst-fire SFX matching in-game audio (no power drain / collisions).
+                if (!headless && audio.isEnabled() && audio.effectiveSfxGain() > 1e-4f &&
+                    !gUiInputBlocked && !ws.wireCtrlModalOpen && !ws.wireConnModalOpen &&
+                    !ws.paintExportModalOpen && !ws.paintImportModalOpen && !showOptions) {
+                    for (size_t ci = 1; ci < ws.loadedBot.components.size(); ++ci) {
+                        if (ci < ws.wirePreviewPose.justFired.size() && ws.wirePreviewPose.justFired[ci]) {
+                            const ComponentStats* fst = catalog.statsFor(ws.loadedBot.components[ci].file);
+                            if (fst && !fst->fireSound.empty()) {
+                                audio.play2D(fst->fireSound, 0.78f, 0.98f, ra2::audio::AudioBus::Sfx);
+                            }
+                        }
+                    }
+                    struct WireGrp {
+                        bool isWeapon = false;
+                        std::string clip;
+                        float omega = 0.f;
+                        bool commanded = false;
+                        float ratedGain = 14.f;
+                        float ratedSpeed = 24.f;
+                    };
+                    std::vector<WireGrp> groups;
+                    for (size_t ci = 1; ci < ws.loadedBot.components.size(); ++ci) {
+                        const BotComponent& bc = ws.loadedBot.components[ci];
+                        if (bc.type != "SpinMotor" && bc.type != "ServoMotor" && bc.type != "Steering") continue;
+                        const ComponentStats* mst = catalog.statsFor(bc.file);
+                        if (!mst || mst->motorSound.empty()) continue;
+                        const bool isWpn = (bc.type != "Steering") &&
+                                           !(ci < ws.wirePreviewPose.isWheelDrive.size() && ws.wirePreviewPose.isWheelDrive[ci]);
+                        const float omega = (bc.type == "Steering")
+                            ? ((ci < ws.wirePreviewPose.rollVel.size()) ? std::fabs(ws.wirePreviewPose.rollVel[ci]) : 0.f)
+                            : ((ci < ws.wirePreviewPose.angVel.size()) ? std::fabs(ws.wirePreviewPose.angVel[ci]) : 0.f);
+                        const bool cmd = (ci < ws.wirePreviewPose.commandedThrottle.size() &&
+                                          ws.wirePreviewPose.commandedThrottle[ci] > 0.05f);
+                        const float rg = (mst->gain > 0.f) ? mst->gain : 14.f;
+                        float ratedSpd = 28.f;
+                        if (bc.type != "Steering") {
+                            const float rawSpd = (mst->speed > 0.f) ? mst->speed : (bc.type == "ServoMotor" ? 8.f : 24.f);
+                            const bool isLim = (ci < ws.wirePreviewPose.hingeLimited.size() && ws.wirePreviewPose.hingeLimited[ci]);
+                            ratedSpd = (!isWpn || bc.type == "ServoMotor" || isLim)
+                                ? rawSpd
+                                : ra2::sim::ra2EffectiveSpinSpeed(rawSpd);
+                        }
+                        WireGrp* grp = nullptr;
+                        for (WireGrp& g : groups) {
+                            if (g.isWeapon == isWpn && g.clip == mst->motorSound) { grp = &g; break; }
+                        }
+                        if (!grp) {
+                            groups.push_back({isWpn, mst->motorSound, omega, cmd, rg, ratedSpd});
+                        } else {
+                            grp->commanded = grp->commanded || cmd;
+                            const float curRatio = omega / std::max(1.f, ratedSpd);
+                            const float grpRatio = grp->omega / std::max(1.f, grp->ratedSpeed);
+                            if (curRatio >= grpRatio) {
+                                grp->omega = omega;
+                                grp->ratedSpeed = ratedSpd;
+                                grp->ratedGain = std::max(grp->ratedGain, rg);
+                            }
+                        }
+                    }
+                    std::vector<bool> matched(ws.wireMotorVoices.size(), false);
+                    const float cdt = std::clamp(dt, 0.001f, 0.1f);
+                    const float alpha = 1.f - std::exp(-cdt / 0.055f);
+                    for (const WireGrp& grp : groups) {
+                        const ra2::audio::MotorAudioParams mp =
+                            ra2::audio::computeMotorAudio(grp.omega, 1.0f, grp.commanded, grp.isWeapon, grp.ratedGain, grp.ratedSpeed);
+                        if (!mp.active) continue;
+                        int vi = -1;
+                        for (size_t i = 0; i < ws.wireMotorVoices.size(); ++i) {
+                            if (!matched[i] && ws.wireMotorVoices[i].isWeapon == grp.isWeapon &&
+                                ws.wireMotorVoices[i].clip == grp.clip) {
+                                vi = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        if (vi < 0) {
+                            const auto lid = audio.createLoop(grp.clip, 0.f, ra2::audio::AudioBus::Sfx);
+                            if (lid == ra2::audio::AudioEngine::kInvalidLoop) continue;
+                            ws.wireMotorVoices.push_back({grp.isWeapon, grp.clip, lid, mp.volume, mp.pitch});
+                            matched.push_back(true);
+                            audio.setLoopState(lid, true, mp.volume, mp.pitch, 0.5f);
+                        } else {
+                            matched[static_cast<size_t>(vi)] = true;
+                            auto& v = ws.wireMotorVoices[static_cast<size_t>(vi)];
+                            v.curVol += (mp.volume - v.curVol) * alpha;
+                            v.curPitch += (mp.pitch - v.curPitch) * alpha;
+                            audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, 0.5f);
+                        }
+                    }
+                    for (size_t i = 0; i < ws.wireMotorVoices.size(); ) {
+                        if (i < matched.size() && matched[i]) { ++i; continue; }
+                        auto& v = ws.wireMotorVoices[i];
+                        v.curVol += (0.f - v.curVol) * alpha;
+                        if (v.curVol < 0.01f) {
+                            if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) audio.destroyLoop(v.loopId);
+                            ws.wireMotorVoices.erase(ws.wireMotorVoices.begin() + static_cast<ptrdiff_t>(i));
+                            if (i < matched.size()) matched.erase(matched.begin() + static_cast<ptrdiff_t>(i));
+                        } else {
+                            audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, 0.5f);
+                            ++i;
+                        }
+                    }
+                } else {
+                    stopWorkshopWiringAudio();
+                }
+            } else {
+                ws.wirePreviewSwitch.clear();
+                ws.wirePreviewSignals.clear();
+                ws.wirePreviewPose.reset();
+                stopWorkshopWiringAudio();
+            }
+            const ra2::AssembledBot wsLiveAssembled = allowLivePreviewActuation
+                ? ra2::wiring::buildLivePreviewAssembled(ws.loadedBot, ws.assembled, catalog,
+                                                         wireBodyDelta, wireMovingDelta, wireHubDelta)
+                : ws.assembled;
+
             std::vector<ra2::placer::HostAttachSlot> wsHostSlots;
             std::uint32_t wsChildMountFlags = ra2::placer::kAttachNone;
             if (inComponentsTab && ws.placingActive && ws.compPreviewModel) {
                 for (const auto& ap : ws.compPreviewAps) {
                     if (ap.id == ws.compSelectedMountId) { wsChildMountFlags = ap.flags; break; }
                 }
-                wsHostSlots = ra2::placer::findCompatibleHostSlots(ws.loadedBot, ws.assembled, wsChildMountFlags);
+                wsHostSlots = ra2::placer::findCompatibleHostSlots(ws.loadedBot, wsLiveAssembled, wsChildMountFlags, ws.componentFreedom);
             }
 
-            std::vector<ra2::Mat4> wireBodyDelta, wireMovingDelta;
-            std::vector<std::vector<ra2::Mat4>> wireHubDelta;
-            auto renderWorkshopScene = [&](RenderTexture2D& rt, int rtW, int rtH, bool drawGridAndArrow, bool compMode) {
+            auto renderWorkshopScene = [&](RenderTexture2D& rt, int rtW, int rtH, bool drawGridAndArrow, bool compMode, bool useLivePose = true) {
                 BeginTextureMode(rt);
                 ClearBackground(Color{34, 36, 40, 255});
                 if (ws.hasGeometry && !ws.gpu.empty()) {
@@ -9791,7 +10401,15 @@ int main(int argc, char** argv) {
                         const Color tint = (compMode && ws.selPlacedComp >= 1 && g.comp == ws.selPlacedComp)
                             ? Color{255, 240, 185, 255}
                             : WHITE;
-                        if (inWiringTab && g.comp >= 1 && g.comp < static_cast<int>(wireBodyDelta.size())) {
+                        if (gizmoDragging && g.comp >= 1 &&
+                            gizmoSubtreeSet.count(g.comp) &&
+                            g.comp < static_cast<int>(ws.gizmoPreview.partDeltas.size())) {
+                            const Color pvTint = ws.gizmoPreview.valid
+                                ? Color{190, 255, 200, 255}
+                                : Color{255, 115, 115, 255};
+                            drawPartAtRa2World(g, ws.gizmoPreview.partDeltas[static_cast<size_t>(g.comp)], pvTint);
+                        } else if (useLivePose && allowLivePreviewActuation && g.comp >= 1 &&
+                                   g.comp < static_cast<int>(wireBodyDelta.size())) {
                             const ra2::Mat4* pd = nullptr;
                             if (g.steerHub >= 0 && g.comp < static_cast<int>(wireHubDelta.size()) &&
                                 g.steerHub < static_cast<int>(wireHubDelta[static_cast<size_t>(g.comp)].size())) {
@@ -9802,13 +10420,6 @@ int main(int argc, char** argv) {
                                 pd = &wireBodyDelta[static_cast<size_t>(g.comp)];
                             }
                             drawPartAtRa2World(g, *pd, tint);
-                        } else if (gizmoDragging && g.comp >= 1 &&
-                                   gizmoSubtreeSet.count(g.comp) &&
-                                   g.comp < static_cast<int>(ws.gizmoPreview.partDeltas.size())) {
-                            const Color pvTint = ws.gizmoPreview.valid
-                                ? Color{190, 255, 200, 255}
-                                : Color{255, 115, 115, 255};
-                            drawPartAtRa2World(g, ws.gizmoPreview.partDeltas[static_cast<size_t>(g.comp)], pvTint);
                         } else {
                             DrawModelEx(g.model, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 0.f, {1.f, 1.f, -1.f}, tint);
                         }
@@ -9837,7 +10448,7 @@ int main(int argc, char** argv) {
                             const auto subIdx = ra2::placer::collectComponentSubtree(ws.loadedBot, ws.selPlacedComp);
                             for (size_t si = 0; si < subIdx.size(); ++si) {
                                 const int cIdx = subIdx[si];
-                                for (const PlacedPart& pp : ws.assembled.parts) {
+                                for (const PlacedPart& pp : wsLiveAssembled.parts) {
                                     if (pp.componentIndex != cIdx || !pp.model) continue;
                                     const ComponentStats* sst = catalog.statsFor(ws.loadedBot.components[pp.componentIndex].file);
                                     const auto obbs = ra2::placer::extractComponentObbs(*pp.model, pp.world, &pp, sst);
@@ -10098,7 +10709,7 @@ int main(int argc, char** argv) {
                                 }
                                 const auto candAps = ra2::placer::computeCandidateAttachPoints(
                                     *ws.compPreviewModel, candMaster, item.world, item.comp.mount,
-                                    candHingeHost, candHingeDelta);
+                                    candHingeHost, candHingeDelta, ws.componentFreedom);
                                 for (const auto& ap : candAps) {
                                     const Vector3 pos{ap.worldPos.x, ap.worldPos.y, -ap.worldPos.z};
                                     if (!ap.isSelectedMount && ap.canHostChild) {
@@ -10576,7 +11187,7 @@ int main(int argc, char** argv) {
                             const Vec3 rDir{ray.direction.x, ray.direction.y, -ray.direction.z};
                             int bestComp = -1;
                             float bestT = 1e9f;
-                            for (const PlacedPart& pp : ws.assembled.parts) {
+                            for (const PlacedPart& pp : wsLiveAssembled.parts) {
                                 if (pp.componentIndex < 1 || !pp.model) continue;
                                 const ComponentStats* pst = catalog.statsFor(ws.loadedBot.components[pp.componentIndex].file);
                                 const auto obbs = ra2::placer::extractComponentObbs(*pp.model, pp.world, &pp, pst);
@@ -10756,7 +11367,7 @@ int main(int argc, char** argv) {
                     }
                     if (ws.placeHasCandidate) {
                         ws.placeGroup = ra2::placer::buildAndValidateMirroredPlacement(
-                            ws.loadedBot, ws.assembled, ws.placeCandidate, *ws.compPreviewModel, catalog,
+                            ws.loadedBot, wsLiveAssembled, ws.placeCandidate, *ws.compPreviewModel, catalog,
                             ws.mirrorX, ws.mirrorZ, wsAngleStep, ws.componentFreedom, &installMaxSphere);
                         ws.placeCandidateWorld = ws.placeGroup.items.empty()
                             ? ra2::Mat4{}
@@ -10769,131 +11380,6 @@ int main(int argc, char** argv) {
                     ws.placeSnapHostSlot = -1;
                 }
 
-                // Step live kinematic control preview in Wiring tab so bound keys animate motors/wheels/flippers/pistons.
-                if (inWiringTab) {
-                    ws.wirePreviewSignals.clear();
-                    if (!gUiInputBlocked && !ws.wireCtrlModalOpen && !ws.wireConnModalOpen && activeTextInputId < 0) {
-                        for (const BotControl& c : ws.loadedBot.controls) {
-                            const int key = ra2::wiring::controlSignalKey(c.kind[0], c.kind[1]);
-                            if (c.kind[2] == ra2::wiring::kCtrlSwitch) {
-                                if (!c.keys.empty() && c.keys[0] > 0) {
-                                    const int rk = diToRaylib(c.keys[0]);
-                                    if (rk != KEY_NULL && IsKeyPressed(rk)) {
-                                        ws.wirePreviewSwitch[key] = !ws.wirePreviewSwitch[key];
-                                    }
-                                }
-                                ws.wirePreviewSignals[key] = ws.wirePreviewSwitch[key] ? 1.f : 0.f;
-                            } else if (c.kind[2] == ra2::wiring::kCtrlAnalog) {
-                                const bool pDown = c.keys.size() > 0 && c.keys[0] > 0 && IsKeyDown(diToRaylib(c.keys[0]));
-                                const bool nDown = c.keys.size() > 1 && c.keys[1] > 0 && IsKeyDown(diToRaylib(c.keys[1]));
-                                ws.wirePreviewSignals[key] = (pDown ? 1.f : 0.f) - (nDown ? 1.f : 0.f);
-                            } else {
-                                const bool bDown = !c.keys.empty() && c.keys[0] > 0 && IsKeyDown(diToRaylib(c.keys[0]));
-                                ws.wirePreviewSignals[key] = bDown ? 1.f : 0.f;
-                            }
-                        }
-                    }
-                    ws.wirePreviewPose.step(ws.loadedBot, ws.assembled, catalog, ws.wirePreviewSignals, dt);
-                    ws.wirePreviewPose.computePartDeltas(ws.loadedBot, ws.assembled, catalog,
-                                                         wireBodyDelta, wireMovingDelta, wireHubDelta);
-                    // Live motor loops & burst-fire SFX matching in-game audio (no power drain / collisions).
-                    if (!headless && audio.isEnabled() && audio.effectiveSfxGain() > 1e-4f &&
-                        !gUiInputBlocked && !ws.wireCtrlModalOpen && !ws.wireConnModalOpen && !showOptions) {
-                        for (size_t ci = 1; ci < ws.loadedBot.components.size(); ++ci) {
-                            if (ci < ws.wirePreviewPose.justFired.size() && ws.wirePreviewPose.justFired[ci]) {
-                                const ComponentStats* fst = catalog.statsFor(ws.loadedBot.components[ci].file);
-                                if (fst && !fst->fireSound.empty()) {
-                                    audio.play2D(fst->fireSound, 0.78f, 0.98f, ra2::audio::AudioBus::Sfx);
-                                }
-                            }
-                        }
-                        struct WireGrp {
-                            bool isWeapon = false;
-                            std::string clip;
-                            float omega = 0.f;
-                            bool commanded = false;
-                            float ratedGain = 14.f;
-                        };
-                        std::vector<WireGrp> groups;
-                        for (size_t ci = 1; ci < ws.loadedBot.components.size(); ++ci) {
-                            const BotComponent& bc = ws.loadedBot.components[ci];
-                            if (bc.type != "SpinMotor" && bc.type != "ServoMotor" && bc.type != "Steering") continue;
-                            const ComponentStats* mst = catalog.statsFor(bc.file);
-                            if (!mst || mst->motorSound.empty()) continue;
-                            const bool isWpn = (bc.type != "Steering") &&
-                                               !(ci < ws.wirePreviewPose.isWheelDrive.size() && ws.wirePreviewPose.isWheelDrive[ci]);
-                            const float omega = (bc.type == "Steering")
-                                ? ((ci < ws.wirePreviewPose.rollVel.size()) ? std::fabs(ws.wirePreviewPose.rollVel[ci]) : 0.f)
-                                : ((ci < ws.wirePreviewPose.angVel.size()) ? std::fabs(ws.wirePreviewPose.angVel[ci]) : 0.f);
-                            const bool cmd = (ci < ws.wirePreviewPose.commandedThrottle.size() &&
-                                              ws.wirePreviewPose.commandedThrottle[ci] > 0.05f);
-                            const float rg = (mst->gain > 0.f) ? mst->gain : 14.f;
-                            WireGrp* grp = nullptr;
-                            for (WireGrp& g : groups) {
-                                if (g.isWeapon == isWpn && g.clip == mst->motorSound) { grp = &g; break; }
-                            }
-                            if (!grp) {
-                                groups.push_back({isWpn, mst->motorSound, omega, cmd, rg});
-                            } else {
-                                grp->commanded = grp->commanded || cmd;
-                                if (omega >= grp->omega) {
-                                    grp->omega = omega;
-                                    grp->ratedGain = std::max(grp->ratedGain, rg);
-                                }
-                            }
-                        }
-                        std::vector<bool> matched(ws.wireMotorVoices.size(), false);
-                        const float cdt = std::clamp(dt, 0.001f, 0.1f);
-                        const float alpha = 1.f - std::exp(-cdt / 0.055f);
-                        for (const WireGrp& grp : groups) {
-                            const ra2::audio::MotorAudioParams mp =
-                                ra2::audio::computeMotorAudio(grp.omega, 1.0f, grp.commanded, grp.isWeapon, grp.ratedGain);
-                            if (!mp.active) continue;
-                            int vi = -1;
-                            for (size_t i = 0; i < ws.wireMotorVoices.size(); ++i) {
-                                if (!matched[i] && ws.wireMotorVoices[i].isWeapon == grp.isWeapon &&
-                                    ws.wireMotorVoices[i].clip == grp.clip) {
-                                    vi = static_cast<int>(i);
-                                    break;
-                                }
-                            }
-                            if (vi < 0) {
-                                const auto lid = audio.createLoop(grp.clip, 0.f, ra2::audio::AudioBus::Sfx);
-                                if (lid == ra2::audio::AudioEngine::kInvalidLoop) continue;
-                                ws.wireMotorVoices.push_back({grp.isWeapon, grp.clip, lid, mp.volume, mp.pitch});
-                                matched.push_back(true);
-                                audio.setLoopState(lid, true, mp.volume, mp.pitch, 0.5f);
-                            } else {
-                                matched[static_cast<size_t>(vi)] = true;
-                                auto& v = ws.wireMotorVoices[static_cast<size_t>(vi)];
-                                v.curVol += (mp.volume - v.curVol) * alpha;
-                                v.curPitch += (mp.pitch - v.curPitch) * alpha;
-                                audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, 0.5f);
-                            }
-                        }
-                        for (size_t i = 0; i < ws.wireMotorVoices.size(); ) {
-                            if (i < matched.size() && matched[i]) { ++i; continue; }
-                            auto& v = ws.wireMotorVoices[i];
-                            v.curVol += (0.f - v.curVol) * alpha;
-                            if (v.curVol < 0.01f) {
-                                if (v.loopId != ra2::audio::AudioEngine::kInvalidLoop) audio.destroyLoop(v.loopId);
-                                ws.wireMotorVoices.erase(ws.wireMotorVoices.begin() + static_cast<ptrdiff_t>(i));
-                                if (i < matched.size()) matched.erase(matched.begin() + static_cast<ptrdiff_t>(i));
-                            } else {
-                                audio.setLoopState(v.loopId, true, v.curVol, v.curPitch, 0.5f);
-                                ++i;
-                            }
-                        }
-                    } else {
-                        stopWorkshopWiringAudio();
-                    }
-                } else {
-                    ws.wirePreviewSwitch.clear();
-                    ws.wirePreviewSignals.clear();
-                    ws.wirePreviewPose.reset();
-                    stopWorkshopWiringAudio();
-                }
-
                 // Hover ray-picking for wireable components in Wiring tab.
                 if (inWiringTab && mouseInVp && !ws.wireDragging && !ws.dragging && !ws.draggingRight && ws.hasGeometry) {
                     const Camera3D wcam = makeWorkshopCam();
@@ -10902,7 +11388,7 @@ int main(int argc, char** argv) {
                     const Vec3 rDir{ray.direction.x, ray.direction.y, -ray.direction.z};
                     int bestComp = -1;
                     float bestT = 1e9f;
-                    for (const PlacedPart& pp : ws.assembled.parts) {
+                    for (const PlacedPart& pp : wsLiveAssembled.parts) {
                         if (pp.componentIndex < 1 || pp.componentIndex >= static_cast<int>(ws.loadedBot.components.size()) || !pp.model) continue;
                         const BotComponent& bc = ws.loadedBot.components[static_cast<size_t>(pp.componentIndex)];
                         if (!ra2::wiring::isWireableComponentType(bc.type)) continue;
@@ -11127,7 +11613,7 @@ int main(int argc, char** argv) {
                             ws.placeSnapHostSlot = -1;
                             ws.placeGroup = {};
                             ws.selPlacedComp = -1;
-                            rebuildWorkshopGpuFromBot(false);
+                            rebuildWorkshopGpuFromBot(false, false);
                             if (!ra2::saveBotComponentsFile(ws.botPath, ws.loadedBot, ws.stockClass)) {
                                 showCompAlert("Failed to save robot components.");
                             } else {
@@ -12000,7 +12486,7 @@ int main(int argc, char** argv) {
                     DrawRectangleLinesEx(snapPreview, 1.f, Color{120, 124, 132, 230});
                     if (uiRa2Button({snapBox.x + 136.f, snapBox.y + 14.f, 112.f, 26.f}, "Snapshot", false, ws.hasGeometry, 14)) {
                         RenderTexture2D srt = LoadRenderTexture(128, 128);
-                        renderWorkshopScene(srt, 128, 128, false, false);
+                        renderWorkshopScene(srt, 128, 128, false, false, false);
                         Image img = LoadImageFromTexture(srt.texture);
                         ImageFlipVertical(&img);
                         ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
@@ -12064,7 +12550,9 @@ int main(int argc, char** argv) {
                             ws.compStripSel = -1;
                             ws.compStyleIdx = 0;
                             ws.compStyleDropdownOpen = false;
-        ws.compStripDragging = false;
+                            ws.compStyleScroll = 0.f;
+                            ws.compStyleScrollDrag = false;
+                            ws.compStripDragging = false;
                             ws.placingActive = false;
                             ws.placeHasPos = false;
                             ws.placeSnapHostSlot = -1;
@@ -12130,7 +12618,9 @@ int main(int argc, char** argv) {
                                 ws.compStripSel = ii;
                                 ws.compStyleIdx = 0;
                                 ws.compStyleDropdownOpen = false;
-        ws.compStripDragging = false;
+                                ws.compStyleScroll = 0.f;
+                                ws.compStyleScrollDrag = false;
+                                ws.compStripDragging = false;
                                 ws.placingActive = false;
                                 ws.placeHasCandidate = false;
                                 ws.selPlacedComp = -1;
@@ -12204,16 +12694,15 @@ int main(int argc, char** argv) {
                     DrawText(ws.angleLock10 ? "10 deg" : "1 deg",
                              static_cast<int>(cpX + cpW - 46.f), static_cast<int>(sbY + 21.f), 12,
                              ws.angleLock10 ? SKYBLUE : Color{150, 235, 165, 255});
-                    if (ws.componentFreedomUnlocked) {
-                        uiCheckbox({cpX, sbY + 40.f, 185.f, 20.f}, "Component Freedom",
-                                   ws.componentFreedom, texChkOn, texChkOff, 13);
-                        if (ws.componentFreedom) {
-                            DrawText("No collisions / Rule of 7 / 800kg cap off",
-                                     static_cast<int>(cpX + 194.f), static_cast<int>(sbY + 43.f), 12, GOLD);
-                        }
+                    uiCheckbox({cpX, sbY + 40.f, 185.f, 20.f}, "Component Freedom",
+                               ws.componentFreedom, texChkOn, texChkOff, 13);
+                    if (ws.componentFreedom) {
+                        DrawText(fitText("Free attach / no collisions / Rule of 7 / 800kg off",
+                                         static_cast<int>(cpW - 198.f), 12).c_str(),
+                                 static_cast<int>(cpX + 194.f), static_cast<int>(sbY + 43.f), 12, GOLD);
                     }
 
-                    const float cardY = sbY + (ws.componentFreedomUnlocked ? 64.f : 44.f);
+                    const float cardY = sbY + 64.f;
                     const float cardH = std::max(210.f, vpRect.y + vpRect.height - cardY - 6.f);
                     const Rectangle inspCard{cpX, cardY, cpW, cardH};
                     const bool showAdjust = (ws.selPlacedComp >= 1 && ws.selPlacedComp < static_cast<int>(ws.loadedBot.components.size()) && !ws.placingActive);
@@ -12421,6 +12910,20 @@ int main(int argc, char** argv) {
                             c.projection = CAMERA_PERSPECTIVE;
                             return c;
                         };
+                        std::vector<ra2::placer::AttachPointInfo> selectablePreviewAps;
+                        if (!ws.compPreviewAps.empty()) {
+                            for (const auto& ap : ws.compPreviewAps) {
+                                if (ra2::placer::isSelectableChildMount(ap.flags, ws.componentFreedom)) {
+                                    selectablePreviewAps.push_back(ap);
+                                }
+                            }
+                            if (selectablePreviewAps.empty()) selectablePreviewAps = ws.compPreviewAps;
+                            bool selFound = false;
+                            for (const auto& ap : selectablePreviewAps) {
+                                if (ap.id == ws.compSelectedMountId) { selFound = true; break; }
+                            }
+                            if (!selFound) ws.compSelectedMountId = selectablePreviewAps.front().id;
+                        }
                         if (pvHover) {
                             const bool lmbPressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
                             const bool rmbPressed = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
@@ -12438,7 +12941,7 @@ int main(int argc, char** argv) {
                             const float dragThresh = ws.cpPressLeft ? 9.f : 4.f;
                             if (std::hypot(mouse.x - ws.cpPressPos.x, mouse.y - ws.cpPressPos.y) > dragThresh) ws.cpPressMoved = true;
                             if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
-                                if (ws.cpPressLeft && !ws.cpPressMoved && !ws.compPreviewAps.empty()) {
+                                if (ws.cpPressLeft && !ws.cpPressMoved && !selectablePreviewAps.empty()) {
                                     const Camera3D ccam = makeCompPreviewCam();
                                     const Vector2 lm{
                                         std::clamp(mouse.x - pvRect.x, 0.f, static_cast<float>(prtW)),
@@ -12465,7 +12968,7 @@ int main(int argc, char** argv) {
                                     };
                                     int bestId = -1;
                                     float bestT = 1e9f;
-                                    for (const auto& ap : ws.compPreviewAps) {
+                                    for (const auto& ap : selectablePreviewAps) {
                                         const bool sel = (ap.id == ws.compSelectedMountId);
                                         const float sz = sel ? 0.052f : 0.038f;
                                         const float half = std::max(0.032f, sz * 0.75f);
@@ -12479,7 +12982,7 @@ int main(int argc, char** argv) {
                                     if (bestId < 0) {
                                         float bestD = 28.f;
                                         float bestDepth = 1e9f;
-                                        for (const auto& ap : ws.compPreviewAps) {
+                                        for (const auto& ap : selectablePreviewAps) {
                                             const Vector3 wp{ap.localPos.x, ap.localPos.y, -ap.localPos.z};
                                             const Vector2 sp = GetWorldToScreenEx(wp, ccam, prtW, prtH);
                                             const float d = std::hypot(lm.x - sp.x, lm.y - sp.y);
@@ -12519,7 +13022,7 @@ int main(int argc, char** argv) {
                                 setPartUniforms(g);
                                 DrawModelEx(g.model, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, 0.f, {1.f, 1.f, -1.f}, WHITE);
                             }
-                            for (const auto& ap : ws.compPreviewAps) {
+                            for (const auto& ap : selectablePreviewAps) {
                                 const bool sel = (ap.id == ws.compSelectedMountId);
                                 const float sz = sel ? 0.052f : 0.038f;
                                 const Vector3 pos{ap.localPos.x, ap.localPos.y, -ap.localPos.z};
@@ -12585,6 +13088,10 @@ int main(int argc, char** argv) {
                             if (!gUiInputBlocked && CheckCollisionPointRec(mouse, ddBtnRect) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                                 playUiClick();
                                 ws.compStyleDropdownOpen = !ws.compStyleDropdownOpen;
+                                ws.compStyleScrollDrag = false;
+                                if (ws.compStyleDropdownOpen) {
+                                    ws.compStyleScroll = std::max(0.f, static_cast<float>(ws.compStyleIdx - 2) * 22.f);
+                                }
                             }
                             descY = ddBtnRect.y + ddBtnRect.height + 16.f;
                         }
@@ -12596,14 +13103,67 @@ int main(int argc, char** argv) {
 
                         if (hasDropdown && ws.compStyleDropdownOpen) {
                             const float itemH = 22.f;
-                            const Rectangle listRect{ddBtnRect.x, ddBtnRect.y + ddBtnRect.height,
-                                                     ddBtnRect.width, itemH * static_cast<float>(ddOpts.size())};
+                            const float totalH = itemH * static_cast<float>(ddOpts.size());
+                            const float availBelow = sh - (ddBtnRect.y + ddBtnRect.height) - 10.f;
+                            const float availAbove = ddBtnRect.y - 10.f;
+                            const bool openBelow = (availBelow >= std::min(totalH, 180.f) || availBelow >= availAbove);
+                            const float maxH = std::max(88.f, openBelow ? availBelow : availAbove);
+                            const bool needScroll = (totalH > maxH + 1.f);
+                            const float listH = needScroll ? maxH : totalH;
+                            const float listY = openBelow ? (ddBtnRect.y + ddBtnRect.height) : (ddBtnRect.y - listH);
+                            const Rectangle listRect{ddBtnRect.x, listY, ddBtnRect.width, listH};
+                            const float maxScroll = std::max(0.f, totalH - listH);
+
+                            if (!needScroll || !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ws.compStyleScrollDrag = false;
+                            if (needScroll && CheckCollisionPointRec(mouse, listRect) && std::fabs(wheel) > 1e-4f) {
+                                ws.compStyleScroll = std::clamp(ws.compStyleScroll - wheel * itemH * 3.f, 0.f, maxScroll);
+                            }
+
                             DrawRectangleRec(listRect, Color{24, 26, 30, 252});
                             DrawRectangleLinesEx(listRect, 1.f, Color{190, 195, 205, 240});
-                            for (int oi = 0; oi < static_cast<int>(ddOpts.size()); ++oi) {
-                                const Rectangle row{listRect.x, listRect.y + oi * itemH, listRect.width, itemH};
+
+                            const float sbW = needScroll ? 12.f : 0.f;
+                            const Rectangle contentRect{listRect.x + 1.f, listRect.y + 1.f,
+                                                        listRect.width - sbW - 2.f, listRect.height - 2.f};
+                            if (needScroll && maxScroll > 0.f) {
+                                const Rectangle sbTrack{listRect.x + listRect.width - 10.f, listRect.y + 2.f,
+                                                        8.f, listRect.height - 4.f};
+                                const float thumbH = std::max(24.f, sbTrack.height * (listH / totalH));
+                                const float thumbSpan = std::max(1.f, sbTrack.height - thumbH);
+                                ws.compStyleScroll = std::clamp(ws.compStyleScroll, 0.f, maxScroll);
+                                const float thumbY = sbTrack.y + thumbSpan * (ws.compStyleScroll / maxScroll);
+                                const Rectangle sbThumb{sbTrack.x, thumbY, sbTrack.width, thumbH};
+                                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                                    if (CheckCollisionPointRec(mouse, sbThumb)) {
+                                        ws.compStyleScrollDrag = true;
+                                        ws.compStyleScrollDragOffY = mouse.y - thumbY;
+                                    } else if (CheckCollisionPointRec(mouse, sbTrack)) {
+                                        const float frac = std::clamp((mouse.y - sbTrack.y - thumbH * 0.5f) / thumbSpan, 0.f, 1.f);
+                                        ws.compStyleScroll = frac * maxScroll;
+                                    }
+                                }
+                                if (ws.compStyleScrollDrag && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                                    const float frac = std::clamp((mouse.y - ws.compStyleScrollDragOffY - sbTrack.y) / thumbSpan, 0.f, 1.f);
+                                    ws.compStyleScroll = frac * maxScroll;
+                                }
+                                DrawRectangleRec(sbTrack, Color{38, 40, 48, 240});
+                                DrawRectangleRec(sbThumb, ws.compStyleScrollDrag ? Color{165, 160, 235, 255} : Color{125, 128, 142, 245});
+                            }
+                            ws.compStyleScroll = std::clamp(ws.compStyleScroll, 0.f, maxScroll);
+
+                            const int firstIdx = std::max(0, static_cast<int>(ws.compStyleScroll / itemH));
+                            const int lastIdx = std::min(static_cast<int>(ddOpts.size()),
+                                                         static_cast<int>((ws.compStyleScroll + listH) / itemH) + 2);
+                            BeginScissorMode(static_cast<int>(contentRect.x), static_cast<int>(contentRect.y),
+                                             std::max(1, static_cast<int>(contentRect.width)),
+                                             std::max(1, static_cast<int>(contentRect.height)));
+                            for (int oi = firstIdx; oi < lastIdx; ++oi) {
+                                const Rectangle row{contentRect.x, listRect.y + oi * itemH - ws.compStyleScroll,
+                                                    contentRect.width, itemH};
                                 const bool sel = (oi == ws.compStyleIdx);
-                                const bool hov = CheckCollisionPointRec(mouse, row);
+                                const bool hov = !ws.compStyleScrollDrag &&
+                                                 CheckCollisionPointRec(mouse, contentRect) &&
+                                                 CheckCollisionPointRec(mouse, row);
                                 if (sel || hov) {
                                     DrawRectangleRec(row, sel ? Color{92, 82, 168, 245} : Color{60, 64, 78, 245});
                                 }
@@ -12613,15 +13173,18 @@ int main(int argc, char** argv) {
                                     playUiClick();
                                     ws.compStyleIdx = oi;
                                     ws.compStyleDropdownOpen = false;
-        ws.compStripDragging = false;
+                                    ws.compStyleScrollDrag = false;
+                                    ws.compStripDragging = false;
                                     loadComponentPreview(ddOpts[oi].canonicalFile, true);
                                 }
                             }
+                            EndScissorMode();
                             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
                                 !CheckCollisionPointRec(mouse, ddBtnRect) &&
                                 !CheckCollisionPointRec(mouse, listRect)) {
                                 ws.compStyleDropdownOpen = false;
-        ws.compStripDragging = false;
+                                ws.compStyleScrollDrag = false;
+                                ws.compStripDragging = false;
                             }
                         }
                     }
@@ -14045,7 +14608,7 @@ int main(int argc, char** argv) {
             const float mScale = std::clamp(sh / 520.f, 1.15f, 1.5f);
             const float mcW = statusLayout.width * mScale, mcH = statusLayout.height * mScale;
             const float mcPadX = std::max(8.f, sw * 0.01f), mcPadY = std::max(8.f, sh * 0.02f);
-            if (showCornerMeters && texStatusMeter.id) {
+            if (showCornerMeters && texStatusMeter.id && !splitActive) {
                 const Vector2 corners[4] = {
                     {mcPadX, mcPadY},
                     {sw - mcPadX - mcW, mcPadY},
@@ -14070,6 +14633,19 @@ int main(int argc, char** argv) {
                     const Texture2D& tagTex = elimTagFor(sim[k]);
                     drawStatusMeterCard(cx, cy, mScale, slots[k].bot.name, TextFormat("%d", cardPts),
                                         elecFrac, airFrac, &sim[k].combat, isOut, isOut ? &tagTex : nullptr);
+                    if (ra2::input::isHumanSource(slots[k].inputSource)) {
+                        const Color pCol = playerAccentColor(static_cast<int>(k));
+                        const char* pTag = TextFormat("P%zu %s", k + 1, ra2::input::inputSourceShortLabel(slots[k].inputSource));
+                        const int tw = MeasureText(pTag, 11);
+                        const float pillW = static_cast<float>(tw + 10);
+                        const float pillH = 16.f;
+                        const bool isTopCorner = (cardIdx <= 2);
+                        const float pillX = (cardIdx == 1 || cardIdx == 3) ? cx : (cx + mcW - pillW);
+                        const float pillY = isTopCorner ? (cy + mcH + 2.f) : (cy - pillH - 2.f);
+                        DrawRectangleRec({pillX, pillY, pillW, pillH}, Color{16, 20, 26, 225});
+                        DrawRectangleLinesEx({pillX, pillY, pillW, pillH}, 1.f, pCol);
+                        DrawText(pTag, static_cast<int>(pillX + 5.f), static_cast<int>(pillY + 2.f), 11, pCol);
+                    }
                 }
             }
             int hudY = showCornerMeters ? static_cast<int>(mcPadY + mcH + 8.f) : 10;
@@ -14304,18 +14880,22 @@ int main(int argc, char** argv) {
                     drawTextOutlined(lastZoneMsg.c_str(), 12, hudY, 16, GOLD);
                 }
             }
-            if (showControls && playerControlled && !matchOver) {
-                const auto& ctrls = slots[0].bot.controls;
+            if (showControls && playerControlled && !matchOver && humanSlots.size() == 1) {
+                const int hSlot = humanSlots[0];
+                const auto src = slots[hSlot].inputSource;
+                const bool isGp = ra2::input::isGamepadSource(src);
+                const auto& ctrls = slots[hSlot].bot.controls;
                 const float ctrlS = std::clamp(sh * 0.44f, 260.f, 380.f);
-                const float headerH = 22.f, footerH = 132.f;
+                const float headerH = 22.f, footerH = isGp ? 148.f : 132.f;
                 const float totalH = headerH + ctrlS + 4.f + footerH;
                 const float txX = std::floor((sw - ctrlS) * 0.5f);
                 const float baseY = std::floor((sh - totalH) * 0.5f);
                 const float txY = baseY + headerH;
 
                 DrawRectangleRec({txX, baseY, ctrlS, headerH - 2.f}, Color{0, 0, 0, 150});
-                DrawText("Robot Controls:", static_cast<int>(txX) + 6, static_cast<int>(baseY) + 4, 13, Color{205, 205, 205, 255});
-                const std::string bName = fitText(slots[0].bot.name, static_cast<int>(ctrlS * 0.50f), 13);
+                const char* hdrLbl = TextFormat("Robot Controls [%s]:", ra2::input::inputSourceShortLabel(src));
+                DrawText(hdrLbl, static_cast<int>(txX) + 6, static_cast<int>(baseY) + 4, 13, Color{205, 205, 205, 255});
+                const std::string bName = fitText(slots[hSlot].bot.name, static_cast<int>(ctrlS * 0.46f), 13);
                 const int bW = MeasureText(bName.c_str(), 13);
                 DrawText(bName.c_str(), static_cast<int>(txX + ctrlS) - bW - 6, static_cast<int>(baseY) + 4, 13, WHITE);
 
@@ -14360,21 +14940,26 @@ int main(int argc, char** argv) {
                                  static_cast<int>(cy + cellH * 0.57f), 11, Color{15, 15, 15, 255});
 
                         std::string kStr;
-                        if (bc.keys.size() >= 2)
+                        if (isGp && hSlot < static_cast<int>(sim.size())) {
+                            if (const auto* gb = sim[hSlot].gamepadMap.findByControlIndex(idx)) {
+                                kStr = gb->label;
+                            }
+                        } else if (bc.keys.size() >= 2) {
                             kStr = std::string(diKeyName(bc.keys[0])) + " - " + diKeyName(bc.keys[1]);
-                        else if (!bc.keys.empty())
+                        } else if (!bc.keys.empty()) {
                             kStr = diKeyName(bc.keys[0]);
+                        }
                         const float barY = cy + cellH - 17.f;
                         DrawRectangleRec({cx + 2.f, barY, cellW - 4.f, 15.f}, Color{24, 24, 24, 245});
                         const std::string kfit = fitText(kStr, static_cast<int>(cellW - 6.f), 11);
                         const int kw = MeasureText(kfit.c_str(), 11);
                         DrawText(kfit.c_str(), static_cast<int>(cx + (cellW - kw) * 0.5f),
-                                 static_cast<int>(barY) + 2, 11, Color{255, 128, 76, 255});
+                                 static_cast<int>(barY) + 2, 11, isGp ? Color{110, 225, 255, 255} : Color{255, 128, 76, 255});
                     }
                 }
 
                 const float fy = txY + ctrlS + 4.f;
-                const float fw = std::max(ctrlS * 0.92f, 250.f);
+                const float fw = std::max(ctrlS * 0.92f, 270.f);
                 const float fx = txX + (ctrlS - fw) * 0.5f;
                 DrawRectangleRec({fx, fy, fw, footerH}, Color{0, 0, 0, 175});
                 static const char* const kFooterLines[8] = {
@@ -14389,6 +14974,67 @@ int main(int argc, char** argv) {
                 };
                 for (int li = 0; li < 8; ++li)
                     DrawText(kFooterLines[li], static_cast<int>(fx) + 12, static_cast<int>(fy) + 7 + li * 15, 13, WHITE);
+                if (isGp) {
+                    DrawText("Start = Pause   |   Back = Close Controls",
+                             static_cast<int>(fx) + 12, static_cast<int>(fy) + 7 + 8 * 15, 13, Color{110, 225, 255, 255});
+                }
+            } else if (showControls && playerControlled && !matchOver && humanSlots.size() >= 2) {
+                const int nHum = std::min(4, static_cast<int>(humanSlots.size()));
+                const int gCols = 2;
+                const int gRows = (nHum + 1) / 2;
+                const float cardW = std::clamp(sw * 0.34f, 280.f, 410.f);
+                const float cardH = std::clamp((sh * 0.62f) / static_cast<float>(gRows), 190.f, 280.f);
+                const float gap = 14.f;
+                const float panelW = gCols * cardW + (gCols - 1) * gap + 24.f;
+                const float panelH = gRows * cardH + (gRows - 1) * gap + 64.f;
+                const float px = std::floor((sw - panelW) * 0.5f);
+                const float py = std::floor((sh - panelH) * 0.5f);
+                DrawRectangleRec({px, py, panelW, panelH}, Color{12, 16, 22, 235});
+                DrawRectangleLinesEx({px, py, panelW, panelH}, 2.f, Color{110, 125, 150, 240});
+                const char* mpTitle = "MULTIPLAYER CONTROLS";
+                drawTextOutlined(mpTitle, static_cast<int>(px + (panelW - MeasureText(mpTitle, 18)) * 0.5f),
+                                 static_cast<int>(py + 10.f), 18, GOLD);
+                for (int hi = 0; hi < nHum; ++hi) {
+                    const int hs = humanSlots[hi];
+                    const int col = hi % gCols;
+                    const int row = hi / gCols;
+                    const float cx = px + 12.f + col * (cardW + gap);
+                    const float cy = py + 38.f + row * (cardH + gap);
+                    const Color pCol = playerAccentColor(hs);
+                    const auto src = slots[hs].inputSource;
+                    const bool isGp = ra2::input::isGamepadSource(src);
+                    DrawRectangleRec({cx, cy, cardW, cardH}, Color{24, 28, 36, 240});
+                    DrawRectangleLinesEx({cx, cy, cardW, cardH}, 1.5f, pCol);
+                    const std::string hdr = fitText(
+                        TextFormat("P%d [%s] - %s", hs + 1, ra2::input::inputSourceShortLabel(src), slots[hs].bot.name.c_str()),
+                        static_cast<int>(cardW - 16.f), 14);
+                    DrawRectangleRec({cx + 1.f, cy + 1.f, cardW - 2.f, 24.f}, Color{14, 18, 26, 245});
+                    drawTextOutlined(hdr.c_str(), static_cast<int>(cx + 8.f), static_cast<int>(cy + 6.f), 14, pCol);
+                    const auto& ctrls = slots[hs].bot.controls;
+                    int rowY = static_cast<int>(cy + 32.f);
+                    const int maxRows = std::max(1, static_cast<int>((cardH - 38.f) / 18.f));
+                    for (int ci = 0; ci < static_cast<int>(ctrls.size()) && ci < maxRows; ++ci) {
+                        const BotControl& bc = ctrls[ci];
+                        std::string kStr;
+                        if (isGp && hs < static_cast<int>(sim.size())) {
+                            if (const auto* gb = sim[hs].gamepadMap.findByControlIndex(ci)) kStr = gb->label;
+                        } else if (bc.keys.size() >= 2) {
+                            kStr = std::string(diKeyName(bc.keys[0])) + " - " + diKeyName(bc.keys[1]);
+                        } else if (!bc.keys.empty()) {
+                            kStr = diKeyName(bc.keys[0]);
+                        }
+                        const std::string cFit = fitText(bc.name, static_cast<int>(cardW * 0.56f), 13);
+                        DrawText(cFit.c_str(), static_cast<int>(cx + 10.f), rowY, 13, RAYWHITE);
+                        const std::string kFit = fitText(kStr, static_cast<int>(cardW * 0.36f), 13);
+                        const int kw = MeasureText(kFit.c_str(), 13);
+                        DrawText(kFit.c_str(), static_cast<int>(cx + cardW - 10.f) - kw, rowY, 13,
+                                 isGp ? Color{110, 225, 255, 255} : Color{255, 128, 76, 255});
+                        rowY += 18;
+                    }
+                }
+                const char* mpFoot = "F1 / Back = Close   |   F9 = Split-Screen   |   F2/F5 = Camera   |   ESC / Start = Pause";
+                DrawText(mpFoot, static_cast<int>(px + (panelW - MeasureText(mpFoot, 13)) * 0.5f),
+                         static_cast<int>(py + panelH - 20.f), 13, LIGHTGRAY);
             }
             if (matchOver && matchType == MatchType::Annihilator && annih.active && annih.roundOver && !annih.tournamentOver) {
                 const float mw = 540.f, mh = 215.f;
@@ -14618,7 +15264,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 const int tier7 = (islot.displayTier7 >= 0) ? islot.displayTier7 : ra2::classifyMass7(massKg);
-                const char* ctrlLbl = islot.isAi ? "AI" : "PLAYER";
+                const char* ctrlLbl = ra2::input::inputSourceLabel(islot.inputSource);
                 const char* subTxt = (massKg > 0.f)
                     ? TextFormat("Slot #%d  |  %s  |  %.1f kg - %s", ik + 1, ctrlLbl, massKg, ra2::weightTier7Name(tier7))
                     : TextFormat("Slot #%d  |  %s", ik + 1, ctrlLbl);
@@ -14800,7 +15446,7 @@ int main(int argc, char** argv) {
         }
         if (showOptions) {
             DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{0, 0, 0, 115});
-            const float dw = 520.f, dh = 404.f;
+            const float dw = 520.f, dh = 444.f;
             const float dx = std::floor((sw - dw) * 0.5f), dy = std::floor((sh - dh) * 0.5f);
             drawTiledDialogBg(texDialogPat, {dx, dy, dw, dh});
             if (texWashers.id) DrawTexture(texWashers, static_cast<int>(dx + 12.f), static_cast<int>(dy + 8.f), WHITE);
@@ -14829,28 +15475,30 @@ int main(int argc, char** argv) {
                 return uiRa2Button(r, lbl, sel, true, 16);
             };
             if (drawOptTab({dx + 214.f, dy + 14.f, 100.f, 40.f}, "Video", optionsTab == 0, texOptVidOn, texOptVidOff)) {
-                optionsTab = 0; optScreenDrop = optCamDrop = optFpsDrop = false;
+                optionsTab = 0; optScreenDrop = optCamDrop = optFpsDrop = optSplitDrop = false;
                 stopMusicPreview();
                 if (screen != Scr::Match || optionsFromPause) audio.stopAnnouncer();
             }
             if (drawOptTab({dx + 324.f, dy + 14.f, 100.f, 40.f}, "Audio", optionsTab == 1, texOptAudOn, texOptAudOff)) {
-                optionsTab = 1; optScreenDrop = optCamDrop = optFpsDrop = false;
+                optionsTab = 1; optScreenDrop = optCamDrop = optFpsDrop = optSplitDrop = false;
             }
 
             const float cx = dx + 92.f, rx = dx + 276.f;
             const Rectangle screenDropRec{rx, dy + 90.f, 198.f, 26.f};
             const Rectangle camDropRec{rx, dy + 232.f, 198.f, 26.f};
             const Rectangle fpsDropRec{rx, dy + 316.f, 198.f, 26.f};
+            const Rectangle splitDropRec{rx, dy + 356.f, 198.f, 26.f};
             if (optionsTab == 0) {
                 drawTextOutlined("Screen Type", static_cast<int>(cx), static_cast<int>(dy + 94.f), 16, WHITE);
                 if (uiDropdownButton(screenDropRec, draftCfg.borderless ? "Borderless" : "Windowed", texDownArrow, optScreenDrop)) {
                     optScreenDrop = !optScreenDrop;
                     optCamDrop = false;
                     optFpsDrop = false;
+                    optSplitDrop = false;
                 }
 
                 const bool prevBlock = gUiInputBlocked;
-                gUiInputBlocked = (optScreenDrop || optCamDrop || optFpsDrop);
+                gUiInputBlocked = (optScreenDrop || optCamDrop || optFpsDrop || optSplitDrop);
                 drawTextOutlined("Effects", static_cast<int>(cx), static_cast<int>(dy + 144.f), 16, WHITE);
                 if (uiRadio({rx, dy + 140.f, 70.f, 26.f}, "Off", !draftCfg.graphicEffects, texRadioOn, texRadioOff, 16))
                     draftCfg.graphicEffects = false;
@@ -14869,10 +15517,11 @@ int main(int argc, char** argv) {
                     optCamDrop = !optCamDrop;
                     optScreenDrop = false;
                     optFpsDrop = false;
+                    optSplitDrop = false;
                 }
 
                 const bool prevVsBlock = gUiInputBlocked;
-                gUiInputBlocked = (optScreenDrop || optCamDrop || optFpsDrop);
+                gUiInputBlocked = (optScreenDrop || optCamDrop || optFpsDrop || optSplitDrop);
                 drawTextOutlined("VSync", static_cast<int>(cx), static_cast<int>(dy + 280.f), 16, WHITE);
                 if (uiRadio({rx, dy + 276.f, 70.f, 26.f}, "Off", !draftCfg.vsync, texRadioOn, texRadioOff, 16))
                     draftCfg.vsync = false;
@@ -14881,7 +15530,7 @@ int main(int argc, char** argv) {
                 gUiInputBlocked = prevVsBlock;
 
                 const bool prevFpsBlock = gUiInputBlocked;
-                gUiInputBlocked = (optScreenDrop || optCamDrop);
+                gUiInputBlocked = (optScreenDrop || optCamDrop || optSplitDrop);
                 drawTextOutlined("Frame Cap", static_cast<int>(cx), static_cast<int>(dy + 320.f), 16, WHITE);
                 const char* fpsLabel = (draftCfg.frameCap <= 0)
                     ? "Uncapped"
@@ -14890,8 +15539,21 @@ int main(int argc, char** argv) {
                     optFpsDrop = !optFpsDrop;
                     optScreenDrop = false;
                     optCamDrop = false;
+                    optSplitDrop = false;
                 }
                 gUiInputBlocked = prevFpsBlock;
+
+                const bool prevSplitBlock = gUiInputBlocked;
+                gUiInputBlocked = (optScreenDrop || optCamDrop || optFpsDrop);
+                drawTextOutlined("Split Screen", static_cast<int>(cx), static_cast<int>(dy + 360.f), 16, WHITE);
+                const char* splitOptLbl = ra2::split::splitScreenModeLabel(ra2::split::parseSplitScreenMode(draftCfg.splitScreen));
+                if (uiDropdownButton(splitDropRec, splitOptLbl, texDownArrow, optSplitDrop)) {
+                    optSplitDrop = !optSplitDrop;
+                    optScreenDrop = false;
+                    optCamDrop = false;
+                    optFpsDrop = false;
+                }
+                gUiInputBlocked = prevSplitBlock;
             } else {
                 drawTextOutlined("Volume:", static_cast<int>(rx - 14.f), static_cast<int>(dy + 66.f), 15, WHITE);
 
@@ -14973,7 +15635,7 @@ int main(int argc, char** argv) {
             }
 
             const bool prevBtnBlock = gUiInputBlocked;
-            gUiInputBlocked = (optionsTab == 0 && (optScreenDrop || optCamDrop || optFpsDrop));
+            gUiInputBlocked = (optionsTab == 0 && (optScreenDrop || optCamDrop || optFpsDrop || optSplitDrop));
             if (uiRa2Button({dx + dw - 214.f, dy + dh - 44.f, 96.f, 28.f}, "OK", false, true, 16)) {
                 commitOptions();
             }
@@ -15031,6 +15693,24 @@ int main(int argc, char** argv) {
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         draftCfg.frameCap = kFpsVals[fi];
                         optFpsDrop = false;
+                        playUiClick();
+                    }
+                }
+            } else if (optionsTab == 0 && optSplitDrop) {
+                static constexpr const char* kSplitVals[3] = {"off", "horizontal", "vertical"};
+                static constexpr const char* kSplitOpts[3] = {"Off", "Horizontal", "Vertical"};
+                const Rectangle listRec{splitDropRec.x, splitDropRec.y + splitDropRec.height, splitDropRec.width, 3.f * 25.f + 2.f};
+                DrawRectangleRec(listRec, Color{10, 12, 16, 252});
+                DrawRectangleLinesEx(listRec, 1.f, Color{180, 185, 195, 255});
+                for (int si = 0; si < 3; ++si) {
+                    const Rectangle itemRec{listRec.x + 1.f, listRec.y + si * 25.f + 1.f, listRec.width - 2.f, 24.f};
+                    const bool hov = CheckCollisionPointRec(mouse, itemRec);
+                    const bool sel = (ra2::RA2Config::normalizeSplitScreenName(draftCfg.splitScreen) == kSplitVals[si]);
+                    if (hov || sel) DrawRectangleRec(itemRec, hov ? Color{85, 72, 155, 245} : Color{42, 46, 70, 240});
+                    DrawText(kSplitOpts[si], static_cast<int>(itemRec.x) + 8, static_cast<int>(itemRec.y) + 4, 15, WHITE);
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        draftCfg.splitScreen = kSplitVals[si];
+                        optSplitDrop = false;
                         playUiClick();
                     }
                 }
@@ -15427,6 +16107,7 @@ int main(int argc, char** argv) {
     clearWorkshopGpu();
     if (ws.viewportRt.id) { UnloadRenderTexture(ws.viewportRt); ws.viewportRt = {}; }
     if (ws.testRt.id) { UnloadRenderTexture(ws.testRt); ws.testRt = {}; ws.testRtW = ws.testRtH = 0; }
+    unloadSplitRts();
     stopWorkshopWiringAudio();
     if (ws.sdPreviewRt.id) { UnloadRenderTexture(ws.sdPreviewRt); ws.sdPreviewRt = {}; }
     if (ws.compPreviewRt.id) { UnloadRenderTexture(ws.compPreviewRt); ws.compPreviewRt = {}; }

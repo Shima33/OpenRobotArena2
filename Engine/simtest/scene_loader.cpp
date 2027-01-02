@@ -1106,6 +1106,7 @@ void uploadGmfModel(const GmfModel& model, const std::string& modelDir, const st
                     hullBodyName = b.name;
                     h.mass = b.mass;
                     if (b.friction > 0.f) h.friction = b.friction;
+                    if (b.elasticity >= 0.f) h.restitution = std::clamp(b.elasticity, 0.f, 0.9f);
                     h.onAxle = !axleBody.empty() && ieqName(b.name, axleBody);
                     static const bool dbgHull = (std::getenv("RA2_DBGHULL") != nullptr);
                     if (dbgHull)
@@ -1118,6 +1119,7 @@ void uploadGmfModel(const GmfModel& model, const std::string& modelDir, const st
                     hullBodyName = b.name;
                     h.mass = b.mass;
                     if (b.friction > 0.f) h.friction = b.friction;
+                    if (b.elasticity >= 0.f) h.restitution = std::clamp(b.elasticity, 0.f, 0.9f);
                     h.onAxle = !axleBody.empty() && ieqName(b.name, axleBody);
                     static const bool dbgHull = (std::getenv("RA2_DBGHULL") != nullptr);
                     if (dbgHull)

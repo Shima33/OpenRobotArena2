@@ -225,16 +225,23 @@ std::uint32_t parseAttachFlags(const std::string& attachKind) {
     return flags;
 }
 
-bool canAttachToChassis(std::uint32_t childFlags) {
+bool canAttachToChassis(std::uint32_t childFlags, bool componentFreedom) {
+    if (componentFreedom) return childFlags != kAttachNone;
     return (childFlags & kAttachBaseF) != 0;
 }
 
-bool attachPointsCompatible(std::uint32_t parentFlags, std::uint32_t childFlags) {
+bool attachPointsCompatible(std::uint32_t parentFlags, std::uint32_t childFlags, bool componentFreedom) {
+    if (componentFreedom) return parentFlags != kAttachNone && childFlags != kAttachNone;
+    // Retail RA2 FUN_0045c4c0: strictly directional Male (_M) on parent -> Female (_F) on child.
     if ((parentFlags & kAttachGenericM) && (childFlags & kAttachGenericF)) return true;
-    if ((parentFlags & kAttachGenericF) && (childFlags & kAttachGenericM)) return true;
     if ((parentFlags & kAttachAxleM) && (childFlags & kAttachAxleF)) return true;
-    if ((parentFlags & kAttachAxleF) && (childFlags & kAttachAxleM)) return true;
     return false;
+}
+
+bool isSelectableChildMount(std::uint32_t flags, bool componentFreedom) {
+    if (componentFreedom) return true;
+    // Retail RA2 FUN_0042e650: exclude pure male points (Generic_M / Axle_M) from child mount selection.
+    return (flags & (kAttachBaseF | kAttachGenericF | kAttachAxleF)) != 0;
 }
 
 std::vector<AttachPointInfo> listAttachPoints(const GmfModel& model) {
@@ -256,10 +263,23 @@ std::vector<AttachPointInfo> listAttachPoints(const GmfModel& model) {
     return out;
 }
 
-int defaultMountId(const GmfModel& model) {
+std::vector<AttachPointInfo> listSelectableAttachPoints(const GmfModel& model, bool componentFreedom) {
+    const auto all = listAttachPoints(model);
+    if (componentFreedom) return all;
+    std::vector<AttachPointInfo> out;
+    for (const auto& ap : all) {
+        if (isSelectableChildMount(ap.flags, false)) out.push_back(ap);
+    }
+    return out.empty() ? all : out;
+}
+
+int defaultMountId(const GmfModel& model, bool componentFreedom) {
     const auto aps = listAttachPoints(model);
     for (const auto& ap : aps) {
-        if (canAttachToChassis(ap.flags)) return ap.id;
+        if (canAttachToChassis(ap.flags, false)) return ap.id;
+    }
+    for (const auto& ap : aps) {
+        if (isSelectableChildMount(ap.flags, componentFreedom)) return ap.id;
     }
     return aps.empty() ? 1 : aps.front().id;
 }
@@ -364,17 +384,19 @@ bool isAttachPointOccupied(const Bot& bot, int compIdx, int attachId) {
 
 std::vector<HostAttachSlot> findCompatibleHostSlots(const Bot& bot,
                                                     const AssembledBot& assembled,
-                                                    std::uint32_t childMountFlags) {
+                                                    std::uint32_t childMountFlags,
+                                                    bool componentFreedom) {
     std::vector<HostAttachSlot> out;
     if (childMountFlags == kAttachNone) return out;
     for (const PlacedPart& p : assembled.parts) {
         if (p.componentIndex < 1 || !p.model) continue;
         if (p.componentIndex >= static_cast<int>(bot.components.size())) continue;
+        if (!componentFreedom && componentChainDepth(bot, p.componentIndex) >= kMaxChainDepth) continue;
         for (const GmfObject& o : p.model->objects) {
             if (o.type != 21 || o.attachId < 0) continue;
             if (isAttachPointOccupied(bot, p.componentIndex, o.attachId)) continue;
             const std::uint32_t pFlags = parseAttachFlags(o.attachKind);
-            if (!attachPointsCompatible(pFlags, childMountFlags)) continue;
+            if (!attachPointsCompatible(pFlags, childMountFlags, componentFreedom)) continue;
             const Mat4 ow = computeParentAttachTm(*p.model, "", &o, p.hingeHost, p.hingeDelta) * p.world;
             HostAttachSlot slot;
             slot.parentComp = p.componentIndex;
@@ -394,7 +416,8 @@ std::vector<CandidateAttachPoint> computeCandidateAttachPoints(
     const Mat4& candWorld,
     int selectedMountId,
     const std::string& hingeHost,
-    const Mat4& hingeDelta) {
+    const Mat4& hingeDelta,
+    bool componentFreedom) {
     std::vector<CandidateAttachPoint> out;
     for (const GmfObject& o : candModel.objects) {
         if (o.type != 21 || o.attachId < 0) continue;
@@ -405,7 +428,9 @@ std::vector<CandidateAttachPoint> computeCandidateAttachPoints(
         cap.worldPos = {apWorld.m[3][0], apWorld.m[3][1], apWorld.m[3][2]};
         cap.worldNormal = norm3({apWorld.m[2][0], apWorld.m[2][1], apWorld.m[2][2]});
         cap.isSelectedMount = (o.attachId == selectedMountId);
-        cap.canHostChild = (cap.flags & (kAttachGenericM | kAttachGenericF | kAttachAxleM | kAttachAxleF)) != 0;
+        cap.canHostChild = componentFreedom
+            ? (cap.flags != kAttachNone)
+            : ((cap.flags & (kAttachGenericM | kAttachAxleM)) != 0);
         out.push_back(cap);
     }
     std::sort(out.begin(), out.end(), [](const CandidateAttachPoint& a, const CandidateAttachPoint& b) {
@@ -580,6 +605,60 @@ bool obbsWithinMaxSphere(const std::vector<Obb>& obbs, const MaxSphereBounds& ms
     return true;
 }
 
+bool mountPointOnChassisFootprint(const BotComponent& chassisComp, const Vec3& posXZ, float heightM) {
+    if (chassisComp.bottomPlate.size() < 3) return true;
+    std::vector<Vec3> botW;
+    botW.reserve(chassisComp.bottomPlate.size());
+    for (const BotPoint2& bp : chassisComp.bottomPlate)
+        botW.push_back(ra2::chassis::bpToWorld(bp, 0.f));
+    if (pointInPolygonXZ(posXZ.x, posXZ.z, botW)) return true;
+    if (chassisComp.topPlate.size() == chassisComp.bottomPlate.size()) {
+        const float chH = chassisComp.chassisHeight > 0.f ? chassisComp.chassisHeight : ra2::chassis::kDefaultHeightM;
+        std::vector<Vec3> topW;
+        topW.reserve(chassisComp.topPlate.size());
+        for (const BotPoint2& tp : chassisComp.topPlate)
+            topW.push_back(ra2::chassis::bpToWorld(tp, chH));
+        if (pointInPolygonXZ(posXZ.x, posXZ.z, topW)) return true;
+        const float t = std::clamp(heightM / std::max(chH, 0.01f), 0.f, 1.f);
+        std::vector<Vec3> slicePoly(botW.size());
+        for (size_t i = 0; i < botW.size(); ++i) {
+            slicePoly[i] = {
+                botW[i].x + (topW[i].x - botW[i].x) * t,
+                heightM,
+                botW[i].z + (topW[i].z - botW[i].z) * t,
+            };
+        }
+        if (pointInPolygonXZ(posXZ.x, posXZ.z, slicePoly)) return true;
+    }
+    return false;
+}
+
+bool mountPointInsideChassisSlice(const BotComponent& chassisComp, const Vec3& posXZ, float heightM) {
+    if (chassisComp.bottomPlate.size() < 3) return true;
+    std::vector<Vec3> botW;
+    botW.reserve(chassisComp.bottomPlate.size());
+    for (const BotPoint2& bp : chassisComp.bottomPlate)
+        botW.push_back(ra2::chassis::bpToWorld(bp, 0.f));
+    if (chassisComp.topPlate.size() == chassisComp.bottomPlate.size()) {
+        const float chH = chassisComp.chassisHeight > 0.f ? chassisComp.chassisHeight : ra2::chassis::kDefaultHeightM;
+        std::vector<Vec3> topW;
+        topW.reserve(chassisComp.topPlate.size());
+        for (const BotPoint2& tp : chassisComp.topPlate)
+            topW.push_back(ra2::chassis::bpToWorld(tp, chH));
+        const float t = std::clamp(heightM / std::max(chH, 0.01f), 0.f, 1.f);
+        std::vector<Vec3> slicePoly(botW.size());
+        for (size_t i = 0; i < botW.size(); ++i) {
+            slicePoly[i] = {
+                botW[i].x + (topW[i].x - botW[i].x) * t,
+                heightM,
+                botW[i].z + (topW[i].z - botW[i].z) * t,
+            };
+        }
+        return pointInPolygonXZ(posXZ.x, posXZ.z, slicePoly);
+    }
+    return pointInPolygonXZ(posXZ.x, posXZ.z, botW);
+}
+
 }  // namespace
 
 MaxSphereBounds loadMaxSphereBounds(const std::string& assetsDir) {
@@ -655,12 +734,32 @@ PlacementValidation validateComponentPlacement(const Bot& bot,
 
     if (candidate.parent <= 0) {
         const GmfObject* ownAp = candModel.attachPoint(candidate.mount);
-        if (!ownAp || !canAttachToChassis(parseAttachFlags(ownAp->attachKind))) {
+        if (!ownAp || !canAttachToChassis(parseAttachFlags(ownAp->attachKind), componentFreedom)) {
+            return {false, "This component must be attached to a compatible attachment point."};
+        }
+    } else if (!componentFreedom) {
+        const GmfObject* ownAp = candModel.attachPoint(candidate.mount);
+        const PlacedPart* parentPart = findPlacedPart(assembled, candidate.parent);
+        const GmfObject* parentAp = (parentPart && parentPart->model)
+            ? parentPart->model->attachPoint(candidate.parentMount)
+            : nullptr;
+        if (!ownAp || !parentAp ||
+            !attachPointsCompatible(parseAttachFlags(parentAp->attachKind),
+                                    parseAttachFlags(ownAp->attachKind), false)) {
             return {false, "This component must be attached to a compatible attachment point."};
         }
     }
 
     if (componentFreedom) {
+        if (candidate.parent <= 0) {
+            const BotComponent* chassisComp = nullptr;
+            for (const BotComponent& bc : bot.components) {
+                if (bc.type == "Chassis") { chassisComp = &bc; break; }
+            }
+            if (chassisComp && !mountPointOnChassisFootprint(*chassisComp, candidate.pos, candidate.height)) {
+                return {false, "Chassis-mounted components must be placed on the chassis."};
+            }
+        }
         return {true, {}};
     }
 
@@ -688,58 +787,67 @@ PlacementValidation validateComponentPlacement(const Bot& bot,
         if (bc.type == "Chassis") { chassisComp = &bc; break; }
     }
 
-    if (chassisComp && !candObbs.empty()) {
+    if (chassisComp) {
         const float chH = chassisComp->chassisHeight > 0.f ? chassisComp->chassisHeight : ra2::chassis::kDefaultHeightM;
         const bool hasPolys = chassisComp->bottomPlate.size() >= 3 &&
                               chassisComp->topPlate.size() == chassisComp->bottomPlate.size();
 
         if (candidate.parent <= 0) {
-            // Chassis-mounted component must stay inside the extruded chassis envelope (floor, sloped walls, roof).
-            std::vector<Vec3> botW, topW;
-            if (hasPolys) {
-                botW.reserve(chassisComp->bottomPlate.size());
-                topW.reserve(chassisComp->topPlate.size());
-                for (const BotPoint2& bp : chassisComp->bottomPlate)
-                    botW.push_back(ra2::chassis::bpToWorld(bp, 0.f));
-                for (const BotPoint2& tp : chassisComp->topPlate)
-                    topW.push_back(ra2::chassis::bpToWorld(tp, chH));
+            // Even passthru chassis-mounted components (e.g. Multi-Extenders) must anchor inside the chassis.
+            if (candidate.height < -0.015f || candidate.height > chH + 0.006f) {
+                return {false, kIntersectMsg};
             }
-            const float shrink = 0.008f;
-            for (const Obb& obb : candObbs) {
-                if (obb.passthru || obb.isMotorAxle) continue;
-                const float hx = std::max(0.001f, obb.halfExtents.x - shrink);
-                const float hy = std::max(0.001f, obb.halfExtents.y - shrink);
-                const float hz = std::max(0.001f, obb.halfExtents.z - shrink);
-                std::vector<Vec3> slicePoly(botW.size());
-                for (int sx : {-1, 1}) {
-                    for (int sy : {-1, 1}) {
-                        for (int sz : {-1, 1}) {
-                            const Vec3 corner = add3(
-                                obb.center,
-                                add3(mul3(obb.axes[0], hx * static_cast<float>(sx)),
-                                     add3(mul3(obb.axes[1], hy * static_cast<float>(sy)),
-                                          mul3(obb.axes[2], hz * static_cast<float>(sz)))));
-                            if (corner.y < -0.015f || corner.y > chH + 0.006f) {
-                                return {false, kIntersectMsg};
-                            }
-                            if (hasPolys) {
-                                const float t = std::clamp(corner.y / std::max(chH, 0.01f), 0.f, 1.f);
-                                for (size_t i = 0; i < botW.size(); ++i) {
-                                    slicePoly[i] = {
-                                        botW[i].x + (topW[i].x - botW[i].x) * t,
-                                        corner.y,
-                                        botW[i].z + (topW[i].z - botW[i].z) * t,
-                                    };
-                                }
-                                if (!pointInPolygonXZ(corner.x, corner.z, slicePoly)) {
+            if (!mountPointInsideChassisSlice(*chassisComp, candidate.pos, candidate.height)) {
+                return {false, "Chassis-mounted components must be placed on the chassis."};
+            }
+            if (!candObbs.empty()) {
+                // Chassis-mounted component must stay inside the extruded chassis envelope (floor, sloped walls, roof).
+                std::vector<Vec3> botW, topW;
+                if (hasPolys) {
+                    botW.reserve(chassisComp->bottomPlate.size());
+                    topW.reserve(chassisComp->topPlate.size());
+                    for (const BotPoint2& bp : chassisComp->bottomPlate)
+                        botW.push_back(ra2::chassis::bpToWorld(bp, 0.f));
+                    for (const BotPoint2& tp : chassisComp->topPlate)
+                        topW.push_back(ra2::chassis::bpToWorld(tp, chH));
+                }
+                const float shrink = 0.008f;
+                for (const Obb& obb : candObbs) {
+                    if (obb.passthru || obb.isMotorAxle) continue;
+                    const float hx = std::max(0.001f, obb.halfExtents.x - shrink);
+                    const float hy = std::max(0.001f, obb.halfExtents.y - shrink);
+                    const float hz = std::max(0.001f, obb.halfExtents.z - shrink);
+                    std::vector<Vec3> slicePoly(botW.size());
+                    for (int sx : {-1, 1}) {
+                        for (int sy : {-1, 1}) {
+                            for (int sz : {-1, 1}) {
+                                const Vec3 corner = add3(
+                                    obb.center,
+                                    add3(mul3(obb.axes[0], hx * static_cast<float>(sx)),
+                                         add3(mul3(obb.axes[1], hy * static_cast<float>(sy)),
+                                              mul3(obb.axes[2], hz * static_cast<float>(sz)))));
+                                if (corner.y < -0.015f || corner.y > chH + 0.006f) {
                                     return {false, kIntersectMsg};
+                                }
+                                if (hasPolys) {
+                                    const float t = std::clamp(corner.y / std::max(chH, 0.01f), 0.f, 1.f);
+                                    for (size_t i = 0; i < botW.size(); ++i) {
+                                        slicePoly[i] = {
+                                            botW[i].x + (topW[i].x - botW[i].x) * t,
+                                            corner.y,
+                                            botW[i].z + (topW[i].z - botW[i].z) * t,
+                                        };
+                                    }
+                                    if (!pointInPolygonXZ(corner.x, corner.z, slicePoly)) {
+                                        return {false, kIntersectMsg};
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        } else if (chassisComp->hasMesh && !chassisComp->mesh.indices.empty()) {
+        } else if (!candObbs.empty() && chassisComp->hasMesh && !chassisComp->mesh.indices.empty()) {
             // Component-mounted parts may sit outside on passthru axles/extenders, but solid bodies must not cut chassis walls.
             const BotMesh& cm = chassisComp->mesh;
             for (const Obb& obb : candObbs) {
@@ -1052,47 +1160,54 @@ SubtreeTransformPreview computeSubtreeTransformPreview(
             break;
         }
 
-        if (chassisComp && !candObbs.empty()) {
+        if (chassisComp) {
             if (tc.parent <= 0) {
-                const float shrink = 0.008f;
-                std::vector<Vec3> slicePoly(botW.size());
-                for (const Obb& obb : candObbs) {
-                    if (obb.passthru || obb.isMotorAxle) continue;
-                    const float hx = std::max(0.001f, obb.halfExtents.x - shrink);
-                    const float hy = std::max(0.001f, obb.halfExtents.y - shrink);
-                    const float hz = std::max(0.001f, obb.halfExtents.z - shrink);
-                    for (int sx : {-1, 1}) {
-                        for (int sy : {-1, 1}) {
-                            for (int sz : {-1, 1}) {
-                                const Vec3 corner = add3(
-                                    obb.center,
-                                    add3(mul3(obb.axes[0], hx * static_cast<float>(sx)),
-                                         add3(mul3(obb.axes[1], hy * static_cast<float>(sy)),
-                                              mul3(obb.axes[2], hz * static_cast<float>(sz)))));
-                                if (corner.y < -0.015f || corner.y > chH + 0.006f) {
-                                    ok = false; alertMsg = kIntersectMsg; break;
-                                }
-                                if (hasPolys) {
-                                    const float t = std::clamp(corner.y / std::max(chH, 0.01f), 0.f, 1.f);
-                                    for (size_t i = 0; i < botW.size(); ++i) {
-                                        slicePoly[i] = {
-                                            botW[i].x + (topW[i].x - botW[i].x) * t,
-                                            corner.y,
-                                            botW[i].z + (topW[i].z - botW[i].z) * t,
-                                        };
-                                    }
-                                    if (!pointInPolygonXZ(corner.x, corner.z, slicePoly)) {
+                if (!mountPointInsideChassisSlice(*chassisComp, tc.pos, tc.height)) {
+                    ok = false;
+                    alertMsg = "Chassis-mounted components must be placed on the chassis.";
+                    break;
+                }
+                if (!candObbs.empty()) {
+                    const float shrink = 0.008f;
+                    std::vector<Vec3> slicePoly(botW.size());
+                    for (const Obb& obb : candObbs) {
+                        if (obb.passthru || obb.isMotorAxle) continue;
+                        const float hx = std::max(0.001f, obb.halfExtents.x - shrink);
+                        const float hy = std::max(0.001f, obb.halfExtents.y - shrink);
+                        const float hz = std::max(0.001f, obb.halfExtents.z - shrink);
+                        for (int sx : {-1, 1}) {
+                            for (int sy : {-1, 1}) {
+                                for (int sz : {-1, 1}) {
+                                    const Vec3 corner = add3(
+                                        obb.center,
+                                        add3(mul3(obb.axes[0], hx * static_cast<float>(sx)),
+                                             add3(mul3(obb.axes[1], hy * static_cast<float>(sy)),
+                                                  mul3(obb.axes[2], hz * static_cast<float>(sz)))));
+                                    if (corner.y < -0.015f || corner.y > chH + 0.006f) {
                                         ok = false; alertMsg = kIntersectMsg; break;
                                     }
+                                    if (hasPolys) {
+                                        const float t = std::clamp(corner.y / std::max(chH, 0.01f), 0.f, 1.f);
+                                        for (size_t i = 0; i < botW.size(); ++i) {
+                                            slicePoly[i] = {
+                                                botW[i].x + (topW[i].x - botW[i].x) * t,
+                                                corner.y,
+                                                botW[i].z + (topW[i].z - botW[i].z) * t,
+                                            };
+                                        }
+                                        if (!pointInPolygonXZ(corner.x, corner.z, slicePoly)) {
+                                            ok = false; alertMsg = kIntersectMsg; break;
+                                        }
+                                    }
                                 }
+                                if (!ok) break;
                             }
                             if (!ok) break;
                         }
                         if (!ok) break;
                     }
-                    if (!ok) break;
                 }
-            } else if (chassisComp->hasMesh && !chassisComp->mesh.indices.empty()) {
+            } else if (!candObbs.empty() && chassisComp->hasMesh && !chassisComp->mesh.indices.empty()) {
                 const BotMesh& cm = chassisComp->mesh;
                 for (const Obb& obb : candObbs) {
                     if (obb.passthru || obb.isMotorAxle) continue;

@@ -63,7 +63,7 @@ struct PlacementValidation {
 inline constexpr float kBaseplateQuat[4] = {0.70710678f, 0.f, 0.f, 0.70710678f};
 inline constexpr float kMinBurstStartDeg = 0.f;
 inline constexpr float kMaxBurstStartDeg = 360.f;
-inline constexpr float kMaxBurstArcDeg   = 135.f;
+inline constexpr float kMaxBurstArcDeg   = 180.f;
 inline constexpr int   kMaxChainDepth    = 7;
 inline constexpr float kMaxRobotMassKg   = 800.f;
 inline constexpr const char* kOverweightAlertMsg = "Total mass of robot cannot exceed 800kgs";
@@ -86,11 +86,13 @@ float clampBurstStartDeg(float deg, float stepDeg = ra2::chassis::kAngleLockStep
 float clampBurstEndDeg(float deg, float stepDeg = ra2::chassis::kAngleLockStepDeg);
 
 std::uint32_t parseAttachFlags(const std::string& attachKind);
-bool canAttachToChassis(std::uint32_t childFlags);
-bool attachPointsCompatible(std::uint32_t parentFlags, std::uint32_t childFlags);
+bool canAttachToChassis(std::uint32_t childFlags, bool componentFreedom = false);
+bool attachPointsCompatible(std::uint32_t parentFlags, std::uint32_t childFlags, bool componentFreedom = false);
+bool isSelectableChildMount(std::uint32_t flags, bool componentFreedom = false);
 
 std::vector<AttachPointInfo> listAttachPoints(const GmfModel& model);
-int defaultMountId(const GmfModel& model);
+std::vector<AttachPointInfo> listSelectableAttachPoints(const GmfModel& model, bool componentFreedom = false);
+int defaultMountId(const GmfModel& model, bool componentFreedom = false);
 
 BotComponent makeChassisPlacement(const std::string& type,
                                   const std::string& canonicalFile,
@@ -118,7 +120,8 @@ bool isAttachPointOccupied(const Bot& bot, int compIdx, int attachId);
 
 std::vector<HostAttachSlot> findCompatibleHostSlots(const Bot& bot,
                                                     const AssembledBot& assembled,
-                                                    std::uint32_t childMountFlags);
+                                                    std::uint32_t childMountFlags,
+                                                    bool componentFreedom = false);
 
 std::vector<CandidateAttachPoint> computeCandidateAttachPoints(
     const GmfModel& candModel,
@@ -126,7 +129,8 @@ std::vector<CandidateAttachPoint> computeCandidateAttachPoints(
     const Mat4& candWorld,
     int selectedMountId,
     const std::string& hingeHost = {},
-    const Mat4& hingeDelta = Mat4{});
+    const Mat4& hingeDelta = Mat4{},
+    bool componentFreedom = false);
 
 std::vector<Obb> extractComponentObbs(const GmfModel& model,
                                       const Mat4& world,

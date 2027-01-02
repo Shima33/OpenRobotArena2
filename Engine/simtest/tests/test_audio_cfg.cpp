@@ -92,16 +92,27 @@ RA2_TEST(audio, dsp_and_compressor, Unit) {
     RA2_CHECK_EQ(toLowerAscii(mChild->fireSound), std::string("sounds\\burst_trigger.wav"));
     RA2_CHECK_EQ(mChild->damageSounds.size(), size_t{2});
 
-    const MotorAudioParams maStop = computeMotorAudio(0.0f, 1.0f, false);
-    const MotorAudioParams maAng  = computeMotorAudio(18.0f, 1.0f, true);
-    const MotorAudioParams maRed  = computeMotorAudio(26.0f, 1.0f, true);
-    const MotorAudioParams maZtek = computeMotorAudio(36.0f, 1.0f, true);
-    const MotorAudioParams maLow  = computeMotorAudio(9.0f, 0.25f, true);
-    const MotorAudioParams maWepCoast = computeMotorAudio(15.0f, 1.0f, false, true);
-    const MotorAudioParams maWhlCoast = computeMotorAudio(15.0f, 1.0f, false, false);
+    const MotorAudioParams maStop = computeMotorAudio(0.0f, 1.0f, false, false, 20.0f, 24.0f);
+    const MotorAudioParams maSpinUp = computeMotorAudio(2.0f, 1.0f, true, true, 68.0f, 147.2f);
+    const MotorAudioParams maAng  = computeMotorAudio(18.0f, 1.0f, true, false, 14.0f, 18.0f);
+    const MotorAudioParams maRed  = computeMotorAudio(26.0f, 1.0f, true, false, 20.0f, 26.0f);
+    const MotorAudioParams maZtek = computeMotorAudio(36.0f, 1.0f, true, true, 24.0f, 36.0f);
+    const MotorAudioParams maDualPerm = computeMotorAudio(147.2f, 1.0f, true, true, 68.0f, 147.2f);
+    const MotorAudioParams maHalf = computeMotorAudio(18.0f, 1.0f, true, true, 24.0f, 36.0f);
+    const MotorAudioParams maLow  = computeMotorAudio(9.0f, 0.25f, true, true, 24.0f, 36.0f);
+    const MotorAudioParams maWepCoast = computeMotorAudio(15.0f, 1.0f, false, true, 24.0f, 36.0f);
+    const MotorAudioParams maWhlCoast = computeMotorAudio(15.0f, 1.0f, false, false, 24.0f, 36.0f);
     RA2_CHECK(!maStop.active && maStop.volume == 0.0f);
-    RA2_CHECK(maZtek.pitch > maRed.pitch && maRed.pitch > maAng.pitch);
+    // Retail 0x004f5b50: pitch = 0.50 + 0.50 * (omega / ratedMaxSpeed).
+    RA2_CHECK_NEAR(maSpinUp.pitch, 0.50f + 0.50f * (2.0f / 147.2f), 1e-3f);
+    RA2_CHECK_NEAR(maHalf.pitch, 0.75f, 1e-3f);
+    RA2_CHECK_NEAR(maAng.pitch, 1.00f, 1e-3f);
+    RA2_CHECK_NEAR(maRed.pitch, 1.00f, 1e-3f);
+    RA2_CHECK_NEAR(maZtek.pitch, 1.00f, 1e-3f);
+    RA2_CHECK_NEAR(maDualPerm.pitch, 1.00f, 1e-3f);
+    RA2_CHECK_NEAR(maLow.pitch, 0.625f, 1e-3f);
     RA2_CHECK(maLow.pitch < maZtek.pitch && maLow.volume < maZtek.volume);
+    RA2_CHECK(maZtek.volume >= 0.78f);
     RA2_CHECK(maWepCoast.active && maWepCoast.volume > maWhlCoast.volume);
 
     const DamageAudioParams daIdle = computeDamageAudio(0.0f, 0.5f, false, false, 0.5f);
@@ -195,6 +206,7 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
     RA2_CHECK_EQ(p1.musicVolumeDb, -4000);
     RA2_CHECK(!p1.soundMuted && p1.musicMuted);
     RA2_CHECK_EQ(p1.defaultCamera, std::string("orbit"));
+    RA2_CHECK_EQ(p1.splitScreen, std::string("off"));
 
     RA2_CHECK_NEAR(ra2::RA2Config::dbToSlider01(-4000), 0.0f, 1e-5f);
     RA2_CHECK_NEAR(ra2::RA2Config::dbToSlider01(0), 1.0f, 1e-5f);
@@ -219,6 +231,7 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
     mod.crowdMuted = true;
     mod.announcerMuted = true;
     mod.defaultCamera = "watch";
+    mod.splitScreen = "vertical";
 
     // Round-trip through temp file on disk as well as string updater.
     ScopedTempDir tmp("ra2cfg");
@@ -245,6 +258,11 @@ RA2_TEST(config, ra2_cfg_roundtrip, Unit) {
     RA2_CHECK_EQ(p2.announcerVolumeDb, -400);
     RA2_CHECK(!p2.musicMuted && p2.soundMuted && p2.crowdMuted && p2.announcerMuted);
     RA2_CHECK_EQ(p2.defaultCamera, std::string("watch"));
+    RA2_CHECK_EQ(p2.splitScreen, std::string("vertical"));
+    RA2_CHECK(updated.find("SplitScreen=vertical") != std::string::npos);
+    RA2_CHECK_EQ(ra2::RA2Config::normalizeSplitScreenName("HORIZONTAL"), std::string("horizontal"));
+    RA2_CHECK_EQ(ra2::RA2Config::normalizeSplitScreenName("vert"), std::string("vertical"));
+    RA2_CHECK_EQ(ra2::RA2Config::normalizeSplitScreenName("bogus"), std::string("off"));
     RA2_CHECK(updated.find("FSDisplayWidth=1600") != std::string::npos);
     RA2_CHECK(updated.find("EventNumBots=4") != std::string::npos);
     RA2_CHECK(updated.find("device0 = guid 1234; deadzone 500") != std::string::npos);
